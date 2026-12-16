@@ -56,6 +56,9 @@ def observation(view, second, desktop, prior_window=None):
                             "No visible change in image 2 since the last observation.") + "\n"
             controls = []
             for x, y, item in second.controls():
+                if item.get("scroll"):
+                    controls.append(f'{x} {y} ScrollArea at {item["scroll"]}')
+                    continue
                 checked = (" checked" if item["checked"] else " unchecked") if "checked" in item else ""
                 focused = " focused" if item.get("focused") else ""
                 name = json.dumps(item["name"], ensure_ascii=False)

@@ -326,7 +326,8 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
     async def test_review_refreshes_covered_target_despite_unrelated_display_change(self):
         old = Frame.decode(1, jpeg(), window_id=33)
         new = Frame.decode(2, jpeg("black"), window_id=33)
-        new.controls = (dict(center=[65, 20], role="TextField", name="Title", focused=True),)
+        new.controls = (dict(center=[65, 20], role="TextField", name="Title", focused=True),
+                        dict(center=[160, 100], role="ScrollArea", name="", scroll="bottom"))
         windows = iter([old, new])
 
         async def observe(**_):
@@ -339,6 +340,7 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         _, prompt, images, _ = model.checks[-1]
         self.assertEqual(images[1], new.source)
         self.assertIn('TextField focused "Title"', prompt)
+        self.assertIn("160 100 ScrollArea at bottom", prompt)
         self.assertIn("Image 2 changed", prompt)
 
     async def test_replaced_window_is_not_evidence_for_completion(self):

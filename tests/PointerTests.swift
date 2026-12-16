@@ -201,6 +201,11 @@ import Testing
     }
 
     @Test func scrollbarsUseContentTravelAndClampAtBothEnds() {
+        #expect(Control.position(0, low: 0, high: 0, vertical: true) == "top")
+        #expect(Control.position(1, low: 0, high: 0, vertical: true) == "bottom")
+        #expect(Control.position(7, low: 3, high: 11, vertical: false) == "horizontal 50%")
+        #expect(Control.position(11, low: 3, high: 11, vertical: false) == "right")
+        #expect(Control.position(15, low: 3, high: 11, vertical: true) == nil)
         let next = FreefallClient.Executor.scrollValue
         #expect(next(100, 0, 0, 0, 500, 900) == 0.25)
         #expect(next(600, 0, 0, 0, 897, 1151) == 1)

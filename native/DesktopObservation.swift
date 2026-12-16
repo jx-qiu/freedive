@@ -48,6 +48,7 @@ struct Control: Encodable {
     let name: String
     let checked: Bool?
     let focused: Bool?
+    var scroll: String?
 
     // A custom control may expose only its icon as static text. Avoid
     // treating ordinary document text, numbers or field contents as labels.
@@ -55,6 +56,25 @@ struct Control: Encodable {
         guard let text, text.utf8.count <= 16, text.count == 1,
               let scalar = text.unicodeScalars.first, CharacterSet.symbols.contains(scalar) else { return nil }
         return text
+    }
+
+    static func position(_ value: Double, low: Double, high: Double, vertical: Bool) -> String? {
+        // Some AX scrollbars use normalized values but report both limits as zero.
+        let upper = low == 0 && high == 0 ? 1 : high
+        guard low < upper, value >= low, value <= upper else { return nil }
+        if value == low { return vertical ? "top" : "left" }
+        if value == upper { return vertical ? "bottom" : "right" }
+        let fraction = (value - low) / (upper - low)
+        guard fraction.isFinite else { return nil }
+        return "\(vertical ? "vertical" : "horizontal") \(Int((fraction * 100).rounded()))%"
+    }
+
+    static func scrollPosition(_ node: AXNode, vertical: Bool) -> String? {
+        let key = vertical ? kAXVerticalScrollBarAttribute : kAXHorizontalScrollBarAttribute
+        guard let bar = node.node(key), bar.enabled, bar.role == kAXScrollBarRole,
+              let value = (bar.attr(kAXValueAttribute) as? NSNumber)?.doubleValue else { return nil }
+        return position(value, low: (bar.attr(kAXMinValueAttribute) as? NSNumber)?.doubleValue ?? 0,
+                        high: (bar.attr(kAXMaxValueAttribute) as? NSNumber)?.doubleValue ?? 1, vertical: vertical)
     }
 
     static func visible(in window: AXNode, target: WindowTarget, focus: AXNode?) -> [Self] {
@@ -95,6 +115,11 @@ struct Control: Encodable {
             if role == "AXScrollArea", let frame = node.frame {
                 viewport = clip.intersection(frame)
                 if viewport.isEmpty { continue }
+                let positions = [true, false].compactMap { scrollPosition(node, vertical: $0) }
+                if !positions.isEmpty, let point = target.center(of: viewport) {
+                    result.append(Self(center: point, role: "ScrollArea", name: "", checked: nil,
+                                       focused: nil, scroll: positions.joined(separator: ", ")))
+                }
             }
             let children = node.attr(kAXVisibleChildrenAttribute) as? [AXUIElement]
             let nodes = children.map { $0.map(AXNode.init) } ?? node.children
