@@ -71,6 +71,11 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
     def enter(self, line):
         self.reader.feed_data((line + "\n").encode())
 
+    def test_turn_limit_and_override(self):
+        self.assertEqual(self.args.turns, 1000)
+        args = cli.options(["--base-url", "https://gateway.invalid/v1", "--model", "test", "--turns", "7"])
+        self.assertEqual(args.turns, 7)
+
     async def request(self):
         return await asyncio.wait_for(self.pending.get(), 3)
 

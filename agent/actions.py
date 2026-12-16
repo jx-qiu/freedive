@@ -56,10 +56,17 @@ Notes and virtual files persist across compaction. History returns up to 30
 events. To page back, supply the earliest bracketed event id as BEFORE_ID.
 Use done alone, only when the CURRENT full image proves success. If a command
 failed, do not assume it worked. Don't repeat a successful action."""
+
+# Keep the output contract next to the current observation, after the task history.
+OUTPUT_RULES = ('Output command lines only. Begin with the verb. No planning, prose or Markdown. '
+                'If the next step is forbidden (including running code or typing into Terminal), '
+                'output only stop "reason".')
+
 _POINTER = {"move", "click", "double", "scroll"}
 PHYSICAL = _POINTER | {"open", "type", "press"}
 END = {"done", "stop", "wait", "inspect", "history", "read"}
 KEYS = _FOCUS_KEYS + _EDIT_KEYS
+_SHORTCUT = re.compile(r"(?:(?:cmd|command|ctrl|shift|alt|option)\+){1,3}[a-z0-9]{1,12}", re.I)
 _COUNTS = {"inspect": 4, "click": 2, "double": 2, "move": 2, "scroll": 4, "wait": 1}
 
 
@@ -103,7 +110,10 @@ def parse(line: str, view: View) -> Command:
         args = tuple(map(int, rest.split()))
         if not 1 <= args[0] <= 30:
             raise ValueError("Count outside allowed range")
-    elif verb == "press" and rest in KEYS:
+    elif verb == "press":
+        if rest not in KEYS:
+            shortcut = f" {rest}" if _SHORTCUT.fullmatch(rest) else ""
+            raise ValueError(f"Unsupported key{shortcut}. Use press with one listed key.")
         args = (rest,)
     elif verb in {"open", "note", "type", "done", "stop", "read", "write", "append"}:
         strings = []
@@ -126,7 +136,11 @@ def parse(line: str, view: View) -> Command:
             raise ValueError("Use a printable line of at most 2000 characters")
         args = tuple(strings)
     else:
-        raise ValueError("Unsupported action or key")
+        if line.startswith("`"):
+            raise ValueError("Markdown in response. Emit bare command lines without backticks.")
+        if re.fullmatch(r"[a-zA-Z_]{1,24}", verb) and (not rest or rest.startswith('"') or rest[0].isdigit()):
+            raise ValueError(f"Unknown action {verb}. Use a listed command verb.")
+        raise ValueError('Expected a command line. Omit prose and use stop "reason" if blocked.')
     return Command(verb, args, line)
 
 

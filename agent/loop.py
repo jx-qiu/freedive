@@ -3,8 +3,10 @@ import asyncio
 from contextlib import aclosing
 from time import monotonic
 
-from .actions import END, PHYSICAL, SYSTEM, parse
+from .actions import END, OUTPUT_RULES, PHYSICAL, SYSTEM, parse
 from .vision import View
+
+DEFAULT_TURNS = 1000
 
 SUMMARY = """Summarize earlier events for the same desktop task in at most 120 words.
 Preserve progress, important observations, filenames, errors and open steps.
@@ -28,7 +30,7 @@ async def lines(stream):
 
 
 class Agent:
-    def __init__(self, screen, model, memory, *, max_turns=20, log=print):
+    def __init__(self, screen, model, memory, *, max_turns=DEFAULT_TURNS, log=print):
         self.screen = screen
         self.model = model
         self.memory = memory
@@ -81,7 +83,7 @@ class Agent:
             prompt = (f"{self.memory.context()}\nTurn {turn}/{self.max_turns}. "
                       f"Frame age at request ~{age_ms} ms. "
                       f"Current {zone} is {width}x{height}. Use pixel coordinates "
-                      f"x=0..{width - 1}, y=0..{height - 1} in THIS image.")
+                      f"x=0..{width - 1}, y=0..{height - 1} in THIS image.\n{OUTPUT_RULES}")
             self.log(f"Turn {turn} · frame {frame.seq} · {width}×{height} {zone} · "
                      f"waited {wait_ms} ms · ~{age_ms} ms old")
             result = await self._turn(view, prompt, turn, age_ms, wait_ms)

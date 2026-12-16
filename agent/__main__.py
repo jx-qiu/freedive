@@ -8,7 +8,7 @@ import secrets
 import sys
 
 from .desktop import Desktop, ROOT
-from .loop import Agent
+from .loop import DEFAULT_TURNS, Agent
 from .memory import Memory
 from .responses import Responses
 
@@ -25,7 +25,8 @@ def options(argv=None):
     parser.add_argument("--execute", action="store_true", help="act in background apps with a separate cursor")
     parser.add_argument("--task", help="initial instruction (otherwise read from the terminal)")
     parser.add_argument("--task-id", help="continue a previous session with its saved memory")
-    parser.add_argument("--turns", type=int, default=20, help="maximum turns per instruction")
+    parser.add_argument("--turns", type=int, default=DEFAULT_TURNS,
+                        help="maximum turns per instruction (default %(default)s)")
     parser.add_argument("--timeout", type=float, default=180, help="seconds per instruction, excluding idle time")
     parser.add_argument("--budget", type=int, default=12000, help="estimated text tokens for task memory")
     args = parser.parse_args(argv)

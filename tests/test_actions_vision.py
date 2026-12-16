@@ -99,6 +99,20 @@ class CommandTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     native_line(action)
 
+    def test_rejection_explains_the_format_without_copying_free_text(self):
+        for line, error in [
+            ("press cmd+q", "Unsupported key cmd+q"),
+            ('press "private text"', "Unsupported key"),
+            ('launch "private text"', "Unknown action launch"),
+            ("drag 4 5 6 7", "Unknown action drag"),
+            ("```private text", "Markdown"),
+            ("I will enter private text.", "Expected a command line"),
+        ]:
+            with self.subTest(line=line), self.assertRaises(ValueError) as caught:
+                parse(line, self.view)
+            self.assertIn(error, str(caught.exception))
+            self.assertNotIn("private text", str(caught.exception))
+
     def test_invalid_arguments_or_actions_are_refused(self):
         for line in [
             "", "click 1", "click 1.5 2", "click 4 4 4", "click -1 0", "click 0 128",

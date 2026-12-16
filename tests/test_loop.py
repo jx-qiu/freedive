@@ -60,6 +60,25 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
     def agent(self, model, turns=3):
         return Agent(self.screen, model, self.memory, max_turns=turns, log=lambda _: None)
 
+    async def test_reject_prose_without_executing_embedded_command_and_recover(self):
+        model = Model(["Here is my plan.\n", "click 10 20\n"], ['stop "Terminal step blocked"'])
+        with self.assertRaisesRegex(RuntimeError, "Terminal step blocked"):
+            await self.agent(model).run()
+        self.screen.dispatch.assert_not_awaited()
+        first, retry = (req[1] for req in model.requests)
+        self.assertIn("Output command lines only", first)
+        self.assertIn("Expected a command line", retry)
+        self.assertIn('stop "reason"', retry)
+        self.assertNotIn("Here is my plan", retry)
+
+    async def test_default_turn_budget_exceeds_twenty_and_respects_override(self):
+        model = Model(*[["wait 1"] for _ in range(20)], ['done "verified"'])
+        agent = Agent(self.screen, model, self.memory, log=lambda _: None)
+        self.assertEqual(await agent.run(), "verified")
+        self.assertIn("Turn 21/1000.", model.requests[-1][1])
+        with self.assertRaisesRegex(RuntimeError, r"Turn limit \(1\)"):
+            await self.agent(Model(["wait 1"]), turns=1).run()
+
     async def test_failed_stream_does_not_flush_an_unterminated_action(self):
         # The unfinished line parses as a valid click, but the next chunk
         # might have continued the coordinate. Only the complete line can run.
