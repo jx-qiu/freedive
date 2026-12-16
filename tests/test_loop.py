@@ -128,6 +128,19 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Last desktop input was", model.requests[-1][1])
         self.assertEqual(self.memory.history(10).count("seen: Pending"), 1)
 
+    async def test_identical_receipts_are_grouped_in_context_only(self):
+        batch = 'seen "Pending"\nnote "Queued"\nclick 1 40 20'
+        model = Model([batch], [batch], ['done "Arrived"'])
+        self.screen.dispatch.side_effect = self.refresh_after_action
+        self.assertEqual(await self.agent(model).run(), "Arrived")
+        prompt = model.requests[-1][1]
+        self.assertEqual(prompt.count("note: Queued"), 1)
+        self.assertEqual(prompt.count("seen: Pending"), 1)
+        self.assertIn("acked ×2: click 1 40 20", prompt)
+        self.assertEqual(self.memory.history(10).count("note: Queued"), 2)
+        self.assertEqual(self.memory.history(10).count("acked: click 1 40 20"), 2)
+        self.assertEqual(self.screen.dispatch.await_count, 2)
+
     async def test_plan_is_advisory_and_review_uses_real_evidence(self):
         self.memory.instruct("Select a report and check its title.")
         proposal = 'click 1 90 100'

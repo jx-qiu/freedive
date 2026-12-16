@@ -5,6 +5,7 @@ memory block only, excluding model instructions, current images and output.
 """
 
 from collections.abc import Awaitable, Callable, Iterator
+from itertools import groupby
 from pathlib import Path
 import sqlite3
 
@@ -128,6 +129,27 @@ class Memory:
         for event_id, kind, text in rows:
             yield event_id, _clip(f"[{event_id}] {kind}: {text}", cap) + "\n"
 
+    @staticmethod
+    def _group_actions(lines):
+        """Display repeated notes and receipts once. Keep the original events for history."""
+        def distinct_notes():
+            last_note = None
+            for line in lines:
+                body = line.partition("] ")[2]
+                if body.startswith("note: "):
+                    if body == last_note:
+                        continue
+                    last_note = body
+                yield line
+
+        for body, group in groupby(distinct_notes(), lambda line: line.partition("] ")[2]):
+            if not body.startswith("acked: "):
+                yield from group
+                continue
+            first = next(group)
+            repeats = sum(1 for _ in group)
+            yield first if not repeats else first.replace("acked:", f"acked ×{repeats + 1}:", 1)
+
     def _tail(self, after: int, limit: int, count: int | None = None, through: int = 2**63 - 1) -> str:
         lines = []
         for _, line in self._events(after, through, newest_first=True):
@@ -135,7 +157,8 @@ class Memory:
             if limit < 0 or (count is not None and len(lines) >= count):
                 break
             lines.append(line)
-        return "".join(reversed(lines))
+        lines.reverse()
+        return "".join(self._group_actions(lines) if count is None else lines)
 
     def history(self, n: int, before: int = 2**63) -> str:
         """One page of events in chronological order, including prior windows."""

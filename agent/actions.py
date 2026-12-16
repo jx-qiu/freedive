@@ -76,7 +76,9 @@ or stop alone."""
 OUTPUT_RULES = ('Output command lines only. Begin with seen "current evidence" recording the '
                 'visible facts needed to complete the task. Then emit actions on separate lines. '
                 'If the goal is verified, return done "observed result". '
-                f'Otherwise group up to {MAX_ACTIONS} actions that need no intervening observation.')
+                f'Otherwise group up to {MAX_ACTIONS} actions that need no intervening observation. '
+                'Observe the result of the last action. Use visible labels, keyboard shortcuts and '
+                'measured text centers to correct errors. If an action had no effect, choose another approach.')
 
 # Use the same syntax for local parsing and the vLLM grammar.
 _HOLD_MS = r'([1-9][0-9]{0,2}|[1-4][0-9]{3}|5000)'

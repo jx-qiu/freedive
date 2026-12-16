@@ -305,11 +305,36 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("window 27", memory.history(10))
                 self.assertEqual(agent.metrics[1]["target_visibility"], "on another display")
 
+    async def test_stable_window_reuses_ocr_centers_until_pixels_change(self):
+        screen = Desktop(execute=False)
+        original = jpeg()
+        screen.push(1, original)
+        screen._snapshot = AsyncMock(side_effect=[
+            (Frame.decode(1, image, window_id=27), None)
+            for image in (original, original, original, jpeg("blue"))
+        ])
+        text = b'[{"x":0.25,"y":0.75,"text":"Options"}]'
+        with patch("agent.desktop._recognize", return_value=text) as recognize:
+            await screen.observe()
+            recognize.assert_not_awaited()
+            screen.settle = True
+            # Advance past the settle deadline with identical window pixels.
+            with patch("agent.desktop.monotonic", side_effect=[0, 1]):
+                await screen.observe()
+            expected = (dict(center=[80, 150], role="OCR", name="Options"),)
+            self.assertEqual(screen.keyboard_window.controls, expected)
+            await screen.observe()
+            self.assertEqual(screen.keyboard_window.controls, expected)
+            await screen.observe()
+            self.assertEqual(screen.keyboard_window.controls, ())
+            recognize.assert_awaited_once_with(original)
+
     async def test_accessible_labels_are_exact_and_unique_within_the_current_crop(self):
         async with connected(execute=True) as (screen, ws, _):
             state = dict(keyboard_target="Editor", window_id=27, keyboard_window=base64.b64encode(jpeg()).decode(),
                          controls=[dict(center=[50, 65], role="CheckBox", name="Grid", checked=True),
                                    dict(center=[70, 80], role="CheckBox", name="Grid lines", checked=False),
+                                   dict(center=[90, 65], role="OCR", name="Grid"),
                                    dict(center=[200, 90], role="Button", name="Grid")])
             model = Model(['click 2 "grid"'], ["inspect 2 40 50 80 60"], ['click 2 "grid"'], ['done "Selected"'])
             with (closing(Memory(":memory:", "test", "Choose a control")) as memory,
@@ -326,11 +351,13 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
                 crop = model.requests[2][1]
                 self.assertIn('10 15 CheckBox checked "Grid"', crop)
                 self.assertIn('30 30 CheckBox unchecked "Grid lines"', crop)
+                self.assertIn('50 15 OCR "Grid"', crop)
                 self.assertNotIn('Button "Grid"', crop)
 
     async def test_visible_text_resolves_on_the_selected_image_and_rejects_ambiguity(self):
         view = View(Frame.decode(1, jpeg()), 768)
         detail = View(Frame.decode(1, jpeg("blue"), window_id=81), 768, (40, 50, 100, 90))
+        detail.frame.controls = (dict(center=[42, 55], role="OCR", name="Options"),)
         click = parse('click 2 "Options"', view, detail)
         proc = SimpleNamespace(communicate=AsyncMock(return_value=(b"0.5 0.25", None)),
                                wait=AsyncMock(), returncode=0)

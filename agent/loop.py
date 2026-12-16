@@ -11,7 +11,9 @@ from .vision import View
 DEFAULT_TURNS = 1000
 EMPTY_RETRIES = 2
 
-PLAN = """Plan how to complete the user's current goal on macOS.
+PLAN = """Plan your own execution of the user's current goal on macOS.
+You can observe the desktop, select apps, move the pointer, click, drag,
+scroll, type, and press or hold keys and buttons through the agent.
 Respect any requested methods, order and constraints. Use the task history
 for progress so far. The current desktop has yet to be observed.
 In under 150 words, describe the remaining steps and how to verify the result."""
@@ -58,7 +60,7 @@ def observation(view, second, desktop, prior_window=None):
                 name = json.dumps(item["name"], ensure_ascii=False)
                 controls.append(f'{x} {y} {item["role"]}{checked}{focused} {name}')
             if controls:
-                context += "Image 2 controls and symbols (X Y role label):\n" + "\n".join(controls) + "\n"
+                context += "Image 2 controls, symbols and OCR text (X Y role label):\n" + "\n".join(controls) + "\n"
     return context, extra, images
 
 
@@ -299,7 +301,6 @@ class Agent:
                     if error:
                         raise ValueError(error)
                     self.last_input = monotonic()
-                    self.last_seen = None
                     # Preserve the meaning of an exact coordinate match when the
                     # next screen no longer contains the chosen control.
                     record = line
