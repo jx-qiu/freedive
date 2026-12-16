@@ -9,7 +9,7 @@ from PIL import Image
 
 from agent.loop import Agent, PLAN, REVIEW, SUMMARY, SYSTEM
 from agent.memory import Memory
-from agent.vision import Screen
+from agent.vision import Frame, Screen
 
 
 def jpeg(color="white", patch=None):
@@ -109,6 +109,24 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
                      "next action in this app", "prefer click", "click 2"):
             self.assertNotIn(hint, instructions)
         self.assertIn("acked: press enter", model.requests[1][1])
+
+    async def test_seen_carries_facts_across_screens_without_counting_as_an_action(self):
+        model = Model(['seen "The badge nu', 'mber is 72."\nclick 1 20 40'],
+                      ['seen "A blank form."\ntype "72"\npress enter'],
+                      ['seen "Saved."\ndone "Entered the badge number"'])
+        self.screen.dispatch.side_effect = self.refresh_after_action
+        self.assertEqual(await self.agent(model).run(), "Entered the badge number")
+        self.assertIn("seen: The badge number is 72.", model.requests[1][1])
+        self.assertEqual([c.args[0].line for c in self.screen.dispatch.await_args_list],
+                         ["click 1 20 40", 'type "72"', "press enter"])
+        self.assertIn("seen: Saved.", model.checks[-1][1])
+
+    async def test_wait_reports_elapsed_time_without_repeating_identical_observations(self):
+        self.screen.dispatch.side_effect = self.refresh_after_action
+        model = Model(['click 1 40 20'], ['seen "Pending"\nwait 1'], ['seen "Pending"\ndone "Done"'])
+        self.assertEqual(await self.agent(model).run(), "Done")
+        self.assertIn("Last desktop input was", model.requests[-1][1])
+        self.assertEqual(self.memory.history(10).count("seen: Pending"), 1)
 
     async def test_plan_is_advisory_and_review_uses_real_evidence(self):
         self.memory.instruct("Select a report and check its title.")
@@ -275,6 +293,37 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         self.screen.dispatch.assert_awaited_once()
         self.assertEqual(self.screen.dispatch.await_args.args[0].line, "click 1 10 20")
         self.assertEqual(model.closed, 1)
+
+    async def test_review_refreshes_covered_target_despite_unrelated_display_change(self):
+        old = Frame.decode(1, jpeg(), window_id=33)
+        new = Frame.decode(2, jpeg("black"), window_id=33)
+        new.controls = (dict(center=[65, 20], role="TextField", name="Title", focused=True),)
+        windows = iter([old, new])
+
+        async def observe(**_):
+            self.screen.keyboard_window = next(windows)
+            return self.screen.current, {"keyboard_target": "Editor"}
+
+        self.screen.observe = observe
+        model = Model(['done "Saved"\n', lambda: self.screen.push(2, jpeg("black"))])
+        self.assertEqual(await self.agent(model).run(), "Saved")
+        _, prompt, images, _ = model.checks[-1]
+        self.assertEqual(images[1], new.source)
+        self.assertIn('TextField focused "Title"', prompt)
+        self.assertIn("Image 2 changed", prompt)
+
+    async def test_replaced_window_is_not_evidence_for_completion(self):
+        windows = iter([11, 12, 12, 12])
+
+        async def observe(**_):
+            self.screen.keyboard_window = Frame.decode(1, jpeg(), window_id=next(windows))
+            return self.screen.current, {"keyboard_target": "Editor"}
+
+        self.screen.observe = observe
+        model = Model(['done "First"'], ['done "Second"'])
+        self.assertEqual(await self.agent(model).run(), "Second")
+        self.assertIn("Keyboard window changed during final check", model.requests[1][1])
+        self.assertEqual([call[0] for call in model.checks], [PLAN, REVIEW])
 
     async def test_changed_screen_invalidates_pending_done(self):
         model = Model(['done "First"\n', lambda: self.screen.push(2, jpeg("black"))],

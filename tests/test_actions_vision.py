@@ -1,5 +1,6 @@
 """Pure command and image tests. All frames are generated in memory."""
 
+import re
 import unittest
 import weakref
 from unittest.mock import patch
@@ -8,7 +9,7 @@ from math import ceil
 
 from PIL import Image
 
-from agent.actions import native_line, parse
+from agent.actions import TURN_PATTERN, native_line, parse
 from agent.vision import Frame, Screen, View, fit
 
 
@@ -33,8 +34,8 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(click.point, (171, 211))
         self.assertEqual(native_line(click, .5, .5), "click 85 105")
         self.assertEqual(parse("move 1 255 127", self.view).point, (511, 255))
-        scroll = parse("scroll 1 0 0 -40 480", self.view)
-        self.assertEqual(native_line(scroll), "scroll 1 1 -40 480")
+        scroll = parse("scroll 1 down 0 0 480", self.view)
+        self.assertEqual(native_line(scroll), "scroll 1 1 0 480")
         self.assertEqual(native_line(parse("double 1 85 105", self.view)), "double 171 211")
 
     def test_window_commands_use_the_selected_image_and_native_window(self):
@@ -42,9 +43,10 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(window.size, (512, 256))
         for verb in ("click", "double", "move", "scroll"):
             with self.subTest(verb=verb):
-                delta = " -30 180" if verb == "scroll" else ""
-                display = parse(f"{verb} 1 85 105{delta}", self.view, window)
-                target = parse(f"{verb} 2 85 105{delta}", self.view, window)
+                delta = " 0 -180" if verb == "scroll" else ""
+                args = "up 85 105 180" if verb == "scroll" else "85 105"
+                display = parse(f"{verb} 1 {args}", self.view, window)
+                target = parse(f"{verb} 2 {args}", self.view, window)
                 self.assertEqual(native_line(display), f"{verb} 171 211{delta}")
                 self.assertEqual(native_line(target), f"window 123 {verb} 85 105{delta}")
                 self.assertEqual(target.ends_turn, display.ends_turn)
@@ -61,10 +63,41 @@ class CommandTests(unittest.TestCase):
         detail = View(window.frame, 8, region.args)
         click = parse("click 2 127 63", self.view, detail)
         self.assertEqual(native_line(click), "window 42 click 383 191")
+        control = dict(center=[383, 191], name="Save", role="Button")
+        window.frame.controls = (control,)
+        self.assertEqual(list(detail.controls()), [(127, 63, control)])
+
+    def test_pointer_gestures_use_the_selected_image_for_all_points(self):
+        window = View(Frame.decode(1, jpeg(), window_id=27), 8, (128, 64, 384, 192))
+        for line, wire in (
+            ("right 1 3 5", "click 7 11 right"),
+            ("hold 1 3 5 left 1", "hold mouse 7 11 left 1"),
+            ("right 2 3 5", "window 27 click 135 75 right"),
+            ("hold 2 3 5 right 5000", "window 27 hold mouse 135 75 right 5000"),
+            ("drag 2 3 5 127 63", "window 27 drag 135 75 383 191"),
+            ("delta 2 3 5 -4 5", "window 27 delta 135 75 -8 10"),
+            ("scroll 2 down", "window 27 scroll 257 129 0 42"),
+            ("scroll 2 left", "window 27 scroll 257 129 -85 0"),
+        ):
+            with self.subTest(line=line):
+                action = parse(line, self.view, window)
+                self.assertTrue(action.ends_turn)
+                self.assertEqual(native_line(action), wire)
+        drag = parse("drag 1 3 5 10 21", self.view)
+        self.assertEqual((drag.point, drag.destination), ((7, 11), (21, 43)))
+        self.assertEqual(native_line(drag, .5, .5), "drag 3 5 10 21")
+        motion = parse("delta 1 3 5 -2048 2048", self.view)
+        self.assertEqual(native_line(motion, .5, .5), "delta 3 5 -2048 2048")
+        for line in ("drag 2 1 1 128 0", "drag 2 1 1 0 64", "delta 2 5 5 -2049 0",
+                     "hold 2 128 0 left 1", "hold 2 1 2 middle 1", "hold 2 1 2 left 5001"):
+            with self.subTest(line=line), self.assertRaises(ValueError):
+                parse(line, self.view, window)
 
     def test_missing_or_invalid_image_never_falls_back_to_the_display(self):
         for action, args in (("click", "5 6"), ("double", "5 6"), ("move", "5 6"),
-                             ("scroll", "5 6 2 3"), ("inspect", "5 6 2 3")):
+                             ("right", "5 6"), ("drag", "5 6 2 3"), ("hold", "5 6 right 100"),
+                             ("delta", "5 6 2 3"),
+                             ("scroll", "right 5 6 3"), ("inspect", "5 6 2 3")):
             for selector in ("", "0 ", "2 ", "3 ", "-1 "):
                 line = f"{action} {selector}{args}"
                 with self.subTest(line=line), self.assertRaises(ValueError):
@@ -82,7 +115,7 @@ class CommandTests(unittest.TestCase):
                 self.assertTrue(cmd.ends_turn)
                 self.assertIsNone(cmd.point)
                 self.assertEqual(native_line(cmd), line)
-        for line in ("click 1 5 6", "double 1 5 6", "scroll 1 5 6 0 20"):
+        for line in ("click 1 5 6", "double 1 5 6", "scroll 1 down 5 6 20"):
             self.assertTrue(parse(line, self.view).ends_turn)
 
     def test_editing_preserves_focus(self):
@@ -93,6 +126,26 @@ class CommandTests(unittest.TestCase):
                 self.assertFalse(cmd.ends_turn)
                 self.assertEqual(native_line(cmd), line)
         self.assertFalse(parse("move 1 5 6", self.view).ends_turn)
+
+    def test_keys_shortcuts_and_timed_chords_end_the_batch(self):
+        for key in (*"abcdefghijklmnopqrstuvwxyz0123456789", "f1", "f12", "space", "pageup",
+                    "ctrl", "cmd", "shift", "option", "cmd+shift+z", "option+left", "cmd+["):
+            with self.subTest(key=key):
+                action = parse(f"press {key}", self.view)
+                self.assertTrue(action.ends_turn)
+                self.assertEqual(native_line(action), action.line)
+        for key, ms in (("1", 15), ("shift", 1), ("left", 5000), ("ctrl+shift+k", 100), ("a+b+space", 320)):
+            with self.subTest(key=key):
+                action = parse(f"hold {key} {ms}", self.view)
+                self.assertEqual(action.verb, "press")
+                self.assertEqual(action.args, (key, ms))
+                self.assertTrue(action.ends_turn)
+                self.assertEqual(native_line(action), f"hold {key} {ms}")
+        for line in ("hold a -1", "hold b 0", "hold c 5001", "hold a+a 30", "press a+b",
+                     "hold a+b+c+d 100", "press f13", "press cmd+l 3000", "hold cmd+q 20",
+                     "press cmd+shift+q", "press ctrl+ctrl+k", "press cmd++k", "press cmd+option+escape"):
+            with self.subTest(line=line), self.assertRaises(ValueError):
+                parse(line, self.view)
 
     def test_open_accepts_a_single_app_name_only(self):
         for line in ('open Safari', 'open "  "', 'open "Safari" "other"', 'open "https://example.com"',
@@ -134,12 +187,33 @@ class CommandTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     native_line(action)
 
+    def test_turn_grammar_enforces_json_escapes_in_evidence_and_actions(self):
+        grammar = re.compile(TURN_PATTERN)
+        valid = r'"\"\\\/\b\f\n\r\t\u00Af 中文"'
+        self.assertIsNotNone(grammar.fullmatch(f"seen {valid}\nnote {valid}"))
+        for invalid in (r'"\q"', r'"\x20"', r'"\u123"', r'"\uZZZZ"', '"raw\ttab"'):
+            with self.subTest(value=invalid):
+                self.assertIsNone(grammar.fullmatch(f"seen {invalid}\npress tab"))
+                self.assertIsNone(grammar.fullmatch(f'seen "ok"\nnote {invalid}'))
+                with self.assertRaises(ValueError):
+                    parse(f"note {invalid}", self.view)
+
+    def test_history_bounds_match_the_turn_grammar(self):
+        grammar = re.compile(TURN_PATTERN)
+        for args in ("1", "10 1", "29", "30 999999999999999999"):
+            self.assertIsNotNone(grammar.fullmatch(f'seen "ok"\nhistory {args}'))
+            self.assertEqual(parse(f"history {args}", self.view).args, tuple(map(int, args.split())))
+        for args in ("0", "31", "1 0", "1 1000000000000000000"):
+            self.assertIsNone(grammar.fullmatch(f'seen "ok"\nhistory {args}'))
+            with self.assertRaises(ValueError):
+                parse(f"history {args}", self.view)
+
     def test_rejection_explains_the_format_without_copying_free_text(self):
         for line, error in [
             ("press cmd+q", "Unsupported key cmd+q"),
             ('press "private text"', "Unsupported key"),
             ('launch "private text"', "Unknown action launch"),
-            ("drag 4 5 6 7", "Unknown action drag"),
+            ("drag 4 5 6 7", "Select an image number"),
             ("```private text", "Markdown"),
             ("I will enter private text.", "Expected a command line"),
         ]:
@@ -201,6 +275,13 @@ class VisionTests(unittest.TestCase):
         self.assertTrue(before.changed(other))
         self.assertFalse(before.changed(changed, (450, 200)))
         self.assertTrue(before.changed(changed, (160, 80)))
+
+    def test_small_updates_have_a_region_even_when_the_window_is_stable(self):
+        before = Frame.decode(1, jpeg(), window_id=27)
+        check = Frame.decode(2, jpeg(patch=(96, 64, 104, 72)), window_id=27)
+        self.assertFalse(before.changed(check))
+        self.assertEqual(before.changed_region(check), (96, 64, 104, 72))
+        self.assertIsNone(before.changed_region(before))
 
     def test_stale_target_is_distinct_from_an_unrelated_small_update(self):
         screen = Screen()

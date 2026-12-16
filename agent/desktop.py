@@ -24,6 +24,8 @@ async def _launch(binary, *args, **kwargs):
         raise RuntimeError(f"Build {binary.name} first (see Makefile)")
     # Never pass the model credential to the capture process.
     env = {k: os.environ[k] for k in ("HOME", "TMPDIR", "PATH", "LANG", "USER") if k in os.environ}
+    if binary == CLIENT and os.getenv("SKYDIVE_FOREGROUND") == "1":
+        env["SKYDIVE_FOREGROUND"] = "1"
     return await asyncio.create_subprocess_exec(binary, *args, env=env, **kwargs)
 
 
@@ -37,6 +39,13 @@ async def _reap(proc):
 
 
 async def locate_text(click: TextClick) -> Command:
+    # Accessible names can describe controls whose labels are drawn beside them.
+    matches = [(x, y) for x, y, control in click.view.controls()
+               if control["name"].casefold() == click.label.casefold()]
+    if len(matches) == 1:
+        return Command("click", click.view.point(*matches[0]), click.line, click.view.frame.window_id)
+    if matches:
+        raise ValueError("Multiple controls have this label. Use pixel coordinates.")
     proc = await _launch(ROOT / ".build/text-point", stdin=asyncio.subprocess.PIPE,
                          stdout=asyncio.subprocess.PIPE)
     try:
@@ -159,8 +168,12 @@ class Desktop(Screen):
         if data := state.get("keyboard_window"):
             window = Frame.decode(self.current.seq, base64.b64decode(data, validate=True),
                                   window_id=state["window_id"])
+            window.controls = tuple(state.get("controls", ()))
         fields = ("keyboard_target", "target_visibility", "frontmost_app", "visible_apps")
-        return window, {key: state.get(key) for key in fields} if state else None
+        desktop = {key: state.get(key) for key in fields} if state else None
+        if desktop and state.get("keyboard_focus"):
+            desktop["keyboard_focus"] = state["keyboard_focus"]
+        return window, desktop
 
     async def observe(self, *, after_seq: int = -1):
         await self.latest(after_seq=after_seq)
@@ -168,15 +181,15 @@ class Desktop(Screen):
         # A click or Return may be acknowledged before the UI changes. Sample
         # the affected window until the transition settles, with a hard bound
         # for animations and actions that leave most pixels unchanged.
-        if self.settle and self.keyboard_window and window:
-            deadline = monotonic() + 1.5
+        if self.settle and self.keyboard_window:
+            deadline = monotonic() + .65
             while monotonic() < deadline:
-                changed = self.keyboard_window.changed(window)
-                await asyncio.sleep(.12)
+                changed = window and self.keyboard_window.changed_region(window)
+                await asyncio.sleep(.08)
                 newer, desktop = await self._snapshot()
-                stable = changed and newer and not window.changed(newer)
+                stable = changed and newer and not window.changed_region(newer)
                 window = newer
-                if not window or stable:
+                if stable:
                     break
         self.settle = False
         self.keyboard_window = window
@@ -187,16 +200,19 @@ class Desktop(Screen):
             # The display stream can't tell us whether a covered window changed.
             fresh, _ = await self._snapshot()
             if (not fresh or fresh.window_id != cmd.window_id or not self.keyboard_window
-                    or self.keyboard_window.changed(fresh, cmd.point)):
+                    or self.keyboard_window.stale(fresh, cmd)):
                 return "Stale window target. Observe again."
         key = secrets.token_hex(12)
         fut = self.pending[key] = asyncio.get_running_loop().create_future()
         try:
             await self._send("computer.commands", cmds=[{"cmd_id": key, "mode": self.mode,
                               "frame_seq": frame.seq, "line": native_line(cmd)}])
-            error = await asyncio.wait_for(fut, 6)
+            duration = cmd.args[-1] / 1000 if cmd.verb == "hold" or (
+                cmd.verb == "press" and len(cmd.args) == 2) else 0
+            error = await asyncio.wait_for(fut, 6 + duration)
             if not error:
-                self.settle = cmd.verb in {"click", "double"} or (cmd.verb == "press" and cmd.args == ("enter",))
+                self.settle = cmd.verb in {"click", "double", "right", "drag", "scroll"} or (
+                    cmd.verb == "press" and cmd.args == ("enter",))
             return error
         finally:
             del self.pending[key]

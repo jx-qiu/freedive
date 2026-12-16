@@ -24,13 +24,67 @@ struct WindowTarget {
         guard line.hasPrefix(prefix) else { return nil }
         let parsed = CommandParser.parse(String(line.dropFirst(prefix.count)), width: mapping.shotW, height: mapping.shotH)
         switch parsed?.command {
-        case .move, .click, .double, .scroll: return parsed
+        case .move, .click, .double, .scroll, .drag, .delta, .holdAt: return parsed
         default: return nil
         }
     }
 
     func matches(_ windows: [[String: Any]], focus: CGRect?) -> Bool {
         DesktopObservation.windowID(windows, pid: pid, focus: focus, expectedBounds: bounds) == id
+    }
+
+    func center(of rect: CGRect) -> [Int]? {
+        let p = CGPoint(x: rect.midX, y: rect.midY)
+        guard !rect.isEmpty, bounds.contains(p) else { return nil }
+        return [Int((p.x - bounds.minX) * CGFloat(mapping.shotW) / bounds.width),
+                Int((p.y - bounds.minY) * CGFloat(mapping.shotH) / bounds.height)]
+    }
+}
+
+/// A bounded map of visible controls. Read names, not editable field values.
+struct Control: Encodable {
+    let center: [Int]
+    let role: String
+    let name: String
+    let checked: Bool?
+    let focused: Bool?
+
+    static func visible(in window: AXNode, target: WindowTarget, focus: AXNode?) -> [Self] {
+        let deadline = ProcessInfo.processInfo.systemUptime + 0.08
+        var result = [Self]()
+        var pending = [(window, target.bounds)]
+        var remaining = 800
+        while let (node, clip) = pending.popLast(), remaining > 0, result.count < 36,
+              ProcessInfo.processInfo.systemUptime < deadline {
+            remaining -= 1
+            let role = node.role
+            if ["AXStaticText", "AXImage", "AXMenu", "AXMenuBar"].contains(role) { continue }
+            if AXNode.textRoles.contains(role) || AXNode.pressRoles.contains(role) {
+                guard !node.isSecure, node.enabled, let rect = node.frame,
+                      clip.contains(CGPoint(x: rect.midX, y: rect.midY)),
+                      let point = target.center(of: rect) else { continue }
+                var label = node.title
+                if label.isEmpty { label = node.label }
+                if label.isEmpty, AXNode.textRoles.contains(role) {
+                    label = node.string(kAXPlaceholderValueAttribute) ?? ""
+                }
+                let toggle = role == "AXCheckBox" || role == "AXRadioButton"
+                let checked = toggle ? (node.attr(kAXValueAttribute) as? NSNumber)?.boolValue : nil
+                let focused = focus.map { CFEqual($0.element, node.element) } == true
+                result.append(Self(center: point, role: String(role.dropFirst(2)),
+                                   name: String(label.prefix(64)), checked: checked, focused: focused ? true : nil))
+                continue
+            }
+            var viewport = clip
+            if role == "AXScrollArea", let frame = node.frame {
+                viewport = clip.intersection(frame)
+                if viewport.isEmpty { continue }
+            }
+            let children = node.attr(kAXVisibleChildrenAttribute) as? [AXUIElement]
+            let nodes = children.map { $0.map(AXNode.init) } ?? node.children
+            pending += nodes.prefix(remaining).reversed().map { ($0, viewport) }
+        }
+        return result
     }
 }
 
@@ -43,6 +97,8 @@ struct DesktopObservation: Encodable {
 
     var keyboard_window: Data?
     var window_id: CGWindowID?
+    var keyboard_focus: String?
+    var controls: [Control]?
 
     static func windows() -> [[String: Any]]? {
         CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]
@@ -62,6 +118,16 @@ struct DesktopObservation: Encodable {
            let (jpeg, target) = try? await snapshot(pid: pid, id: id) {
             state.keyboard_window = jpeg
             state.window_id = id
+            let app = AXNode.application(pid: pid)
+            if let window = app.node(kAXFocusedWindowAttribute), let rect = window.frame,
+               rect.insetBy(dx: -2, dy: -2).contains(target.bounds),
+               target.bounds.insetBy(dx: -2, dy: -2).contains(rect) {
+                let focused = app.focused
+                if let field = focused, !field.isSecure {
+                    state.keyboard_focus = field.role
+                }
+                state.controls = Control.visible(in: window, target: target, focus: focused)
+            }
             return (state, target)
         }
         return (state, nil)

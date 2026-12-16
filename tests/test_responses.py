@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 import httpx
 
-from agent.actions import BATCH_PATTERN
+from agent.actions import BATCH_PATTERN, TURN_PATTERN
 from agent.responses import ResponseError, Responses
 
 
@@ -31,6 +31,13 @@ async def read(client, *args, **kwargs):
 
 
 class ResponsesTests(unittest.IsolatedAsyncioTestCase):
+    def test_observation_precedes_a_valid_action_batch(self):
+        grammar = re.compile(TURN_PATTERN)
+        for command in ('scroll 1 down', 'type "22"\npress enter', 'done "confirmed"'):
+            self.assertIsNotNone(grammar.fullmatch('seen "22 shown"\n' + command))
+        for response in ('seen "ok"', 'seen "ok"\nscroll 2 near', 'seen "a"\nseen "b"\npress tab'):
+            self.assertIsNone(grammar.fullmatch(response))
+
     async def endpoint(self, *, stall=False, keep_alive=False, key=KEY, **options):
         self.connections = 0
         self.requests = []
@@ -90,14 +97,20 @@ class ResponsesTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(action["tool_choice"], "none")
         grammar = re.compile(action["structured_outputs"]["regex"])
         for batch in ('open "Calendar"', 'press cmd+n', 'press cmd+a\ntype "Maya"\npress enter',
-                      'type "A"\nclick 1 10 25', 'move 2 3 4\n' * 5 + 'scroll 2 3 4 0 20',
+                      'type "A"\nclick 1 10 25', 'move 2 3 4\n' * 5 + 'scroll 2 down 3 4 20',
+                      'press cmd+shift+z', 'press 9', 'press f12', 'press option+left',
+                      'hold shift+a+space 5000', 'hold ctrl 1', 'hold 1 15', 'right 1 4 5', 'drag 2 1 2 3 4',
+                      'delta 2 1 2 -4096 4096', 'hold 1 3 4 right 5000',
                       'click 2 4 5', 'click 2 "Settings"', 'double 2 4 5', 'inspect 2 3 4 5 6',
                       r'type "A \"quote\""', 'done "verified"', 'stop "need input"'):
             self.assertIsNotNone(grammar.fullmatch(batch), batch)
         for batch in ('open "Calendar"\npress cmd+n', 'click 1 4 5\ntype "x"', 'press enter\npress cmd+a',
-                      'scroll 1 4 5 0 20\nclick 1 4 5', 'read "x"\npress enter', 'type "x"\ndone "ok"',
+                      'scroll 1 down 4 5 20\nclick 1 4 5', 'read "x"\npress enter', 'type "x"\ndone "ok"',
                       'note "x"\nstop "blocked"', 'move 1 3 4\n' * 6 + 'press enter',
                       'wait 20\ntype "x"', 'done "ok"\npress escape', "press cmd+q",
+                      'press a\npress b', 'hold left 5\npress left', 'hold a 5001', 'press a+b', 'press cmd+l 3000',
+                      'press f13', 'hold 2 1 2 left 0', 'hold 1 3 4 right 5001', 'delta 1 2 3 -4097 4',
+                      'drag 2 1 2 3', 'right 2 1 2\npress tab', 'drag 2 1 2 3 4\npress tab',
                       'wait 3000', 'click 4 5', 'move 0 2 3', 'inspect 3 1 2 3 4', 'double 2 4 5\npress tab',
                       "Here's my plan", 'type "x" press enter', 'search "Maya"', 'follow 1'):
             self.assertIsNone(grammar.fullmatch(batch), batch)

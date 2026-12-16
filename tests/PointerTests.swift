@@ -5,6 +5,24 @@ import Testing
 @testable import FreefallCore
 
 @Suite struct PointerTests {
+    @Test func windowEventsCarryBothGlobalAndLocalCoordinates() throws {
+        let poster = CGEventPoster()
+        let point = CGPoint(x: -602, y: -91)
+        let event = try #require(CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown,
+                                         mouseCursorPosition: point, mouseButton: .left))
+        poster.route(event, to: .window(900001, 81, origin: CGPoint(x: -720, y: -200)), at: point)
+        #expect(event.location == point)
+        for field: UInt32 in [51, 91, 92] {
+            #expect(event.getIntegerValueField(CGEventField(rawValue: field)!) == 81)
+        }
+        if CGEventPoster.setWindowLocation != nil,
+           let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGEventGetWindowLocation") {
+            typealias GetLocation = @convention(c) (CGEvent) -> CGPoint
+            let location = unsafeBitCast(symbol, to: GetLocation.self)
+            #expect(location(event) == CGPoint(x: 118, y: 109))
+        }
+    }
+
     @Test func controllerDoesNotReceiveInputOrBecomeKeyboardTarget() {
         let poster = RecordingPoster()
         let executor = FreefallClient.Executor(mode: .background, poster: poster)
@@ -129,19 +147,40 @@ import Testing
         executor.performOpen = { _, _ in .success(pid) }
         #expect(executor.execute(.open(target: "Test"), mapping: nil).ok)
 
-        for action in ["move 100 300", "click 100 300", "double 100 300", "scroll 100 300 0 90"] {
+        for action in ["move 100 300", "click 100 300", "double 100 300", "scroll 100 300 0 90",
+                       "click 100 300 right", "drag 100 300 800 700", "delta 100 300 -20 40",
+                       "hold mouse 100 300 left 1", "hold mouse 100 300 right 5000"] {
             let cmd = try #require(target.parse("window 81 " + action)?.command)
             let result = executor.execute(cmd, mapping: target.mapping, window: target)
             #expect(result.ok)
             // Pixel centers in the 2× image are rounded to tenths of a point.
             #expect(result.cursor == CGPoint(x: -399.8, y: -749.8))
             #expect(!poster.log.isEmpty)
-            #expect(poster.log.allSatisfy { $0.1 == .window(pid, 81) })
+            #expect(poster.log.allSatisfy { $0.1 == .window(pid, 81, origin: bounds.origin) })
+            let events = poster.log.map(\.0)
+            switch cmd {
+            case .drag:
+                #expect(events.contains { $0.kind == .mouseDrag })
+                #expect(events.last?.kind == .mouseUp)
+                #expect(events.last?.x == -49.8 && events.last?.y == -549.8)
+            case .delta:
+                #expect(events.count == 1 && events.first?.kind == .mouseMove)
+                #expect(events.first?.dx == -10 && events.first?.dy == 20)
+            case .holdAt(_, _, let button, let ms):
+                #expect(events.map(\.kind) == [.mouseMove, .mouseDown, .sleep, .mouseUp])
+                #expect(events[1].button == button && events[2].ms == ms && events[3].button == button)
+            case .click(_, _, let button, _):
+                #expect(events[1].button == button && events.last?.button == button)
+            default: break
+            }
+            #expect(executor.held.isEmpty)
             #expect(executor.targetPID(at: nil) == pid)
             poster.clear()
         }
         for line in ["window 82 click 0 0", "window 81 click 1200 0", "window 81 move 0 800",
-                     "window 81 press enter", "window 81 drag 0 0 2 2", "window 81 click #2"] {
+                     "window 81 press enter", "window 81 drag 0 0 1200 2", "window 81 click #2",
+                     "window 81 hold mouse 0 0 left 5001", "window 81 hold mouse 1 1 right 0",
+                     "window 81 hold mouse -1 0 left 100", "window 81 hold a 10", "window 81 delta 0 0 4097 1"] {
             #expect(target.parse(line) == nil)
         }
         let click = try #require(target.parse("window 81 click 1 2")?.command)
@@ -151,6 +190,85 @@ import Testing
         executor.observedWindow = AXNode.application(pid: other)
         #expect(executor.execute(click, mapping: target.mapping, window: target).error == "stale_keyboard_window")
         #expect(poster.log.isEmpty)
+    }
+
+    @Test func scrollbarsUseContentTravelAndClampAtBothEnds() {
+        let next = FreefallClient.Executor.scrollValue
+        #expect(next(100, 0, 0, 0, 500, 900) == 0.25)
+        #expect(next(600, 0, 0, 0, 897, 1151) == 1)
+        #expect(next(-120, 0.5, 0, 1, 500, 980) == 0.25)
+        #expect(next(-500, 0.5, 0, 1, 500, 980) == 0)
+        #expect(next(100, 15, 10, 50, 500, 900) == 25)
+        #expect(next(10, 3, 0, 0, 500, 900) == nil)
+        #expect(next(10, 0, 0, 1, 500, 500) == nil)
+        #expect(next(10, 0, 0, 1, 0, 500) == nil)
+    }
+
+    @Test func keyboardHoldsOverlapAndReleaseInReverse() throws {
+        let poster = RecordingPoster()
+        let executor = FreefallClient.Executor(mode: .background, poster: poster)
+        executor.preferAX = false
+        executor.resolveOpen = { _ in .app(path: "/tmp/Test.app") }
+        executor.performOpen = { _, _ in .success(900001) }
+        #expect(executor.execute(.open(target: "Test"), mapping: nil).ok)
+        let chord = try #require(CommandParser.parse("hold shift+w+space 420")?.command)
+        #expect(executor.execute(chord, mapping: nil).ok)
+        let events = poster.log.map(\.0)
+        #expect(events.map(\.kind) == [.keyDown, .keyDown, .keyDown, .sleep, .keyUp, .keyUp, .keyUp])
+        #expect(events.compactMap(\.key) == ["shift", "w", "space", "space", "w", "shift"])
+        #expect(events[3].ms == 420 && events[4].flags == Keys.flags(for: ["shift"]))
+        #expect(events.last?.flags == 0 && executor.held.isEmpty)
+        for line in ["press 1", "press cmd+shift+7", "press ctrl+option+left", "press w", "hold a+d 5000"] {
+            let cmd = try #require(CommandParser.parse(line)?.command)
+            #expect(executor.execute(cmd, mapping: nil).ok)
+            #expect(executor.held.isEmpty)
+        }
+        #expect(poster.log.allSatisfy { $0.1 == .process(900001) })
+        for line in ["hold w 0", "hold shift+space 5001", "hold x -1", "hold w+w 20", "hold unknown 20"] {
+            #expect(CommandParser.parse(line)?.command == nil)
+        }
+    }
+
+    @Test func cancelledGesturesReleaseAtTheOriginalDestination() throws {
+        final class StopPoster: EventPoster {
+            var log: [(OSEvent, PostTarget)] = []
+            let cancel = DispatchSemaphore(value: 0)
+            func post(_ event: OSEvent, to target: PostTarget) throws {
+                log.append((event, target))
+                if event.kind == .mouseDown || (event.kind == .keyDown && event.key == "w") {
+                    cancel.signal()
+                }
+            }
+        }
+        let poster = StopPoster()
+        let executor = FreefallClient.Executor(mode: .background, poster: poster)
+        executor.preferAX = false
+        let bounds = CGRect(x: -350, y: -70, width: 300, height: 200)
+        let target = WindowTarget(pid: 900001, id: 31, bounds: bounds, width: 300, height: 200)
+        executor.currentWindows = { [[kCGWindowLayer as String: 0, kCGWindowOwnerPID as String: target.pid,
+                                     kCGWindowNumber as String: target.id, kCGWindowBounds as String: bounds.dictionaryRepresentation]] }
+        executor.resolveOpen = { _ in .app(path: "/tmp/Test.app") }
+        executor.performOpen = { _, _ in .success(target.pid) }
+        for line in ["hold shift+w 5000", "hold mouse 12 13 right 5000", "drag 20 20 90 90"] {
+            #expect(executor.execute(.open(target: "Test"), mapping: nil).ok)
+            poster.log.removeAll()
+            let cmd = try #require(CommandParser.parse(line)?.command)
+            let window = cmd.point == nil ? nil : target
+            let start = DispatchTime.now()
+            let result = executor.execute(cmd, mapping: target.mapping, window: window, cancel: poster.cancel)
+            #expect(!result.ok)
+            #expect(DispatchTime.now() < start + 1)
+            #expect(executor.held.isEmpty && executor.pressedAt == nil)
+            if window != nil {
+                #expect(poster.log.allSatisfy { $0.1 == .window(target.pid, target.id, origin: target.bounds.origin) })
+                #expect(poster.log.last?.0.kind == .mouseUp)
+                #expect(poster.log.last?.0.button == poster.log.first(where: { $0.0.kind == .mouseDown })?.0.button)
+            } else {
+                #expect(poster.log.allSatisfy { $0.1 == .process(target.pid) })
+                #expect(poster.log.map(\.0.kind) == [.keyDown, .keyDown, .keyUp, .keyUp])
+                #expect(poster.log.compactMap(\.0.key) == ["shift", "w", "w", "shift"])
+            }
+        }
     }
 
     @Test func observationsDistinguishExposedAndCoveredApps() throws {

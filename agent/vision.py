@@ -34,6 +34,7 @@ class Frame:
     local_time: float  # Local receipt time minus native encoding time.
     source: bytes = field(repr=False)
     window_id: int | None = None
+    controls: tuple = field(default=(), repr=False)
     # Keep only the normal view and the most recent inspection for this image.
     views: dict[str, tuple[tuple[int, ...], bytes]] = field(default_factory=dict, repr=False)
 
@@ -50,6 +51,20 @@ class Frame:
     @property
     def age_ms(self) -> int:
         return round((monotonic() - self.local_time) * 1000)
+
+    def changed_region(self, newer: "Frame"):
+        """Locate small UI updates, including checks and text edits, on a window."""
+        if self.window_id != newer.window_id or self.pixels.size != newer.pixels.size:
+            return (0, 0, *newer.pixels.size)
+        if self.source == newer.source:
+            return None
+        delta = ImageChops.difference(self.pixels.convert("L"), newer.pixels.convert("L"))
+        mask = delta.point([0] * 40 + [255] * 216)
+        return mask.getbbox() if mask.histogram()[255] >= 16 else None
+
+    def stale(self, newer, command):
+        return self.changed(newer, command.point) or (
+            command.destination is not None and self.changed(newer, command.destination))
 
     def changed(self, newer: "Frame", point: tuple[int, int] | None = None) -> bool:
         if self.window_id != newer.window_id:
@@ -102,7 +117,9 @@ class Screen:
         if self.stopped.is_set():
             raise RuntimeError(self.reason)
         latest = self.current
-        if command.window_id is None and observed.changed(latest, command.point):
+        targets_window = command.window_id is not None or (
+            self.keyboard_window is not None and command.verb in {"type", "press"})
+        if not targets_window and observed.stale(latest, command):
             return "Stale target. Observe again."
         error = await self.dispatch(command, latest)
         if not error:
@@ -161,6 +178,15 @@ class View:
             raise ValueError("Point outside current image")
         l, t, r, b = self.box
         return l + int((x + .5) * (r - l) / w), t + int((y + .5) * (b - t) / h)
+
+    def controls(self):
+        """Express accessible control centers in this image's pixel grid."""
+        l, t, r, b = self.box
+        width, height = self.size
+        for control in self.frame.controls:
+            x, y = control["center"]
+            if l <= x < r and t <= y < b:
+                yield (x - l) * width // (r - l), (y - t) * height // (b - t), control
 
     def crop(self, x: int, y: int, w: int, h: int):
         if w <= 0 or h <= 0:

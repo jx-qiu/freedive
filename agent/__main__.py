@@ -126,6 +126,8 @@ async def main(args):
     async with aclosing(Responses(args.base_url, args.model, key, reasoning=args.reasoning)) as model:
         await model.detect_vllm()
         mode = "Background control" if args.execute else "Preview only"
+        if args.execute and os.getenv("SKYDIVE_FOREGROUND") == "1":
+            mode = "Unattended control (can change keyboard focus)"
         print(f"{mode} · full display and targeted window (even if covered) sent to {model.url.hostname}"
               f" · {args.model!r} · reasoning {args.reasoning}"
               + (" · vLLM action grammar" if model.vllm else ""), flush=True)

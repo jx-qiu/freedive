@@ -8,14 +8,18 @@ index ee8b0be..45d2fd3 100644
 +        cfg.showsCursor = false
          cfg.queueDepth = 3
 diff --git a/app/Sources/FreefallClient/ClientSession.swift b/app/Sources/FreefallClient/ClientSession.swift
-index c7ebd87..c88673b 100644
+index c7ebd87..fc0b3d6 100644
 --- a/app/Sources/FreefallClient/ClientSession.swift
 +++ b/app/Sources/FreefallClient/ClientSession.swift
 @@ -112,2 +112,3 @@ public final class ClientSession {
      public let executor: Executor
 +    private var windowTarget: WindowTarget?
      public let connection: BrainConnection
-@@ -659,2 +660,16 @@ public final class ClientSession {
+@@ -150,2 +151,3 @@ public final class ClientSession {
+     var inFlight: WireCommand?
++    private var cancelInput: DispatchSemaphore?
+     let work = DispatchQueue(label: "freefall.exec")
+@@ -659,2 +661,16 @@ public final class ClientSession {
          switch env.type {
 +        case "desktop.observe":
 +            windowTarget = nil
@@ -32,7 +36,7 @@ index c7ebd87..c88673b 100644
 +                self.send("desktop.observation", state)
 +            }
          case EventType.sessionCreated:
-@@ -979,6 +994,8 @@ public final class ClientSession {
+@@ -979,6 +995,8 @@ public final class ClientSession {
          let ticket = generation
 -        let mapping = cmd.frame_seq.flatMap { frames[$0] } ?? latest
 -        let parsed = CommandParser.parse(cmd.line, width: mapping?.shotW, height: mapping?.shotH)
@@ -44,63 +48,114 @@ index c7ebd87..c88673b 100644
 -            var reason = "unparsed"
 +            var reason = isWindow ? "invalid_window_target" : "unparsed"
              if case .rejected(let r)? = parsed?.result { reason = r }
-@@ -997,3 +1014,3 @@ public final class ClientSession {
+@@ -997,3 +1015,3 @@ public final class ClientSession {
          }
 -        if let pt = command.point, history.isStale(seq: cmd.frame_seq, now: clock.now(), point: pt) {
 +        if window == nil, let pt = command.point, history.isStale(seq: cmd.frame_seq, now: clock.now(), point: pt) {
              finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
-@@ -1029,3 +1046,3 @@ public final class ClientSession {
+@@ -1026,2 +1044,4 @@ public final class ClientSession {
+         }
++        let cancel = DispatchSemaphore(value: 0)
++        cancelInput = cancel
+         work.async { [weak self] in
+@@ -1029,3 +1049,3 @@ public final class ClientSession {
              guard let self, self.generation == ticket else { return }
 -            let out = backend.execute(command, mapping: mapping)
-+            let out = backend.execute(command, mapping: mapping, window: window)
++            let out = backend.execute(command, mapping: mapping, window: window, cancel: cancel)
              DispatchQueue.main.async {
+@@ -1080,2 +1100,3 @@ public final class ClientSession {
+         inFlight = nil
++        cancelInput = nil
+         busy = !queue.isEmpty
+@@ -1129,2 +1150,5 @@ public final class ClientSession {
+         generation = UUID()
++        // Wake a timed hold or drag before waiting for the input queue.
++        cancelInput?.signal()
++        cancelInput = nil
+         let released = work.sync {
 diff --git a/app/Sources/FreefallClient/EventPoster.swift b/app/Sources/FreefallClient/EventPoster.swift
-index 5cfa609..0c03f10 100644
+index 5cfa609..abb9c64 100644
 --- a/app/Sources/FreefallClient/EventPoster.swift
 +++ b/app/Sources/FreefallClient/EventPoster.swift
 @@ -11,2 +11,4 @@ public enum PostTarget: Hashable, Sendable {
      case process(pid_t)
 +    /// A specific captured window, even when another window covers the point.
-+    case window(pid_t, CGWindowID)
++    case window(pid_t, CGWindowID, origin: CGPoint)
  }
-@@ -81,3 +83,17 @@ public final class CGEventPoster: EventPoster {
+@@ -56,3 +58,3 @@ public final class CGEventPoster: EventPoster {
+     /// The target app's on-screen window under `p`, else its frontmost normal window.
+-    public static func windowID(pid: pid_t, at p: CGPoint) -> CGWindowID? {
++    static func window(pid: pid_t, at p: CGPoint) -> PostTarget? {
+         guard let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+@@ -60,3 +62,3 @@ public final class CGEventPoster: EventPoster {
+         }
+-        var fallback: CGWindowID?
++        var fallback: PostTarget?
+         for w in info {
+@@ -67,4 +69,5 @@ public final class CGEventPoster: EventPoster {
+             let r = CGRect(x: b["X"] ?? 0, y: b["Y"] ?? 0, width: b["Width"] ?? 0, height: b["Height"] ?? 0)
+-            if r.contains(p) { return id }
+-            if fallback == nil { fallback = id }
++            let target = PostTarget.window(pid, id, origin: r.origin)
++            if r.contains(p) { return target }
++            if fallback == nil { fallback = target }
+         }
+@@ -81,3 +84,3 @@ public final class CGEventPoster: EventPoster {
          case .system: ev.post(tap: .cghidEventTap)
 -        case .process(let pid): ev.postToPid(pid)
-+        case .process(let pid), .window(let pid, _): ev.postToPid(pid)
-+        }
-+    }
++        case .process(let pid), .window(let pid, _, _): ev.postToPid(pid)
+         }
+@@ -85,2 +88,20 @@ public final class CGEventPoster: EventPoster {
+
++    // PID events skip WindowServer hit testing. AppKit also needs the destination
++    // window number and a location relative to its top left. The location setter
++    // is an optional, undocumented CoreGraphics symbol (see winctl's hit-test notes).
++    typealias WindowLocation = @convention(c) (CGEvent, CGPoint) -> Void
++    static let setWindowLocation = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGEventSetWindowLocation")
++        .map { unsafeBitCast($0, to: WindowLocation.self) }
 +
 +    func route(_ ev: CGEvent, to target: PostTarget, at point: CGPoint) {
-+        let id: CGWindowID?
-+        switch target {
-+        case .window(_, let captured): id = captured
-+        case .process(let pid): id = Self.windowID(pid: pid, at: point)
-+        case .system: return
-+        }
-+        // Events posted to a process skip WindowServer hit testing.
-+        if let id {
-+            ev.setIntegerValueField(Self.windowUnderPointer, value: Int64(id))
-+            ev.setIntegerValueField(Self.windowThatCanHandle, value: Int64(id))
-         }
-@@ -120,8 +136,3 @@ public final class CGEventPoster: EventPoster {
++        let resolved: PostTarget?
++        if case .process(let pid) = target { resolved = Self.window(pid: pid, at: point) }
++        else { resolved = target }
++        guard case .window(_, let id, let origin) = resolved else { return }
++        ev.setIntegerValueField(Self.windowUnderPointer, value: Int64(id))
++        ev.setIntegerValueField(Self.windowThatCanHandle, value: Int64(id))
++        ev.setIntegerValueField(CGEventField(rawValue: 51)!, value: Int64(id))
++        Self.setWindowLocation?(ev, CGPoint(x: point.x - origin.x, y: point.y - origin.y))
++    }
++
+     func mouseTypes(_ b: MouseButton) -> (down: CGEventType, up: CGEventType, drag: CGEventType, cg: CGMouseButton) {
+@@ -120,8 +141,7 @@ public final class CGEventPoster: EventPoster {
              }
 -            if case .process(let pid) = target, let wid = Self.windowID(pid: pid, at: point) {
 -                // Events posted to a process skip the window server's hit test;
 -                // without a window number AppKit cannot route the click.
 -                ev.setIntegerValueField(Self.windowUnderPointer, value: Int64(wid))
 -                ev.setIntegerValueField(Self.windowThatCanHandle, value: Int64(wid))
--            }
++            if e.kind == .mouseMove, e.dx != 0 || e.dy != 0 {
++                ev.setIntegerValueField(.mouseEventDeltaX, value: Int64(e.dx))
++                ev.setIntegerValueField(.mouseEventDeltaY, value: Int64(e.dy))
+             }
 +            route(ev, to: target, at: point)
              tag(ev, flags: e.flags)
-@@ -152,2 +163,3 @@ public final class CGEventPoster: EventPoster {
+@@ -152,2 +172,3 @@ public final class CGEventPoster: EventPoster {
              ev.location = point
 +            route(ev, to: target, at: point)
              tag(ev, flags: e.flags)
 diff --git a/app/Sources/FreefallClient/Executor.swift b/app/Sources/FreefallClient/Executor.swift
-index 97aafea..f364809 100644
+index 97aafea..c3d3cfc 100644
 --- a/app/Sources/FreefallClient/Executor.swift
 +++ b/app/Sources/FreefallClient/Executor.swift
-@@ -69,4 +69,11 @@ public final class Executor {
+@@ -9,3 +9,3 @@ public struct ExecOutcome: Sendable {
+     public var error: String?
+-    /// How it was done: "ax-press", "ax-focus", "ax-insert", "ax-value", "ax-confirm", "pid-events",
++    /// How it was done: "ax-press", "ax-focus", "ax-scroll", "ax-insert", "ax-value", "ax-confirm", "pid-events",
+     /// "hid-events", "dry-run", "virtual", "noop".
+@@ -67,6 +67,14 @@ public final class Executor {
+     public private(set) var pressedAt: CGPoint?
++    private var pressedTarget: PostTarget?
+     /// Our own pid, never targeted.
      let ownPID = ProcessInfo.processInfo.processIdentifier
 -    /// Where the last pid-targeted command went (keyboard follows the last click).
 +    /// Used for releasing held events. Hover and scroll do not change keyboard focus.
@@ -113,7 +168,11 @@ index 97aafea..f364809 100644
 +        Apps.pidAt(point, excluding: [ownPID])
 +    }
      /// Background mode tries AX before events. Off = always CGEventPostToPid.
-@@ -173,6 +180,4 @@ public final class Executor {
+@@ -140,2 +148,3 @@ public final class Executor {
+     public var frontmostPID: () -> pid_t? = { Apps.frontmost?.processIdentifier }
++    var allowActivation = ProcessInfo.processInfo.environment["SKYDIVE_FOREGROUND"] == "1"
+     /// How long drive mode waits for the target to come forward after a click.
+@@ -173,6 +182,4 @@ public final class Executor {
          }
 -        if let p = point, let pid = Apps.pidAt(p, excluding: [ownPID]) { return pid }
 -        if let last = lastPID { return last }
@@ -122,12 +181,12 @@ index 97aafea..f364809 100644
 +        if let p = point { return windowPID(p) }
 +        return keyboardPID
      }
-@@ -182,2 +187,16 @@ public final class Executor {
+@@ -182,2 +189,16 @@ public final class Executor {
      public func execute(_ cmd: Command, mapping: Mapping?) -> ExecOutcome {
 +        execute(cmd, mapping: mapping, window: nil)
 +    }
 +
-+    func execute(_ cmd: Command, mapping: Mapping?, window: WindowTarget?) -> ExecOutcome {
++    func execute(_ cmd: Command, mapping: Mapping?, window: WindowTarget?, cancel: DispatchSemaphore? = nil) -> ExecOutcome {
 +        if let window {
 +            let focus = AXNode.application(pid: window.pid).node(kAXFocusedWindowAttribute)
 +            let same = observedWindow.map { previous in
@@ -139,7 +198,7 @@ index 97aafea..f364809 100644
 +            }
 +        }
          let selection = selectedAll
-@@ -191,3 +210,8 @@ public final class Executor {
+@@ -191,3 +212,8 @@ public final class Executor {
          }
 -        if case .open(let name) = cmd { return open(name) }
 +        if case .open(let name) = cmd {
@@ -149,29 +208,55 @@ index 97aafea..f364809 100644
 +            return open(name)
 +        }
          // The picture travels with the wire command; the session calls copyPicture.
-@@ -240,3 +264,14 @@ public final class Executor {
+@@ -234,3 +260,3 @@ public final class Executor {
+             do {
+-                try postAll(planned, to: .system)
++                try postAll(planned, to: .system, cancel: cancel)
+             } catch {
+@@ -240,3 +266,15 @@ public final class Executor {
          case .background:
 -            return background(cmd, planned: planned, planHeld: planHeld, cursor: cursor, selection: selection)
 +            let focuses: Bool
 +            switch cmd {
-+            case .click, .double: focuses = true
++            case .click, .double, .drag, .holdAt: focuses = true
 +            default: focuses = false
 +            }
 +            if focuses {
 +                if window == nil { observedWindow = nil }
 +                lastFocused = nil
 +            }
-+            let result = background(cmd, planned: planned, planHeld: planHeld, cursor: cursor, selection: selection, window: window)
++            let result = background(cmd, planned: planned, planHeld: planHeld, cursor: cursor,
++                                    selection: selection, window: window, cancel: cancel)
 +            if focuses { keyboardPID = result.ok ? lastPID : nil }
 +            return result
          }
-@@ -271,3 +306,4 @@ public final class Executor {
+@@ -244,5 +282,10 @@ public final class Executor {
+
+-    func postAll(_ evs: [OSEvent], to target: PostTarget) throws {
++    func postAll(_ evs: [OSEvent], to target: PostTarget, cancel: DispatchSemaphore? = nil) throws {
+         do {
+             for e in evs {
++                if let cancel {
++                    // The same cancellation covers delays and partial chords.
++                    if cancel.wait(timeout: .now() + .milliseconds(e.ms)) == .success { throw CancellationError() }
++                    if e.kind == .sleep { continue }
++                }
+                 try poster.post(e, to: target)
+@@ -257,2 +300,3 @@ public final class Executor {
+                     held.button = e.button
++                    pressedTarget = target
+                     pressedAt = at ?? lastPoint  // `hold mouse` goes down where the last move left the pointer
+@@ -260,2 +304,3 @@ public final class Executor {
+                     held.button = nil
++                    pressedTarget = nil
+                     pressedAt = nil
+@@ -271,3 +316,4 @@ public final class Executor {
 
 -    func background(_ cmd: Command, planned: [OSEvent], planHeld: HeldState, cursor: CGPoint?, selection: SelectedAll?) -> ExecOutcome {
 +    func background(_ cmd: Command, planned: [OSEvent], planHeld: HeldState, cursor: CGPoint?, selection: SelectedAll?,
-+                    window: WindowTarget?) -> ExecOutcome {
++                    window: WindowTarget?, cancel: DispatchSemaphore?) -> ExecOutcome {
          func fail(_ why: String) -> ExecOutcome { ExecOutcome(ok: false, error: why, via: "none", planned: planned, cursor: cursor) }
-@@ -288,3 +324,8 @@ public final class Executor {
+@@ -288,3 +334,8 @@ public final class Executor {
 
 -        guard let pid = targetPID(at: cursor) else { return fail("no_target_app") }
 +        guard let pid = window?.pid ?? targetPID(at: cursor) else { return fail("no_target_app") }
@@ -181,19 +266,143 @@ index 97aafea..f364809 100644
 +                  CFEqual(current.element, observedWindow.element) else { return fail("stale_keyboard_window") }
 +        }
          if !held.isEmpty && lastPID != pid {
-@@ -303,2 +344,6 @@ public final class Executor {
+@@ -295,3 +346,3 @@ public final class Executor {
+         if let selection, case .type(let text) = cmd {
+-            return replaceSelection(selection, text: text, pid: pid, requested: nil, planned: planned)
++            return replaceSelection(selection, text: text, pid: pid, requested: nil, planned: planned, cancel: cancel)
+         }
+@@ -301,4 +352,13 @@ public final class Executor {
+         switch preferAX ? cmd : .wait(ms: 0) {
++        case .scroll(_, _, let dx, let dy) where (dx == 0) != (dy == 0):
++            if let p = cursor, let hit = app.elementOrDeepest(at: p),
++               axScroll(hit, at: p, window: window, vertical: dx == 0, delta: dx == 0 ? dy : dx) {
++                return ExecOutcome(ok: true, via: "ax-scroll", postedAt: clock.now(), planned: planned, cursor: p)
++            }
+         case .click(_, _, let button, let count) where button == .left && count == 1:
              if let p = cursor, let hit = app.elementOrDeepest(at: p) {
 +                if window != nil {
 +                    guard let observedWindow, let owner = hit.node(kAXWindowAttribute),
 +                          CFEqual(owner.element, observedWindow.element) else { break }
 +                }
                  if let out = axClick(hit, planned: planned, cursor: p) { return out }
-@@ -326,3 +371,3 @@ public final class Executor {
+@@ -323,6 +383,18 @@ public final class Executor {
+
++        // Some custom views discard inactive-window button events. Only an
++        // unattended run may activate the target, and only for raw mouse input.
++        if allowActivation, let window, planned.contains(where: { $0.kind == .mouseDown }),
++           frontmostPID() != pid {
++            guard app.set(kAXFrontmostAttribute, kCFBooleanTrue), waitFrontmost(pid) else {
++                return fail("activation_failed")
++            }
++            guard let observedWindow, let current = app.node(kAXFocusedWindowAttribute),
++                  CFEqual(observedWindow.element, current.element),
++                  window.matches(currentWindows() ?? [], focus: current.frame) else {
++                return fail("stale_keyboard_window")
++            }
++        }
+         // Fallback: events to the process; the real pointer stays put.
+-        let t = clock.now()
          do {
 -            try postAll(planned, to: .process(pid))
-+            try postAll(planned, to: window.map { .window(pid, $0.id) } ?? .process(pid))
++            try postAll(planned, to: window.map { .window(pid, $0.id, origin: $0.bounds.origin) } ?? .process(pid), cancel: cancel)
          } catch {
-@@ -566,4 +611,9 @@ public final class Executor {
+@@ -330,2 +402,3 @@ public final class Executor {
+         }
++        let t = clock.now()
+         var observed: [String: String] = ["pid": String(pid)]
+@@ -335,2 +408,47 @@ public final class Executor {
+
++    /// Convert a displacement in points to the range exposed by a scrollbar.
++    static func scrollValue(delta: Int, value: Double, low: Double, high: Double,
++                            viewport: Double, content: Double) -> Double? {
++        // Some writable scrollbars report zero for both limits but use a normalized value.
++        let upper = low == 0 && high == 0 ? 1 : high
++        guard viewport > 0, content > viewport, low < upper, value >= low, value <= upper else { return nil }
++        let target = value + Double(delta) * (upper - low) / (content - viewport)
++        return min(upper, max(low, target))
++    }
++
++    /// Wheel events posted to a PID do not retain the mouse window fields.
++    /// Prefer the nearest scrollbar in the captured window, where available.
++    func axScroll(_ hit: AXNode, at point: CGPoint, window: WindowTarget?, vertical: Bool, delta: Int) -> Bool {
++        let attribute = vertical ? kAXVerticalScrollBarAttribute : kAXHorizontalScrollBarAttribute
++        let dimension: KeyPath<CGRect, CGFloat> = vertical ? \.height : \.width
++        var current: AXNode? = hit
++        for _ in 0..<32 {
++            guard let node = current, node.role != kAXWindowRole else { break }
++            current = node.parent
++            guard let bar = node.node(attribute), bar.role == kAXScrollBarRole, bar.enabled,
++                  let viewport = node.frame, viewport.contains(point) else { continue }
++            if window != nil {
++                guard let observedWindow, let owner = node.node(kAXWindowAttribute),
++                      CFEqual(owner.element, observedWindow.element) else { return false }
++            }
++            guard bar.isSettable(kAXValueAttribute),
++                  let value = (bar.attr(kAXValueAttribute) as? NSNumber)?.doubleValue else { return false }
++            let low = (bar.attr(kAXMinValueAttribute) as? NSNumber)?.doubleValue ?? 0
++            let high = (bar.attr(kAXMaxValueAttribute) as? NSNumber)?.doubleValue ?? 1
++            let children = (node.attr(kAXContentsAttribute) as? [AXUIElement])?.map(AXNode.init) ?? node.children
++            let extent = children.compactMap { $0.frame?[keyPath: dimension] }.max() ?? 0
++            guard let next = Self.scrollValue(delta: delta, value: value, low: low, high: high,
++                                              viewport: viewport[keyPath: dimension], content: extent) else { return false }
++            if next == value { continue } // At the edge, let an enclosing area scroll.
++            guard bar.set(kAXValueAttribute, NSNumber(value: next)) else { return false }
++            for attempt in 0...4 {
++                if attempt > 0 { usleep(10_000) }
++                if let after = (bar.attr(kAXValueAttribute) as? NSNumber)?.doubleValue,
++                   delta > 0 ? after > value : after < value { return true }
++            }
++            return false
++        }
++        return false
++    }
++
+     /// Press a button-like element, or focus a text element.
+@@ -428,3 +546,4 @@ public final class Executor {
+     /// whole result, even when the original text already matched.
+-    func replaceSelection(_ selection: SelectedAll, text: String, pid: pid_t, requested: AXNode?, planned: [OSEvent]) -> ExecOutcome {
++    func replaceSelection(_ selection: SelectedAll, text: String, pid: pid_t, requested: AXNode?,
++                          planned: [OSEvent], cancel: DispatchSemaphore? = nil) -> ExecOutcome {
+         let field = selection.field
+@@ -437,9 +556,31 @@ public final class Executor {
+         let expected = Self.normalizeAXText(text)
+-        guard let attribute = [kAXSelectedTextAttribute, kAXValueAttribute].first(where: field.isSettable),
+-              field.set(attribute, text), waitForAXValue(field, matching: { Self.normalizeAXText($0) == expected }) != nil else {
+-            // An ambiguous write must never be retried as an append.
+-            return ExecOutcome(ok: false, error: "replacement_unverified", via: "none")
++        func verified() -> Bool {
++            waitForAXValue(field) { Self.normalizeAXText($0) == expected } != nil
++        }
++        if let attribute = [kAXSelectedTextAttribute, kAXValueAttribute].first(where: field.isSettable) {
++            _ = field.set(attribute, text)
++            if verified() {
++                return ExecOutcome(ok: true, via: attribute == kAXSelectedTextAttribute ? "ax-insert" : "ax-value",
++                                   postedAt: t, observed: field.summary(), planned: planned)
++            }
++        }
++
++        // Some controls accept the AX request but ignore the edit. A plain type
++        // can still replace the selection if the same field is unchanged.
++        let failed = ExecOutcome(ok: false, error: "replacement_unverified", via: "none")
++        func unchanged() -> Bool {
++            selection.matchesFocus(nil) && field.readValue() == value && field.readRange() == selection.range
++        }
++        guard requested == nil, !planned.isEmpty, unchanged() else { return failed }
++        do {
++            try postAll(planned, to: .process(pid), cancel: cancel)
++        } catch {
++            return ExecOutcome(ok: false, error: "\(error)", via: "pid-events", planned: planned)
+         }
+-        return ExecOutcome(ok: true, via: attribute == kAXSelectedTextAttribute ? "ax-insert" : "ax-value",
+-                           postedAt: t, observed: field.summary(), planned: planned)
++        guard verified() else {
++            // A retry must replace the still-selected text, never append it.
++            if unchanged() { selectedAll = selection }
++            return failed
++        }
++        return ExecOutcome(ok: true, via: "pid-events", postedAt: clock.now(), observed: field.summary(), planned: planned)
+     }
+@@ -566,4 +707,9 @@ public final class Executor {
      /// bring it forward (drive); background opens without taking focus.
 -    /// Returns an error string or nil. Replaceable in tests.
 -    public var performOpen: (OpenTarget, Bool) -> String? = { target, activate in
@@ -205,7 +414,7 @@ index 97aafea..f364809 100644
 +    }
 +    public var performOpen: (OpenTarget, Bool) -> Result<pid_t, OpenFailure> = { target, activate in
          let ws = NSWorkspace.shared
-@@ -572,3 +622,7 @@ public final class Executor {
+@@ -572,3 +718,7 @@ public final class Executor {
          let done = DispatchSemaphore(value: 0)
 -        var failed = false
 +        var result: Result<pid_t, OpenFailure> = .failure(.failed)
@@ -214,7 +423,7 @@ index 97aafea..f364809 100644
 +            done.signal()
 +        }
          switch target {
-@@ -576,27 +630,15 @@ public final class Executor {
+@@ -576,27 +726,15 @@ public final class Executor {
              if let browser {
 -                ws.open([url], withApplicationAt: browser, configuration: cfg) { _, e in
 -                    failed = e != nil
@@ -250,11 +459,11 @@ index 97aafea..f364809 100644
 +        if done.wait(timeout: .now() + 5) == .timedOut { return .failure(.timeout) }
 +        return result
      }
-@@ -605,3 +647,2 @@ public final class Executor {
+@@ -605,3 +743,2 @@ public final class Executor {
      public var targetBrowser: () -> URL? = { nil }
 -    public var defaultHandler: (URL) -> URL? = { NSWorkspace.shared.urlForApplication(toOpen: $0) }
 
-@@ -658,16 +699,21 @@ public final class Executor {
+@@ -658,16 +795,21 @@ public final class Executor {
          }
 -        let t = clock.now()
 -        if let err = performOpen(target, mode == .drive) { return fail(err) }
@@ -288,17 +497,17 @@ index 97aafea..f364809 100644
 +                lastPID = pid
 +                keyboardPID = pid
              case .folder: break
-@@ -676,3 +722,3 @@ public final class Executor {
+@@ -676,3 +818,3 @@ public final class Executor {
          var observed = ["open": kind]
 -        if mode == .drive, case .app(let path) = target, let pid = runningPID(path),
 +        if mode == .drive, case .app(let path) = target,
             let app = NSRunningApplication(processIdentifier: pid), app.bundleURL?.path == path {
-@@ -680,3 +726,3 @@ public final class Executor {
+@@ -680,3 +822,3 @@ public final class Executor {
          }
 -        return ExecOutcome(ok: true, via: "workspace", postedAt: t, observed: observed)
 +        return ExecOutcome(ok: true, via: "workspace", postedAt: clock.now(), observed: observed)
      }
-@@ -711,8 +757,2 @@ public final class Executor {
+@@ -711,8 +853,2 @@ public final class Executor {
 
 -    /// The running process for an app bundle path. Replaceable in tests.
 -    public var runningPID: (String) -> pid_t? = { path in
@@ -307,6 +516,95 @@ index 97aafea..f364809 100644
 -    }
 -
      // MARK: element commands (press #N, type #N "...", focus #N)
+@@ -867,2 +1003,3 @@ public final class Executor {
+         pressedAt = nil
++        defer { pressedTarget = nil }
+         switch mode {
+@@ -871,3 +1008,3 @@ public final class Executor {
+         case .background:
+-            if let pid = lastPID { for e in evs { try? poster.post(e, to: .process(pid)) } }
++            if let pid = lastPID { for e in evs { try? poster.post(e, to: pressedTarget ?? .process(pid)) } }
+         }
+diff --git a/app/Sources/FreefallCore/Commands.swift b/app/Sources/FreefallCore/Commands.swift
+index 9689392..b9888ea 100644
+--- a/app/Sources/FreefallCore/Commands.swift
++++ b/app/Sources/FreefallCore/Commands.swift
+@@ -27,2 +27,5 @@ public enum Command: Equatable, Sendable {
+     case move(x: Int, y: Int)
++    case delta(x: Int, y: Int, dx: Int, dy: Int)
++    case holdAt(x: Int, y: Int, button: MouseButton, ms: Int)
++    case holdKeys(keys: [String], ms: Int)
+     case click(x: Int, y: Int, button: MouseButton, count: Int)
+@@ -96,2 +99,4 @@ public enum Command: Equatable, Sendable {
+         case .move: return "move"
++        case .delta: return "delta"
++        case .holdAt, .holdKeys: return "hold"
+         case .click: return "click"
+@@ -127,3 +132,4 @@ public enum Command: Equatable, Sendable {
+         switch self {
+-        case .move(let x, let y), .click(let x, let y, _, _), .double(let x, let y), .scroll(let x, let y, _, _):
++        case .move(let x, let y), .click(let x, let y, _, _), .double(let x, let y), .scroll(let x, let y, _, _),
++             .delta(let x, let y, _, _), .holdAt(let x, let y, _, _):
+             return (x, y)
+@@ -153,3 +159,3 @@ public enum CommandParser {
+     static let verbs: Set<String> = Set([
+-        "move", "click", "double", "drag", "scroll", "type", "press", "hold", "release",
++        "move", "delta", "click", "double", "drag", "scroll", "type", "press", "hold", "release",
+         "wait", "inspect", "say", "done", "task", "note", "focus", "open", "point", "ink", "copy",
+@@ -312,2 +318,7 @@ public enum CommandParser {
+         switch verb {
++        case "delta":
++            guard tokens.count == 4, let v = nums(tokens, 4), inBounds(v[0], v[1]),
++                  (-4096...4096).contains(v[2]), (-4096...4096).contains(v[3])
++            else { return bad("delta needs X Y DX DY within range") }
++            return ok(.delta(x: v[0], y: v[1], dx: v[2], dy: v[3]))
+         case "move", "double":
+@@ -357,2 +368,14 @@ public enum CommandParser {
+             guard let first = tokens.first else { return bad("\(verb) needs KEY") }
++            if verb == "hold", tokens.count > (first == "mouse" ? 2 : 1) {
++                guard let ms = Int(tokens.last!), (1...5000).contains(ms) else { return bad("hold must be 1-5000 ms") }
++                if first == "mouse" {
++                    guard tokens.count == 5, let x = Int(tokens[1]), let y = Int(tokens[2]), inBounds(x, y),
++                          let button = MouseButton(rawValue: tokens[3]), button != .middle
++                    else { return bad("hold mouse needs X Y left|right MS") }
++                    return ok(.holdAt(x: x, y: y, button: button, ms: ms))
++                }
++                guard tokens.count == 2, let keys = Keys.parseCombo(first), Set(keys).count == keys.count
++                else { return bad("hold needs KEY[+KEY] MS") }
++                return ok(.holdKeys(keys: keys, ms: ms))
++            }
+             if first.lowercased() == "mouse" {
+diff --git a/app/Sources/FreefallCore/EventPlan.swift b/app/Sources/FreefallCore/EventPlan.swift
+index 9e4fd5f..fd12da6 100644
+--- a/app/Sources/FreefallCore/EventPlan.swift
++++ b/app/Sources/FreefallCore/EventPlan.swift
+@@ -91,2 +91,26 @@ public enum EventPlanner {
+         switch cmd {
++        case .delta(let x, let y, let dx, let dy):
++            guard let mapping else { throw PlanError.noMapping }
++            let (gx, gy) = try g(x, y)
++            let (mx, my) = mapping.scaleDelta(Double(dx), Double(dy))
++            return [OSEvent(.mouseMove, x: gx, y: gy, flags: f, dx: Int(mx.rounded()), dy: Int(my.rounded()))]
++        case .holdAt(let x, let y, let button, let ms):
++            let (gx, gy) = try g(x, y)
++            return [OSEvent(.mouseMove, x: gx, y: gy, flags: f),
++                    OSEvent(.mouseDown, x: gx, y: gy, button: button, flags: f),
++                    OSEvent(.sleep, ms: ms),
++                    OSEvent(.mouseUp, x: gx, y: gy, button: button, flags: f)]
++        case .holdKeys(let keys, let ms):
++            // Timed chords press all keys together, then release them in reverse.
++            let order = (keys.filter(Keys.isModifier) + keys.filter { !Keys.isModifier($0) })
++                .filter { !held.keys.contains($0) }
++            var evs: [OSEvent] = []
++            for key in order {
++                evs += try plan(.hold(key: key), mapping: mapping, held: &held)
++            }
++            evs.append(OSEvent(.sleep, ms: ms))
++            for key in order.reversed() {
++                evs += try plan(.release(key: key), mapping: mapping, held: &held)
++            }
++            return evs
+         case .move(let x, let y):
 diff --git a/app/Sources/freefall-client/Connect.swift b/app/Sources/freefall-client/Connect.swift
 index 1c276d6..4a92cd3 100644
 --- a/app/Sources/freefall-client/Connect.swift
@@ -346,15 +644,66 @@ index 457426b..1cc3edc 100644
 +            ex.performOpen = { target, _ in opened.append(target); return .success(4242) }
              #expect(ex.open("Autre").ok)
 diff --git a/app/Tests/FreefallClientTests/BackgroundSelectAllTests.swift b/app/Tests/FreefallClientTests/BackgroundSelectAllTests.swift
-index 79b3a5a..799b201 100644
+index 79b3a5a..8a30228 100644
 --- a/app/Tests/FreefallClientTests/BackgroundSelectAllTests.swift
 +++ b/app/Tests/FreefallClientTests/BackgroundSelectAllTests.swift
-@@ -33,4 +33,3 @@ import Testing
+@@ -30,7 +30,6 @@ import Testing
+
+-    func executor() -> Executor {
+-        let ex = Executor(mode: .background, poster: RecordingPoster())
++    func executor(poster: EventPoster = RecordingPoster()) -> Executor {
++        let ex = Executor(mode: .background, poster: poster)
          ex.resolveOpen = { _ in .app(path: "/tmp/FixtureApp.app") }
 -        ex.performOpen = { _, _ in nil }
 -        ex.runningPID = { _ in 42 }
 +        ex.performOpen = { _, _ in .success(42) }
          _ = ex.execute(.open(target: "FixtureApp"), mapping: nil)  // route plain type to the stub pid
+@@ -104,3 +103,44 @@ import Testing
+         #expect(ex.execute(.type(text: "新月"), mapping: nil).error == "replacement_unverified")
+-        #expect(input.writes.count == 1 && ex.postedCount == 0)
++        #expect(ex.postedCount == 1 && ex.selectedAll != nil)
++        #expect(ex.execute(.type(text: "新月"), mapping: nil).error == "replacement_unverified")
++        #expect(input.writes == [kAXSelectedTextAttribute, kAXSelectedTextAttribute])
++        #expect(input.value == "海棠")
++    }
++
++    @Test func unchangedSelectionAllowsVerifiedUnicodeToTheSameProcess() {
++        final class InputPoster: EventPoster {
++            let input = Field()
++            var targets: [PostTarget] = []
++            func post(_ event: OSEvent, to target: PostTarget) throws {
++                targets.append(target)
++                #expect(event.kind == .unicode)
++                let text = try #require(event.text)
++                input.value = (input.value as NSString).replacingCharacters(in: input.range, with: text)
++                input.range = NSRange(location: input.value.utf16.count, length: 0)
++            }
++        }
++        let poster = InputPoster(), ex = executor(poster: poster)
++        var field = poster.input.field()
++        field.set = { _, _ in true }
++        _ = ex.selectAll(field: field, pid: 42, planned: []) { _ in true }
++        let out = ex.execute(.type(text: "新月🍐"), mapping: nil)
++        #expect(out.ok && out.via == "pid-events")
++        #expect(poster.targets == [.process(42)])
++        #expect(poster.input.value == "新月🍐" && ex.selectedAll == nil)
++    }
++
++    @Test func ambiguousAXWritesNeverFallBackToTyping() {
++        for change in ["focus", "value", "range"] {
++            let ex = executor(), input = Field()
++            var field = input.field()
++            field.set = { _, _ in
++                if change == "focus" { input.focused = false }
++                if change == "value" { input.value = "海风" }
++                if change == "range" { input.range = NSRange(location: 2, length: 0) }
++                return true
++            }
++            _ = ex.selectAll(field: field, pid: 42, planned: []) { _ in input.focused }
++            #expect(ex.execute(.type(text: "新月"), mapping: nil).error == "replacement_unverified")
++            #expect(ex.postedCount == 0 && ex.selectedAll == nil)
++        }
+     }
 diff --git a/app/Tests/FreefallClientTests/GuideTests.swift b/app/Tests/FreefallClientTests/GuideTests.swift
 index e040f70..06e6154 100644
 --- a/app/Tests/FreefallClientTests/GuideTests.swift
