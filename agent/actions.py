@@ -32,7 +32,7 @@ click IMAGE "visible text"
 click IMAGE X Y
 double IMAGE X Y
 right IMAGE X Y
-drag IMAGE X Y X2 Y2
+drag IMAGE X Y to X2 Y2
 hold IMAGE X Y left|right MS
 move IMAGE X Y
 delta IMAGE X Y DX DY
@@ -87,7 +87,7 @@ _DELTA = r'-?([0-9]{1,3}|[1-3][0-9]{3}|40[0-8][0-9]|409[0-6])'
 _IMAGE_ARGS = {
     "move": _XY, "click": _XY, "double": _XY, "right": _XY,
     "hold": rf'{_XY} (left|right) {_HOLD_MS}',
-    "drag": rf'{_XY} {_XY}', "inspect": rf'{_XY} {_XY}',
+    "drag": rf'{_XY} to {_XY}', "inspect": rf'{_XY} {_XY}',
     "scroll": rf'(up|down|left|right)( {_XY} [1-9][0-9]{{0,3}})?',
     "delta": rf'{_XY} {_DELTA} {_DELTA}',
 }
@@ -187,7 +187,7 @@ def parse(line: str, view: View, second: View | None = None) -> Command | TextCl
         else:
             args = view.point(int(x), int(y))
             if verb == "drag":
-                args += view.point(*map(int, tail))
+                args += view.point(*map(int, tail[1:]))
             elif verb == "hold":
                 args += (tail[0], int(tail[1]))
             elif verb == "delta":

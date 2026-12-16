@@ -385,7 +385,7 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
             await observe(ws, **state)
             frame_seen, _ = await task
             click = Command("click", (60, 70), "click 2 60 70", window_id=55)
-            drag = Command("drag", (230, 110, 60, 70), "drag 2 230 110 60 70", window_id=55)
+            drag = Command("drag", (230, 110, 60, 70), "drag 2 230 110 to 60 70", window_id=55)
             changed = state | dict(keyboard_window=base64.b64encode(jpeg(patch=(46, 55, 75, 84))).decode())
             for cmd, fresh in ((click, {}), (click, state | dict(window_id=56)), (click, changed), (drag, changed)):
                 task = asyncio.create_task(screen.act(cmd, frame_seen))

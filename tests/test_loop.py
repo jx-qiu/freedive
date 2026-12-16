@@ -395,7 +395,7 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
             return self.screen.current, {"keyboard_target": "Editor"}
 
         self.screen.observe = observe
-        for action in ("scroll 2 down", "press pagedown", "drag 1 10 10 10 90", "click 2 90 60", "wait 1"):
+        for action in ("scroll 2 down", "press pagedown", "drag 1 10 10 to 10 90", "click 2 90 60", "wait 1"):
             with self.subTest(action=action):
                 windows = iter([first, last, last])
                 model = Model([action], ['done "Read"'])

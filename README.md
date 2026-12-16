@@ -91,7 +91,7 @@ For small labels, `click 2 "Save As"` checks accessible control names in the ima
 
 When an interaction leaves the window largely unchanged, the client can also use local text recognition to supply up to 32 short text lines and their centers. This gives the model coordinates on custom-drawn interfaces. Only the last matching image's results are reused. Recognized text can contain sensitive information or transcription errors. The model receives it as an observation, and the agent never redirects a click automatically.
 
-The [action language](agent/actions.py) includes right clicks, dragging, relative movement and timed input. For example, `drag 2 310 400 310 200` drags within the keyboard window, `scroll 2 down` scrolls from its center and `hold shift+right 300` holds the chord for 300 ms. A key or button hold lasts at most five seconds. Cancellation releases held input. Both ends of a drag are checked before starting.
+The [action language](agent/actions.py) includes right clicks, dragging, relative movement and timed input. For example, `drag 2 310 400 to 310 200` drags within the keyboard window, `scroll 2 down` scrolls from its center and `hold shift+right 300` holds the chord for 300 ms. A key or button hold lasts at most five seconds. Cancellation releases held input. Both ends of a drag are checked before starting.
 
 Streamed text takes precedence. If the provider sends text only in a final event, the planner uses it once after successful completion. If a completed response is blank, the planner retries up to twice with a newer frame and refreshed app state. Each attempt counts toward the turn and time limits, including in preview. A refusal, an incomplete response or a transport failure ends the instruction without an automatic retry.
 

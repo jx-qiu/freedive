@@ -54,7 +54,7 @@ async def main():
             view = View(frame, 768)
             lines = ('open "TextEdit"', "press cmd+n", "press cmd+a", "press cmd+f",
                      'open "Safari"', "press cmd+l", "click 1 40 70", "double 1 40 70",
-                     "right 1 40 70", "drag 1 40 70 90 95", "delta 1 40 70 -5 15",
+                     "right 1 40 70", "drag 1 40 70 to 90 95", "delta 1 40 70 -5 15",
                      "hold 1 40 70 left 25", "hold 1 40 70 right 25",
                      "press f2", "press 7", "press option+left", "hold shift+a+space 25",
                      'type "Test"', "press enter", "scroll 1 up 50 50 100",
