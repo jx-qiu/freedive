@@ -5,6 +5,19 @@ import Testing
 @testable import FreefallCore
 
 @Suite struct PointerTests {
+    @Test func applicationNamesNeverResolveToFolderAliases() {
+        let executor = FreefallClient.Executor(mode: .dryRun, poster: RecordingPoster())
+        for name in ["Home", "Music"] {
+            let path = "/System/Applications/\(name).app"
+            if FileManager.default.fileExists(atPath: path) {
+                #expect(executor.resolveOpen(name) == .app(path: path))
+            }
+        }
+        if case .folder = executor.resolveOpen("Downloads") {
+            Issue.record("The open action only accepts application names")
+        }
+    }
+
     @Test func onlySingleGraphicSymbolsBecomeLandmarks() {
         #expect(Control.symbol("☰") == "☰")
         #expect(Control.symbol("✎") == "✎")

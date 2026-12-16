@@ -144,7 +144,7 @@ index 5cfa609..abb9c64 100644
 +            route(ev, to: target, at: point)
              tag(ev, flags: e.flags)
 diff --git a/app/Sources/FreefallClient/Executor.swift b/app/Sources/FreefallClient/Executor.swift
-index 97aafea..ab372df 100644
+index 97aafea..baa19ee 100644
 --- a/app/Sources/FreefallClient/Executor.swift
 +++ b/app/Sources/FreefallClient/Executor.swift
 @@ -9,3 +9,3 @@ public struct ExecOutcome: Sendable {
@@ -380,7 +380,9 @@ index 97aafea..ab372df 100644
 +                return ExecOutcome(ok: true, via: attribute == kAXSelectedTextAttribute ? "ax-insert" : "ax-value",
 +                                   postedAt: t, observed: field.summary(), planned: planned)
 +            }
-+        }
+         }
+-        return ExecOutcome(ok: true, via: attribute == kAXSelectedTextAttribute ? "ax-insert" : "ax-value",
+-                           postedAt: t, observed: field.summary(), planned: planned)
 +
 +        // Some controls accept the AX request but ignore the edit. A plain type
 +        // can still replace the selection if the same field is unchanged.
@@ -393,9 +395,7 @@ index 97aafea..ab372df 100644
 +            try postAll(planned, to: .process(pid), cancel: cancel)
 +        } catch {
 +            return ExecOutcome(ok: false, error: "\(error)", via: "pid-events", planned: planned)
-         }
--        return ExecOutcome(ok: true, via: attribute == kAXSelectedTextAttribute ? "ax-insert" : "ax-value",
--                           postedAt: t, observed: field.summary(), planned: planned)
++        }
 +        guard verified() else {
 +            // A retry must replace the still-selected text, never append it.
 +            if unchanged() { selectedAll = selection }
@@ -403,7 +403,21 @@ index 97aafea..ab372df 100644
 +        }
 +        return ExecOutcome(ok: true, via: "pid-events", postedAt: clock.now(), observed: field.summary(), planned: planned)
      }
-@@ -566,4 +708,9 @@ public final class Executor {
+@@ -548,11 +690,6 @@ public final class Executor {
+
+-    /// Name -> app or folder on this Mac (OpenTarget), else a running app by
+-    /// name or bundle id. Replaceable in tests.
++    /// The agent supplies application names. Folder aliases can shadow real apps.
+     public var resolveOpen: (String) -> OpenTarget? = { name in
+         let fm = FileManager.default
+-        let isFolder: (String) -> Bool = { p in
+-            var dir: ObjCBool = false
+-            return fm.fileExists(atPath: p, isDirectory: &dir) && dir.boolValue && !NSWorkspace.shared.isFilePackage(atPath: p)
+-        }
+-        if let t = OpenTarget.resolve(name, home: fm.homeDirectoryForCurrentUser.path, isFolder: isFolder,
++        if let t = OpenTarget.resolve(name, home: fm.homeDirectoryForCurrentUser.path, isFolder: { _ in false },
+                                       list: { (try? fm.contentsOfDirectory(atPath: $0)) ?? [] }) {
+@@ -566,4 +703,9 @@ public final class Executor {
      /// bring it forward (drive); background opens without taking focus.
 -    /// Returns an error string or nil. Replaceable in tests.
 -    public var performOpen: (OpenTarget, Bool) -> String? = { target, activate in
@@ -415,7 +429,7 @@ index 97aafea..ab372df 100644
 +    }
 +    public var performOpen: (OpenTarget, Bool) -> Result<pid_t, OpenFailure> = { target, activate in
          let ws = NSWorkspace.shared
-@@ -572,3 +719,7 @@ public final class Executor {
+@@ -572,3 +714,7 @@ public final class Executor {
          let done = DispatchSemaphore(value: 0)
 -        var failed = false
 +        var result: Result<pid_t, OpenFailure> = .failure(.failed)
@@ -424,7 +438,7 @@ index 97aafea..ab372df 100644
 +            done.signal()
 +        }
          switch target {
-@@ -576,27 +727,15 @@ public final class Executor {
+@@ -576,27 +722,15 @@ public final class Executor {
              if let browser {
 -                ws.open([url], withApplicationAt: browser, configuration: cfg) { _, e in
 -                    failed = e != nil
@@ -460,11 +474,11 @@ index 97aafea..ab372df 100644
 +        if done.wait(timeout: .now() + 5) == .timedOut { return .failure(.timeout) }
 +        return result
      }
-@@ -605,3 +744,2 @@ public final class Executor {
+@@ -605,3 +739,2 @@ public final class Executor {
      public var targetBrowser: () -> URL? = { nil }
 -    public var defaultHandler: (URL) -> URL? = { NSWorkspace.shared.urlForApplication(toOpen: $0) }
 
-@@ -658,16 +796,21 @@ public final class Executor {
+@@ -658,16 +791,21 @@ public final class Executor {
          }
 -        let t = clock.now()
 -        if let err = performOpen(target, mode == .drive) { return fail(err) }
@@ -498,17 +512,17 @@ index 97aafea..ab372df 100644
 +                lastPID = pid
 +                keyboardPID = pid
              case .folder: break
-@@ -676,3 +819,3 @@ public final class Executor {
+@@ -676,3 +814,3 @@ public final class Executor {
          var observed = ["open": kind]
 -        if mode == .drive, case .app(let path) = target, let pid = runningPID(path),
 +        if mode == .drive, case .app(let path) = target,
             let app = NSRunningApplication(processIdentifier: pid), app.bundleURL?.path == path {
-@@ -680,3 +823,3 @@ public final class Executor {
+@@ -680,3 +818,3 @@ public final class Executor {
          }
 -        return ExecOutcome(ok: true, via: "workspace", postedAt: t, observed: observed)
 +        return ExecOutcome(ok: true, via: "workspace", postedAt: clock.now(), observed: observed)
      }
-@@ -711,8 +854,2 @@ public final class Executor {
+@@ -711,8 +849,2 @@ public final class Executor {
 
 -    /// The running process for an app bundle path. Replaceable in tests.
 -    public var runningPID: (String) -> pid_t? = { path in
@@ -517,11 +531,11 @@ index 97aafea..ab372df 100644
 -    }
 -
      // MARK: element commands (press #N, type #N "...", focus #N)
-@@ -867,2 +1004,3 @@ public final class Executor {
+@@ -867,2 +999,3 @@ public final class Executor {
          pressedAt = nil
 +        defer { pressedTarget = nil }
          switch mode {
-@@ -871,3 +1009,3 @@ public final class Executor {
+@@ -871,3 +1004,3 @@ public final class Executor {
          case .background:
 -            if let pid = lastPID { for e in evs { try? poster.post(e, to: .process(pid)) } }
 +            if let pid = lastPID { for e in evs { try? poster.post(e, to: pressedTarget ?? .process(pid)) } }
