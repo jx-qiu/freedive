@@ -33,15 +33,28 @@ class Frame:
     captured: float | None  # Native session clock shared with command results.
     local_time: float  # Local receipt time minus native encoding time.
     source: bytes = field(repr=False)
+    window_id: int | None = None
     # Keep only the normal view and the most recent inspection for this image.
     views: dict[str, tuple[tuple[int, ...], bytes]] = field(default_factory=dict, repr=False)
+
+    @classmethod
+    def decode(cls, seq, jpeg, *, window_id=None, captured=None, encoding_s=0):
+        received = monotonic() - encoding_s
+        with Image.open(BytesIO(jpeg)) as image:
+            if image.format != "JPEG" or image.width * image.height > 16_000_000:
+                raise ValueError("Bad source frame")
+            rgb = image.convert("RGB")
+        thumb = rgb.resize((128, 80), Image.Resampling.BILINEAR).convert("L")
+        return cls(seq, rgb, thumb, captured, received, jpeg, window_id)
 
     @property
     def age_ms(self) -> int:
         return round((monotonic() - self.local_time) * 1000)
 
     def changed(self, newer: "Frame", point: tuple[int, int] | None = None) -> bool:
-        if self.seq == newer.seq or self.pixels is newer.pixels:
+        if self.window_id != newer.window_id:
+            return True
+        if self.pixels is newer.pixels:
             return False
         if self.pixels.size != newer.pixels.size:
             return True
@@ -61,7 +74,7 @@ class Frame:
 class Screen:
     def __init__(self):
         self.current: Frame | None = None
-        self.keyboard_window: bytes | None = None
+        self.keyboard_window: Frame | None = None
         self.updated = asyncio.Event()
         self.stopped = asyncio.Event()
         self.reason = "User interrupted"
@@ -77,25 +90,19 @@ class Screen:
     def push(self, seq: int, jpeg: bytes, *, captured: float | None = None, encoding_s: float = 0):
         if self.current and seq <= self.current.seq:
             return
-        local_time = monotonic() - encoding_s
         if self.current and jpeg == self.current.source:
             # An identical heartbeat still satisfies a post-action capture barrier.
-            self.current = replace(self.current, seq=seq, captured=captured, local_time=local_time)
+            self.current = replace(self.current, seq=seq, captured=captured, local_time=monotonic() - encoding_s)
             self.updated.set()
             return
-        with Image.open(BytesIO(jpeg)) as image:
-            if image.format != "JPEG" or image.width * image.height > 16_000_000:
-                raise ValueError("Bad source frame")
-            rgb = image.convert("RGB")
-        thumb = rgb.resize((128, 80), Image.Resampling.BILINEAR).convert("L")
-        self.current = Frame(seq, rgb, thumb, captured, local_time, jpeg)
+        self.current = Frame.decode(seq, jpeg, captured=captured, encoding_s=encoding_s)
         self.updated.set()
 
     async def act(self, command, observed: Frame):
         if self.stopped.is_set():
             raise RuntimeError(self.reason)
         latest = self.current
-        if observed.changed(latest, command.point):
+        if command.window_id is None and observed.changed(latest, command.point):
             return "Stale target. Observe again."
         error = await self.dispatch(command, latest)
         if not error:

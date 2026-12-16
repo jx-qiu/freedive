@@ -9,7 +9,7 @@ from math import ceil
 from PIL import Image
 
 from agent.actions import native_line, parse
-from agent.vision import Screen, View, fit
+from agent.vision import Frame, Screen, View, fit
 
 
 def jpeg(size=(512, 256), patch=None):
@@ -29,13 +29,46 @@ class CommandTests(unittest.TestCase):
         cls.view = View(screen.current, 32)  # 256 x 128, 2x backing
 
     def test_full_image_coordinates_and_native_scaling(self):
-        click = parse("click 85 105", self.view)
+        click = parse("click 1 85 105", self.view)
         self.assertEqual(click.point, (171, 211))
         self.assertEqual(native_line(click, .5, .5), "click 85 105")
-        self.assertEqual(parse("move 255 127", self.view).point, (511, 255))
-        scroll = parse("scroll 0 0 -40 480", self.view)
+        self.assertEqual(parse("move 1 255 127", self.view).point, (511, 255))
+        scroll = parse("scroll 1 0 0 -40 480", self.view)
         self.assertEqual(native_line(scroll), "scroll 1 1 -40 480")
-        self.assertEqual(native_line(parse("double 85 105", self.view)), "double 171 211")
+        self.assertEqual(native_line(parse("double 1 85 105", self.view)), "double 171 211")
+
+    def test_window_commands_use_the_selected_image_and_native_window(self):
+        window = View(Frame.decode(1, jpeg(), window_id=123), 128)
+        self.assertEqual(window.size, (512, 256))
+        for verb in ("click", "double", "move", "scroll"):
+            with self.subTest(verb=verb):
+                delta = " -30 180" if verb == "scroll" else ""
+                display = parse(f"{verb} 1 85 105{delta}", self.view, window)
+                target = parse(f"{verb} 2 85 105{delta}", self.view, window)
+                self.assertEqual(native_line(display), f"{verb} 171 211{delta}")
+                self.assertEqual(native_line(target), f"window 123 {verb} 85 105{delta}")
+                self.assertEqual(target.ends_turn, display.ends_turn)
+        self.assertEqual(parse("click 2 511 255", self.view, window).point, (511, 255))
+        for line in ("click 1 511 255", "click 2 512 255", "inspect 2 511 255 1 2"):
+            with self.subTest(line=line), self.assertRaises(ValueError):
+                parse(line, self.view, window)
+
+    def test_window_inspection_preserves_the_source_and_crop_offset(self):
+        window = View(Frame.decode(1, jpeg(), window_id=42), 32)
+        region = parse("inspect 2 64 32 128 64", self.view, window)
+        self.assertEqual(region.window_id, 42)
+        self.assertEqual(region.args, (128, 64, 384, 192))
+        detail = View(window.frame, 8, region.args)
+        click = parse("click 2 127 63", self.view, detail)
+        self.assertEqual(native_line(click), "window 42 click 383 191")
+
+    def test_missing_or_invalid_image_never_falls_back_to_the_display(self):
+        for action, args in (("click", "5 6"), ("double", "5 6"), ("move", "5 6"),
+                             ("scroll", "5 6 2 3"), ("inspect", "5 6 2 3")):
+            for selector in ("", "0 ", "2 ", "3 ", "-1 "):
+                line = f"{action} {selector}{args}"
+                with self.subTest(line=line), self.assertRaises(ValueError):
+                    parse(line, self.view)
 
     def test_cross_app_commands_require_a_new_observation(self):
         for line in (
@@ -49,7 +82,7 @@ class CommandTests(unittest.TestCase):
                 self.assertTrue(cmd.ends_turn)
                 self.assertIsNone(cmd.point)
                 self.assertEqual(native_line(cmd), line)
-        for line in ("click 5 6", "double 5 6", "scroll 5 6 0 20"):
+        for line in ("click 1 5 6", "double 1 5 6", "scroll 1 5 6 0 20"):
             self.assertTrue(parse(line, self.view).ends_turn)
 
     def test_editing_preserves_focus(self):
@@ -59,7 +92,7 @@ class CommandTests(unittest.TestCase):
                 cmd = parse(line, self.view)
                 self.assertFalse(cmd.ends_turn)
                 self.assertEqual(native_line(cmd), line)
-        self.assertFalse(parse("move 5 6", self.view).ends_turn)
+        self.assertFalse(parse("move 1 5 6", self.view).ends_turn)
 
     def test_open_accepts_a_single_app_name_only(self):
         for line in ('open Safari', 'open "  "', 'open "Safari" "other"', 'open "https://example.com"',
@@ -69,17 +102,17 @@ class CommandTests(unittest.TestCase):
                 parse(line, self.view)
 
     def test_inspection_maps_edges_and_crop_relative_points(self):
-        full = parse("inspect 0 0 256 128", self.view)
+        full = parse("inspect 1 0 0 256 128", self.view)
         self.assertEqual(full.args, (0, 0, 512, 256))
-        region = parse("inspect 64 32 128 64", self.view)
+        region = parse("inspect 1 64 32 128 64", self.view)
         self.assertEqual(region.args, (128, 64, 384, 192))
         detail = View(self.view.frame, 8, region.args)
         self.assertEqual(detail.size, (128, 64))
-        self.assertEqual(parse("click 0 0", detail).point, (129, 65))
-        self.assertEqual(parse("click 127 63", detail).point, (383, 191))
-        self.assertEqual(parse("inspect 127 63 1 1", detail).args, (382, 190, 384, 192))
+        self.assertEqual(native_line(parse("click 2 0 0", self.view, detail)), "click 129 65")
+        self.assertEqual(parse("click 2 127 63", self.view, detail).point, (383, 191))
+        self.assertEqual(parse("inspect 2 127 63 1 1", self.view, detail).args, (382, 190, 384, 192))
         with self.assertRaises(ValueError):
-            parse("click 128 64", detail)
+            parse("click 2 128 64", self.view, detail)
 
     def test_quoted_text_and_nonphysical_commands(self):
         typed = parse(r'type "Search \"Jev\" 中文 🚀"', self.view)
@@ -117,14 +150,14 @@ class CommandTests(unittest.TestCase):
 
     def test_invalid_arguments_or_actions_are_refused(self):
         for line in [
-            "", "click 1", "click 1.5 2", "click 4 4 4", "click -1 0", "click 0 128",
-            "move 256 0", "double 256 0", "inspect 1 1 0 4", "inspect 0 0 2 -1",
-            "inspect 255 127 2 1", "inspect 0 -1 1 1", "history 0", "history 31",
+            "", "click 1", "click 1 1.5 2", "click 1 4 4 4", "click 1 -1 0", "click 1 0 128",
+            "move 1 256 0", "double 1 256 0", "inspect 1 1 1 0 4", "inspect 1 0 0 2 -1",
+            "inspect 1 255 127 2 1", "inspect 1 0 -1 1 1", "history 0", "history 31",
             "history 1 0", "history 1 1 1", "history -1 10",
-            "press cmd+space", "press cmd+tab", "press cmd+backtick",
+            "press cmd+space", "press cmd+tab", "press cmd+backtick", 'search "Maya"', "follow 1",
             "wait -1", "wait 2001", "press cmd+q", "shell whoami", 'write "missing"',
             'type ""', 'type "unclosed', 'type "x" press enter', r'type "a\nb"',
-            r'note "\u0000"', 'type "' + "x" * 2001 + '"', "click 0 0\npress enter",
+            r'note "\u0000"', 'type "' + "x" * 2001 + '"', "click 1 0 0\npress enter",
         ]:
             with self.subTest(line=line), self.assertRaises(ValueError):
                 parse(line, self.view)
@@ -159,6 +192,15 @@ class VisionTests(unittest.TestCase):
                 self.assertLessEqual(ceil(x / 32) * ceil(y / 32), budget)
         with self.assertRaises(ValueError):
             fit(512, 256, 0)
+
+    def test_window_identity_and_pixels_can_change_between_display_frames(self):
+        source = jpeg()
+        before = Frame.decode(7, source, window_id=12)
+        other = Frame.decode(7, source, window_id=13)
+        changed = Frame.decode(7, jpeg(patch=(148, 68, 172, 92)), window_id=12)
+        self.assertTrue(before.changed(other))
+        self.assertFalse(before.changed(changed, (450, 200)))
+        self.assertTrue(before.changed(changed, (160, 80)))
 
     def test_stale_target_is_distinct_from_an_unrelated_small_update(self):
         screen = Screen()

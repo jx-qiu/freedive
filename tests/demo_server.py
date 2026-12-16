@@ -43,11 +43,11 @@ class _Search:
             return [
                 'note "Check the result heading after using the Search button. The text field alone cannot confirm a successful search."',
                 'write "query" "Jev"',
-                f"inspect 0 0 {w} {h}",
+                f"inspect 1 0 0 {w} {h}",
             ]
         if self.step == 1:
             self.step = 2
-            return [f"click {round(298*w/720)} {round(150*h/440)}"]
+            return [f"click 1 {round(298*w/720)} {round(150*h/440)}"]
         if self.step == 2:
             self.step = 3
             return ['read "query"']
@@ -59,7 +59,7 @@ class _Search:
                 raise ValueError("Expected the query from task memory")
             self.before = results
             self.step = 4
-            return ['type "Jev"', f"click {round(623*w/720)} {round(150*h/440)}"]
+            return ['type "Jev"', f"click 1 {round(623*w/720)} {round(150*h/440)}"]
         if ImageChops.difference(results, self.before).getextrema()[1] < 24:
             return ["wait 250"]
         return ['done "Results for Jev"']

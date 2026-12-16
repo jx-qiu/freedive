@@ -8,7 +8,7 @@ Run `make cursor-demo` and move your mouse. The agent's colored pointer visits f
 
 In `make live`, the colored pointer shows where the agent is acting. The native client sends actions through macOS Accessibility or to the process owning the window at that point. Your mouse stays under your control. To work side by side, leave the agent's window visible and use a different app. The agent's typing goes to the app it last clicked or opened, even if you switch to another app. Scrolling and hovering do not redirect its typing.
 
-Both of you still share a desktop, clipboard and the state of each app. Editing the same field can interfere with the task. Opening an app in the background can leave it covered. The agent can read the targeted window separately and send keystrokes to it. Clicks still go to the window on top at that point. Some apps ignore background events.
+Both of you still share a desktop, clipboard and the state of each app. Editing the same field can interfere with the task. Opening an app in the background can leave it covered. The agent can target that window directly with keys, clicks and scrolling. Desktop clicks go to the window on top at the selected point. Some apps ignore background events.
 
 The [operator prompt](agent/actions.py) tells the model to handle routine decisions, setup, recovery and verification itself. It can switch apps or use a different approach within your instructions. It should finish independent work before asking for help. The prompt requires clear user authorization for sending messages, purchases and deleting user data. These are instructions to the model. Live mode has no separate confirmation dialog for each action.
 
@@ -25,7 +25,7 @@ make live
 
 1. Check the output of `make doctor`. Enable Screen Recording and Accessibility for your terminal or the client listed by macOS in System Settings → Privacy & Security. Confirm that Screen Recording and Post events pass. Enable Input Monitoring for the global double-Escape stop shortcut. Reopen the terminal if macOS asks.
 2. Run `make live`. The ignored `local.mk` on this Mac supplies the endpoint and model. The terminal shows the destination host and waits for your instruction.
-3. Move the pointer onto the display you want to use. Enter an instruction and press Return. Keep the relevant windows on that display. The native client uses the full display under the pointer when each instruction starts.
+3. Move the pointer onto the display you want to use. Enter an instruction and press Return. That display stays in image 1 for the entire instruction. Image 2 can show a window on another display. The agent can act independently on either image.
 4. To steer the agent, return to the terminal, type the correction and press Return. The agent also waits for follow-ups after finishing. Each instruction gets a fresh set of screen observations and keeps the session's memory.
 
 **Both `make live` and `make preview` send full-display images, app names, visibility and task text to the configured provider.** When the agent has a keyboard target, the provider can also receive an image of its window, even if it is covered or on another display. Close sensitive windows and hide notifications before starting. `make live` executes background actions without asking on each action. `make preview` simulates the first nonblank plan for each instruction. `make demo` runs a separate, local AppKit test with a scripted server and no desktop capture.
@@ -83,6 +83,10 @@ The model can return **one to six actions per observation**, one per line. It ca
 
 The planner checks each command before dispatch and waits for its acknowledgment. If the target becomes stale, a command is invalid or an action fails, the planner discards the remainder of that response. Actions that already ran stay in history. You can interrupt at any time.
 
+Pointer and inspection commands start with the image number. For example, `click 1 220 90` targets the desktop at (220, 90), and `click 2 220 90` uses the second image’s own pixel grid. The same rule applies to `double`, `move`, `scroll` and `inspect`. Each image has its origin at the top left. A missing image or an out-of-bounds point is rejected.
+
+For small labels, `click 2 "Save As"` asks Apple Vision to locate the text in the second image on demand. A unique match on one line becomes an ordinary click at the matched text's center. Matching ignores case and allows spaces in the requested label to be absent in the recognized text. Missing or ambiguous text produces no click. The model can still use coordinates for icons, stylized text or repeated labels.
+
 Streamed text takes precedence. If the provider sends text only in a final event, the planner uses it once after successful completion. If a completed response is blank, the planner retries up to twice with a newer frame and refreshed app state. Each attempt counts toward the turn and time limits, including in preview. A refusal, an incomplete response or a transport failure ends the instruction without an automatic retry.
 
 ### Local vLLM
@@ -107,17 +111,21 @@ Live commands run with the permissions of that shell. Terminal output is visible
 
 During an instruction, ScreenCaptureKit continuously streams the display to the local agent over a loopback WebSocket, at up to 30 fps. Consecutive byte-identical JPEGs reuse the decoded image, its normal view and the latest inspection. Each capture still has its own sequence number and timestamp. Each visual Responses request automatically includes the newest eligible frame. The model never has to request a screenshot. Only selected images go to the provider. New frames continue to arrive locally while the model generates a response.
 
-Each visual turn, including an `inspect` turn, gets a fresh [desktop snapshot](native/DesktopObservation.swift) alongside the image. The agent's `keyboard_target` starts as `null` and can differ from the user's `frontmost_app`. Its `target_visibility` can be `visible`, `covered`, `hidden`, `no window on display`, or `unknown`. The `visible_apps` list includes apps with at least some exposed normal window area on the captured display.
+Each visual turn gets a fresh [desktop snapshot](native/DesktopObservation.swift) alongside the image. The agent's `keyboard_target` starts empty and can differ from the user's frontmost app. Visibility distinguishes visible, covered, hidden, on another display, no window on display and unknown.
 
-The client estimates visibility from window bounds and stacking order once per turn. Transparent regions and changes between the frame and the snapshot can affect the estimate. The metadata excludes window titles, field contents and process IDs. It stays out of task history and summaries.
+The client estimates visibility from window bounds and stacking order. Transparent regions and changes between the frame and the snapshot can affect the estimate. The process that macOS returns at launch receives background input, even when the app is installed through an alias.
 
-On ordinary turns the second image, when available, shows the keyboard window at up to 1,280 pixels on its long edge. It is for reading only. The client matches the app's Accessibility focus to a window owned by that process. When no focus bounds are available it uses the app's frontmost normal window. If an observed Accessibility window changes before keyboard dispatch, the command fails and the agent observes again. A detail inspection uses the second image slot for the requested crop instead.
+Image 2 normally shows the keyboard window at up to 1,280 pixels on its long edge. The client matches the app's Accessibility focus to a window owned by that process. When focus bounds are unavailable it uses the app's frontmost normal window. Before sending pointer input it rechecks the window identity and the pixels around the target. The native client maps image pixels to global macOS points using the observed window’s bounds and addresses input to that process and window. Images from other displays can have negative global coordinates.
 
-After input, the planner compares the frame's capture time with the time macOS posted the action. If a newer frame is already buffered, the planner uses it immediately, even if it arrived before the command acknowledgment. Otherwise it waits for the stream. When capture timestamps are unavailable, it uses the next frame after acknowledgment. The model gets the estimated frame age and a reminder that an app may still be updating. It can issue `wait 200` to check again.
+A detail inspection temporarily replaces image 2 with a crop. Actions on that crop map back to the original display or window. If the source changes before inspection, the agent gets a fresh observation instead.
+
+After input, the planner compares the frame's capture time with the time macOS posted the action. If a newer frame is already buffered, it is eligible immediately, even if it arrived before the command acknowledgment. Otherwise the planner waits for the stream. When capture timestamps are unavailable, it uses the next frame after acknowledgment.
+
+After a click, double-click or Return, the client also checks for a change in the targeted window and waits for the image to stabilize. It polls for up to 1.5 seconds, so a visually unchanged window can add that much latency. The model gets the estimated display frame age and can issue `wait 200` to check again.
 
 ## Agent design
 
-The same model drafts a short plan from the goal and task history before the first observation. The plan stays in memory for that instruction and offers guidance only. Only the action stream can send desktop input.
+The same model drafts a short plan from the goal and task history before the first observation. The plan covers remaining work and how to verify the result. The model chooses the apps, actions and images for each step. Each observation describes the available images and keyboard target, followed by the same output rules regardless of which windows are visible. Only the action stream can send desktop input.
 
 In live mode, a proposed `done` triggers a separate check against the current goal, action record and the images used for that decision. This check excludes the proposed plan. If the model identifies an unmet requirement, the planner records the feedback, discards the proposed plan and observes again. This costs one extra request at the start and one per proposed completion. The check relies on the model's interpretation of the evidence.
 

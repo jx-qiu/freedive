@@ -2,6 +2,38 @@ import AppKit
 import FreefallCore
 import ScreenCaptureKit
 
+/// A window image has its own pixel grid and may be on any display. Keep the
+/// original mapping in the client rather than trusting coordinates from the wire.
+struct WindowTarget {
+    let pid: pid_t
+    let id: CGWindowID
+    let bounds: CGRect
+    let mapping: Mapping
+
+    init(pid: pid_t, id: CGWindowID, bounds: CGRect, width: Int, height: Int) {
+        self.pid = pid
+        self.id = id
+        self.bounds = bounds
+        mapping = Mapping(shotW: width, shotH: height, display: DisplayGeometry(
+            id: id, x: bounds.minX, y: bounds.minY, widthPt: bounds.width, heightPt: bounds.height,
+            scale: Double(width) / bounds.width))
+    }
+
+    func parse(_ line: String) -> ParsedLine? {
+        let prefix = "window \(id) "
+        guard line.hasPrefix(prefix) else { return nil }
+        let parsed = CommandParser.parse(String(line.dropFirst(prefix.count)), width: mapping.shotW, height: mapping.shotH)
+        switch parsed?.command {
+        case .move, .click, .double, .scroll: return parsed
+        default: return nil
+        }
+    }
+
+    func matches(_ windows: [[String: Any]], focus: CGRect?) -> Bool {
+        DesktopObservation.windowID(windows, pid: pid, focus: focus, expectedBounds: bounds) == id
+    }
+}
+
 /// The agent routes keys independently of the user's frontmost app.
 struct DesktopObservation: Encodable {
     let keyboard_target: String?
@@ -10,44 +42,52 @@ struct DesktopObservation: Encodable {
     let visible_apps: [String]?
 
     var keyboard_window: Data?
+    var window_id: CGWindowID?
 
-    static func read(display: DisplayGeometry, keyboardPID: pid_t?, focus: CGRect?) async -> Self {
+    static func windows() -> [[String: Any]]? {
+        CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]
+    }
+
+    static func read(display: DisplayGeometry, keyboardPID: pid_t?, focus: CGRect?) async -> (Self, WindowTarget?) {
         let target = keyboardPID.flatMap { NSRunningApplication(processIdentifier: $0) }
-        let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
-                                                 kCGNullWindowID) as? [[String: Any]]
+        let windows = Self.windows()
         var state = Self(display: CGRect(x: display.x, y: display.y, width: display.widthPt, height: display.heightPt),
                          windows: windows, frontmost: Apps.frontmost?.localizedName,
                          keyboard: target.flatMap { app in
                              guard !app.isTerminated, let name = app.localizedName ?? app.bundleIdentifier else { return nil }
                              return (app.processIdentifier, name, app.isHidden)
-                         })
+                         }, focus: focus)
         if let pid = keyboardPID, state.keyboard_target != nil, state.target_visibility != "hidden",
-           let id = windowID(windows ?? [], pid: pid, focus: focus) {
-            state.keyboard_window = try? await snapshot(pid: pid, id: id)
+           let id = windowID(windows ?? [], pid: pid, focus: focus),
+           let (jpeg, target) = try? await snapshot(pid: pid, id: id) {
+            state.keyboard_window = jpeg
+            state.window_id = id
+            return (state, target)
         }
-        return state
+        return (state, nil)
     }
 
     /// Match Accessibility focus in global points. Without AX, use WindowServer's
     /// front-to-back order within the target app, including covered windows.
-    static func windowID(_ windows: [[String: Any]], pid: pid_t, focus: CGRect?) -> CGWindowID? {
+    static func windowID(_ windows: [[String: Any]], pid: pid_t, focus: CGRect?, expectedBounds: CGRect? = nil) -> CGWindowID? {
         for window in windows {
             guard window[kCGWindowLayer as String] as? Int == 0,
                   window[kCGWindowOwnerPID as String] as? pid_t == pid,
                   (window[kCGWindowAlpha as String] as? CGFloat ?? 1) > 0,
-                  let id = window[kCGWindowNumber as String] as? CGWindowID else { continue }
+                  let id = window[kCGWindowNumber as String] as? CGWindowID,
+                  let bounds = window[kCGWindowBounds as String] as? NSDictionary,
+                  let rect = CGRect(dictionaryRepresentation: bounds) else { continue }
             if let focus {
-                guard let bounds = window[kCGWindowBounds as String] as? NSDictionary,
-                      let rect = CGRect(dictionaryRepresentation: bounds),
-                      focus.insetBy(dx: -2, dy: -2).contains(rect),
+                guard focus.insetBy(dx: -2, dy: -2).contains(rect),
                       rect.insetBy(dx: -2, dy: -2).contains(focus) else { continue }
             }
+            if let expectedBounds, rect != expectedBounds { return nil }
             return id
         }
         return nil
     }
 
-    private static func snapshot(pid: pid_t, id: CGWindowID) async throws -> Data? {
+    private static func snapshot(pid: pid_t, id: CGWindowID) async throws -> (Data, WindowTarget)? {
         let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
         guard let window = content.windows.first(where: {
             $0.windowID == id && $0.owningApplication?.processID == pid
@@ -61,11 +101,13 @@ struct DesktopObservation: Encodable {
         cfg.showsCursor = false
         cfg.ignoreShadowsSingleWindow = true
         let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
-        return NSBitmapImageRep(cgImage: image).representation(using: .jpeg, properties: [.compressionFactor: 0.9])
+        guard let jpeg = NSBitmapImageRep(cgImage: image).representation(using: .jpeg, properties: [.compressionFactor: 0.9])
+        else { return nil }
+        return (jpeg, WindowTarget(pid: pid, id: id, bounds: window.frame, width: image.width, height: image.height))
     }
 
     init(display: CGRect, windows: [[String: Any]]?, frontmost: String?,
-         keyboard: (pid: pid_t, name: String, hidden: Bool)?) {
+         keyboard: (pid: pid_t, name: String, hidden: Bool)?, focus: CGRect? = nil) {
         frontmost_app = frontmost
         keyboard_target = keyboard?.name
         guard let windows else {
@@ -86,8 +128,12 @@ struct DesktopObservation: Encodable {
                   let x = b["X"], let y = b["Y"], let w = b["Width"], let h = b["Height"] else { continue }
             let rect = CGRect(x: x, y: y, width: w, height: h)
             let alpha = window[kCGWindowAlpha as String] as? CGFloat ?? 1
-            guard alpha > 0, display.intersects(rect) else { continue }
+            guard alpha > 0, !rect.isEmpty else { continue }
             let isTarget = pid == keyboard?.pid
+            guard display.intersects(rect) else {
+                if isTarget && visibility == "no window on display" { visibility = "on another display" }
+                continue
+            }
             guard uncovered.contains(where: { $0.intersects(rect) }) else {
                 if isTarget && visibility != "visible" { visibility = "covered" }
                 continue
@@ -98,7 +144,12 @@ struct DesktopObservation: Encodable {
             if alpha == 1 { uncovered = uncovered.flatMap { $0.subtracting(rect) } }
         }
         visible_apps = visible
-        target_visibility = keyboard.map { $0.hidden ? "hidden" : visibility }
+        target_visibility = keyboard.map { target in
+            if target.hidden { return "hidden" }
+            // Another window owned by the same process can be on this display.
+            if let focus, !focus.isEmpty, !focus.intersects(display) { return "on another display" }
+            return visibility
+        }
     }
 }
 

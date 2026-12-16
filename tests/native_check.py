@@ -2,11 +2,34 @@
 
 import argparse
 import asyncio
+from io import BytesIO
 from unittest.mock import patch
 
+from PIL import Image, ImageDraw, ImageFont
+
 from agent.actions import parse
-from agent.desktop import Desktop, _launch
-from agent.vision import View
+from agent.desktop import Desktop, _launch, locate_text
+from agent.vision import Frame, View
+
+
+async def check_text_click(display):
+    image = Image.new("RGB", (640, 320), "white")
+    draw = ImageDraw.Draw(image)
+    font = ImageFont.load_default(size=36)
+    for x, y, text in [(390, 50, "Accept"), (70, 130, "Cancel"), (70, 220, "Cancel")]:
+        draw.text((x, y), text, fill="black", font=font)
+    jpeg = BytesIO()
+    image.save(jpeg, "JPEG", quality=95)
+    window = View(Frame.decode(1, jpeg.getvalue(), window_id=77), 768)
+    click = await locate_text(parse('click 2 "Ac cept"', display, window))
+    x, y = click.point
+    if click.window_id != 77 or not (390 <= x <= 530 and 50 <= y <= 95):
+        raise AssertionError(f"Text resolved outside the label or target window: {click}")
+    try:
+        await locate_text(parse('click 2 "Cancel"', display, window))
+    except ValueError:
+        return
+    raise AssertionError("Duplicate labels must not resolve to a click")
 
 
 async def main():
@@ -30,8 +53,8 @@ async def main():
                 raise AssertionError("Expected a plain synthetic image")
             view = View(frame, 768)
             lines = ('open "TextEdit"', "press cmd+n", "press cmd+a", "press cmd+f",
-                     'open "Safari"', "press cmd+l", "click 40 70", "double 40 70",
-                     'type "Test"', "press enter", "scroll 50 50 0 -100",
+                     'open "Safari"', "press cmd+l", "click 1 40 70", "double 1 40 70",
+                     'type "Test"', "press enter", "scroll 1 50 50 0 -100",
                      'open "TextEdit"', "press cmd+shift+t", 'type "print(\'Hello\')"', "press cmd+s",
                      "press cmd+shift+g", 'open "Terminal"', "press cmd+n", 'type "nano hello.py"', "press enter",
                      'type "print(\'Hello\')"', "press ctrl+o", "press enter", "press ctrl+x", "press ctrl+c",
@@ -40,7 +63,7 @@ async def main():
                 print("Move your mouse while the agent cursor visits four points. No clicks are posted.",
                       flush=True)
                 w, h = view.size
-                lines = [f"move {int(w*x)} {int(h*y)}" for x, y in
+                lines = [f"move 1 {int(w*x)} {int(h*y)}" for x, y in
                          ((.25, .35), (.75, .35), (.75, .65), (.25, .65))]
             for line in lines:
                 error = await screen.act(parse(line, view), frame)
@@ -48,7 +71,10 @@ async def main():
                     raise AssertionError(f"{line} rejected by client: {error}")
                 if demo:
                     await asyncio.sleep(1.7)
-            print(f"Native check passed · synthetic frame and {len(lines)} dry-run acknowledgments")
+
+    if not demo:
+        await check_text_click(view)
+    print(f"Native check passed · synthetic frame and {len(lines)} dry-run acknowledgments")
 
 
 if __name__ == "__main__":

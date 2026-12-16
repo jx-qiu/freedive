@@ -61,21 +61,26 @@ import Testing
 
         executor.resolveOpen = { .app(path: "/Applications/\($0).app") }
         var activations: [Bool] = []
-        executor.performOpen = { _, activate in activations.append(activate); return nil }
-        executor.runningPID = { $0.hasSuffix("/A.app") ? a : b }
-        for (name, pid) in [("A", a), ("B", b)] {
+        executor.performOpen = { target, activate in
+            activations.append(activate)
+            switch target {
+            case .app(path: "/Applications/A.app"), .link: return .success(a)
+            case .app(path: "/Applications/B.app"): return .success(b)
+            default: return .failure(.failed)
+            }
+        }
+        for (name, pid) in [("A", a), ("B", b), ("https://example.org", a)] {
             poster.clear()
             #expect(executor.execute(.open(target: name), mapping: nil).ok)
             #expect(executor.targetPID(at: nil) == pid)
             #expect(poster.log.isEmpty)
             send(key, to: pid)
         }
-        executor.runningPID = { _ in nil }
         poster.clear()
-        _ = executor.execute(.open(target: "Missing"), mapping: nil)
+        #expect(executor.execute(.open(target: "Missing"), mapping: nil).error == "open_failed")
         #expect(executor.targetPID(at: nil) == nil)
         #expect(poster.log.isEmpty)
-        #expect(activations == [false, false, false])
+        #expect(activations == [false, false, false, false])
         send(key, to: nil)
 
         // A focus switch during inference must invalidate the observed window.
@@ -99,6 +104,53 @@ import Testing
         #expect(DesktopObservation.windowID(windows, pid: 8, focus: second) == 3)
         #expect(DesktopObservation.windowID(windows, pid: 8, focus: second.offsetBy(dx: 1, dy: 0)) == 3)
         #expect(DesktopObservation.windowID(windows, pid: 8, focus: first.offsetBy(dx: 70, dy: 0)) == nil)
+        let target = WindowTarget(pid: 8, id: 3, bounds: second, width: 800, height: 600)
+        #expect(target.matches(windows, focus: second))
+        #expect(!target.matches(windows, focus: first))
+        #expect(!target.matches(windows, focus: nil))
+        #expect(!target.matches([window(4, 8, second)], focus: second))
+        #expect(!target.matches([window(3, 8, second.offsetBy(dx: 1, dy: 0))], focus: second))
+    }
+
+    @Test func windowPointerUsesTheCapturedGridAndNeverTargetsACoveringApp() throws {
+        let poster = RecordingPoster()
+        let executor = FreefallClient.Executor(mode: .background, poster: poster)
+        executor.preferAX = false
+        let pid: pid_t = 900001, other: pid_t = 900002
+        let bounds = CGRect(x: -450, y: -900, width: 600, height: 400)
+        let target = WindowTarget(pid: pid, id: 81, bounds: bounds, width: 1200, height: 800)
+        func window(_ number: CGWindowID, _ owner: pid_t) -> [String: Any] {
+            [kCGWindowLayer as String: 0, kCGWindowOwnerPID as String: owner, kCGWindowNumber as String: number,
+             kCGWindowBounds as String: bounds.dictionaryRepresentation]
+        }
+        executor.currentWindows = { [window(15, other), window(81, pid)] }
+        executor.windowPID = { _ in other }
+        executor.resolveOpen = { _ in .app(path: "/tmp/Test.app") }
+        executor.performOpen = { _, _ in .success(pid) }
+        #expect(executor.execute(.open(target: "Test"), mapping: nil).ok)
+
+        for action in ["move 100 300", "click 100 300", "double 100 300", "scroll 100 300 0 90"] {
+            let cmd = try #require(target.parse("window 81 " + action)?.command)
+            let result = executor.execute(cmd, mapping: target.mapping, window: target)
+            #expect(result.ok)
+            // Pixel centers in the 2× image are rounded to tenths of a point.
+            #expect(result.cursor == CGPoint(x: -399.8, y: -749.8))
+            #expect(!poster.log.isEmpty)
+            #expect(poster.log.allSatisfy { $0.1 == .window(pid, 81) })
+            #expect(executor.targetPID(at: nil) == pid)
+            poster.clear()
+        }
+        for line in ["window 82 click 0 0", "window 81 click 1200 0", "window 81 move 0 800",
+                     "window 81 press enter", "window 81 drag 0 0 2 2", "window 81 click #2"] {
+            #expect(target.parse(line) == nil)
+        }
+        let click = try #require(target.parse("window 81 click 1 2")?.command)
+        executor.currentWindows = { [window(81, other)] }
+        #expect(executor.execute(click, mapping: target.mapping, window: target).error == "stale_keyboard_window")
+        executor.currentWindows = { [window(81, pid)] }
+        executor.observedWindow = AXNode.application(pid: other)
+        #expect(executor.execute(click, mapping: target.mapping, window: target).error == "stale_keyboard_window")
+        #expect(poster.log.isEmpty)
     }
 
     @Test func observationsDistinguishExposedAndCoveredApps() throws {
@@ -127,7 +179,14 @@ import Testing
         #expect(partial.target_visibility == "visible")
         #expect(observe([window(browser, "Browser", display, alpha: 0.7), behind]).target_visibility == "visible")
         let offscreen = window(editor, "Editor", display.offsetBy(dx: 300, dy: 0))
-        #expect(observe([offscreen]).target_visibility == "no window on display")
+        #expect(observe([offscreen]).target_visibility == "on another display")
+        #expect(observe([offscreen, behind]).target_visibility == "visible")
+        let split = DesktopObservation(display: display, windows: [offscreen, behind], frontmost: "Browser",
+                                       keyboard: (editor, "Editor", false), focus: display.offsetBy(dx: 300, dy: 0))
+        #expect(split.target_visibility == "on another display")
+        #expect(split.visible_apps == ["Editor"])
+        #expect(observe([front, window(browser, "Browser", right), behind, offscreen]).target_visibility == "covered")
+        #expect(observe([]).target_visibility == "no window on display")
         #expect(observe([], hidden: true).target_visibility == "hidden")
         #expect(observe(nil).target_visibility == "unknown")
         #expect(observe(nil).visible_apps == nil)

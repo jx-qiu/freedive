@@ -11,7 +11,7 @@ from time import monotonic
 
 from websockets.asyncio.server import serve
 
-from .actions import Command, native_line
+from .actions import Command, TextClick, native_line
 from .vision import Frame, Screen
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -36,6 +36,21 @@ async def _reap(proc):
         await proc.wait()
 
 
+async def locate_text(click: TextClick) -> Command:
+    proc = await _launch(ROOT / ".build/text-point", stdin=asyncio.subprocess.PIPE,
+                         stdout=asyncio.subprocess.PIPE)
+    try:
+        output, _ = await proc.communicate(click.label.encode() + b"\n" + click.view.jpeg)
+    finally:
+        await _reap(proc)
+    if proc.returncode:
+        raise ValueError("No unique visible text match. Use a distinct fragment or pixel coordinates.")
+    x, y = map(float, output.split())
+    width, height = click.view.size
+    point = click.view.point(int(x * width), int(y * height))
+    return Command("click", point, click.line, click.view.frame.window_id)
+
+
 class Desktop(Screen):
     """Single local client with process-directed input and a separate cursor."""
     def __init__(self, execute: bool):
@@ -47,6 +62,7 @@ class Desktop(Screen):
         self.ws = None
         self.pending = {}
         self.observations = asyncio.Queue()
+        self.settle = False
         self.start = monotonic()
 
     async def __aenter__(self):
@@ -136,24 +152,52 @@ class Desktop(Screen):
         finally:
             self.stop("Mac client disconnected")
 
-    async def observe(self, *, after_seq: int = -1):
-        # One request per planning turn, after any input ACK, even if the
-        # first post-action frame arrived before that ACK.
-        await self.latest(after_seq=after_seq)
+    async def _snapshot(self):
         await self._send("desktop.observe")
         state = await asyncio.wait_for(self.observations.get(), 2)
-        window = state.pop("keyboard_window", None)
-        self.keyboard_window = base64.b64decode(window, validate=True) if window else None
+        window = None
+        if data := state.get("keyboard_window"):
+            window = Frame.decode(self.current.seq, base64.b64decode(data, validate=True),
+                                  window_id=state["window_id"])
         fields = ("keyboard_target", "target_visibility", "frontmost_app", "visible_apps")
-        return self.current, {key: state.get(key) for key in fields} if state else None
+        return window, {key: state.get(key) for key in fields} if state else None
+
+    async def observe(self, *, after_seq: int = -1):
+        await self.latest(after_seq=after_seq)
+        window, desktop = await self._snapshot()
+        # A click or Return may be acknowledged before the UI changes. Sample
+        # the affected window until the transition settles, with a hard bound
+        # for animations and actions that leave most pixels unchanged.
+        if self.settle and self.keyboard_window and window:
+            deadline = monotonic() + 1.5
+            while monotonic() < deadline:
+                changed = self.keyboard_window.changed(window)
+                await asyncio.sleep(.12)
+                newer, desktop = await self._snapshot()
+                stable = changed and newer and not window.changed(newer)
+                window = newer
+                if not window or stable:
+                    break
+        self.settle = False
+        self.keyboard_window = window
+        return self.current, desktop
 
     async def dispatch(self, cmd: Command, frame: Frame):
+        if cmd.window_id is not None:
+            # The display stream can't tell us whether a covered window changed.
+            fresh, _ = await self._snapshot()
+            if (not fresh or fresh.window_id != cmd.window_id or not self.keyboard_window
+                    or self.keyboard_window.changed(fresh, cmd.point)):
+                return "Stale window target. Observe again."
         key = secrets.token_hex(12)
         fut = self.pending[key] = asyncio.get_running_loop().create_future()
         try:
             await self._send("computer.commands", cmds=[{"cmd_id": key, "mode": self.mode,
                               "frame_seq": frame.seq, "line": native_line(cmd)}])
-            return await asyncio.wait_for(fut, 6)
+            error = await asyncio.wait_for(fut, 6)
+            if not error:
+                self.settle = cmd.verb in {"click", "double"} or (cmd.verb == "press" and cmd.args == ("enter",))
+            return error
         finally:
             del self.pending[key]
 

@@ -9,7 +9,7 @@ export SKYDIVE_BASE_URL SKYDIVE_MODEL SKYDIVE_REASONING SKYDIVE_API_KEY_ENV
 
 .PHONY: live preview setup test demo cursor-demo client doctor check pointer-test
 .DEFAULT_GOAL := demo
-demo: .venv/.installed .build/fixture
+demo: .venv/.installed .build/fixture .build/text-point
 	$(PY) -m tests.demo
 
 live: setup
@@ -21,7 +21,7 @@ preview: setup
 cursor-demo: setup
 	$(PY) -m tests.native_check --cursor
 
-setup: .venv/.installed client
+setup: .venv/.installed client .build/text-point
 
 .venv/.installed: requirements.txt
 	test -x $(PY) || uv venv --python 3.13 .venv
@@ -32,12 +32,18 @@ setup: .venv/.installed client
 	mkdir -p .build
 	swiftc -module-cache-path .build/fixture-cache $< -o $@
 
+.build/text-point: native/TextPoint.swift
+	mkdir -p .build
+	swiftc -module-cache-path .build/text-cache $< -o $@
+
 test: .venv/.installed
 	$(PY) -m unittest discover -s tests -v
 
 client: $(CLIENT)
 
-$(CLIENT): native/freefall.patch native/DesktopObservation.swift native/ControlHost.swift Makefile
+NATIVE_SOURCES = native/DesktopObservation.swift native/ControlHost.swift
+
+$(CLIENT): native/freefall.patch $(NATIVE_SOURCES) Makefile
 	mkdir -p .build
 	@if ! test -d $(FREEFALL)/.git; then \
 		git clone --filter=blob:none --no-checkout https://github.com/walidboulanouar/freefall.git $(FREEFALL) && \
@@ -47,7 +53,7 @@ $(CLIENT): native/freefall.patch native/DesktopObservation.swift native/ControlH
 	test "$$(git -C $(FREEFALL) rev-parse HEAD)" = "$(REV)"
 	git -C $(FREEFALL) apply --reverse --check --quiet "$(CURDIR)/native/freefall.patch" || \
 		git -C $(FREEFALL) apply "$(CURDIR)/native/freefall.patch"
-	cp native/DesktopObservation.swift native/ControlHost.swift $(FREEFALL)/app/Sources/FreefallClient/
+	cp $(NATIVE_SOURCES) $(FREEFALL)/app/Sources/FreefallClient/
 	swift build --package-path $(FREEFALL)/app --product freefall-client -c debug
 
 doctor: client

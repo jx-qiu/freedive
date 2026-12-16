@@ -90,14 +90,16 @@ class ResponsesTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(action["tool_choice"], "none")
         grammar = re.compile(action["structured_outputs"]["regex"])
         for batch in ('open "Calendar"', 'press cmd+n', 'press cmd+a\ntype "Maya"\npress enter',
-                      'type "A"\nclick 10 25', 'move 3 4\n' * 5 + 'scroll 3 4 0 20',
+                      'type "A"\nclick 1 10 25', 'move 2 3 4\n' * 5 + 'scroll 2 3 4 0 20',
+                      'click 2 4 5', 'click 2 "Settings"', 'double 2 4 5', 'inspect 2 3 4 5 6',
                       r'type "A \"quote\""', 'done "verified"', 'stop "need input"'):
             self.assertIsNotNone(grammar.fullmatch(batch), batch)
-        for batch in ('open "Calendar"\npress cmd+n', 'click 4 5\ntype "x"', 'press enter\npress cmd+a',
-                      'scroll 4 5 0 20\nclick 4 5', 'read "x"\npress enter', 'type "x"\ndone "ok"',
-                      'note "x"\nstop "blocked"', 'move 3 4\n' * 6 + 'press enter',
+        for batch in ('open "Calendar"\npress cmd+n', 'click 1 4 5\ntype "x"', 'press enter\npress cmd+a',
+                      'scroll 1 4 5 0 20\nclick 1 4 5', 'read "x"\npress enter', 'type "x"\ndone "ok"',
+                      'note "x"\nstop "blocked"', 'move 1 3 4\n' * 6 + 'press enter',
                       'wait 20\ntype "x"', 'done "ok"\npress escape', "press cmd+q",
-                      "Here's my plan", 'type "x" press enter'):
+                      'wait 3000', 'click 4 5', 'move 0 2 3', 'inspect 3 1 2 3 4', 'double 2 4 5\npress tab',
+                      "Here's my plan", 'type "x" press enter', 'search "Maya"', 'follow 1'):
             self.assertIsNone(grammar.fullmatch(batch), batch)
         self.assertNotIn("structured_outputs", summary)
         self.assertNotIn("structured_outputs", review)
@@ -195,7 +197,7 @@ class ResponsesTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_fallback_uses_one_final_source_after_success(self):
         client = await self.endpoint()
-        text = 'click 12 20'
+        text = 'click 1 12 20'
         part = sse("response.output_text.done", text=text)
         item = sse("response.output_item.done", item=message(text))
         final = sse("response.completed", response={"output": [
@@ -220,13 +222,13 @@ class ResponsesTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_fallback_never_flushes_on_failure_or_refusal(self):
         client = await self.endpoint()
-        refusal = message("click 1 2")
+        refusal = message("click 1 1 2")
         refusal["content"].append({"type": "refusal", "refusal": KEY})
         for suffix in ("", "data: [DONE]\n\n", sse("response.failed"),
                        sse("response.incomplete"), sse("response.cancelled"),
-                       sse("response.completed", response={"output": [message("click 1 2") | {"status": "incomplete"}]}),
+                       sse("response.completed", response={"output": [message("click 1 1 2") | {"status": "incomplete"}]}),
                        sse("response.completed", response={"output": [refusal]})):
-            self.payload = sse("response.output_text.done", text="click 1 2") + suffix
+            self.payload = sse("response.output_text.done", text="click 1 1 2") + suffix
             with self.subTest(suffix=suffix), self.assertRaises(ResponseError):
                 async for _ in client.stream("rules", "input"):
                     self.fail("An unconfirmed action was emitted")

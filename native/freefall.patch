@@ -8,12 +8,17 @@ index ee8b0be..45d2fd3 100644
 +        cfg.showsCursor = false
          cfg.queueDepth = 3
 diff --git a/app/Sources/FreefallClient/ClientSession.swift b/app/Sources/FreefallClient/ClientSession.swift
-index c7ebd87..341617d 100644
+index c7ebd87..c88673b 100644
 --- a/app/Sources/FreefallClient/ClientSession.swift
 +++ b/app/Sources/FreefallClient/ClientSession.swift
-@@ -659,2 +659,14 @@ public final class ClientSession {
+@@ -112,2 +112,3 @@ public final class ClientSession {
+     public let executor: Executor
++    private var windowTarget: WindowTarget?
+     public let connection: BrainConnection
+@@ -659,2 +660,16 @@ public final class ClientSession {
          switch env.type {
 +        case "desktop.observe":
++            windowTarget = nil
 +            guard config.captureEnabled, config.captureMode == .screen, !busy, let display = latest?.display else {
 +                send("desktop.observation", [String: String]())
 +                return
@@ -22,27 +27,93 @@ index c7ebd87..341617d 100644
 +            Task { @MainActor in
 +                let focus = pid.flatMap { AXNode.application(pid: $0).node(kAXFocusedWindowAttribute) }
 +                self.executor.observedWindow = focus
-+                let state = await DesktopObservation.read(display: display, keyboardPID: pid, focus: focus?.frame)
++                let (state, target) = await DesktopObservation.read(display: display, keyboardPID: pid, focus: focus?.frame)
++                self.windowTarget = target
 +                self.send("desktop.observation", state)
 +            }
          case EventType.sessionCreated:
+@@ -979,6 +994,8 @@ public final class ClientSession {
+         let ticket = generation
+-        let mapping = cmd.frame_seq.flatMap { frames[$0] } ?? latest
+-        let parsed = CommandParser.parse(cmd.line, width: mapping?.shotW, height: mapping?.shotH)
++        let isWindow = cmd.line.hasPrefix("window ")
++        let window = isWindow ? windowTarget : nil
++        let mapping = window?.mapping ?? cmd.frame_seq.flatMap { frames[$0] } ?? latest
++        let parsed = isWindow ? window?.parse(cmd.line) : CommandParser.parse(cmd.line, width: mapping?.shotW, height: mapping?.shotH)
+         guard let p = parsed, let command = p.command else {
+-            var reason = "unparsed"
++            var reason = isWindow ? "invalid_window_target" : "unparsed"
+             if case .rejected(let r)? = parsed?.result { reason = r }
+@@ -997,3 +1014,3 @@ public final class ClientSession {
+         }
+-        if let pt = command.point, history.isStale(seq: cmd.frame_seq, now: clock.now(), point: pt) {
++        if window == nil, let pt = command.point, history.isStale(seq: cmd.frame_seq, now: clock.now(), point: pt) {
+             finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
+@@ -1029,3 +1046,3 @@ public final class ClientSession {
+             guard let self, self.generation == ticket else { return }
+-            let out = backend.execute(command, mapping: mapping)
++            let out = backend.execute(command, mapping: mapping, window: window)
+             DispatchQueue.main.async {
+diff --git a/app/Sources/FreefallClient/EventPoster.swift b/app/Sources/FreefallClient/EventPoster.swift
+index 5cfa609..0c03f10 100644
+--- a/app/Sources/FreefallClient/EventPoster.swift
++++ b/app/Sources/FreefallClient/EventPoster.swift
+@@ -11,2 +11,4 @@ public enum PostTarget: Hashable, Sendable {
+     case process(pid_t)
++    /// A specific captured window, even when another window covers the point.
++    case window(pid_t, CGWindowID)
+ }
+@@ -81,3 +83,17 @@ public final class CGEventPoster: EventPoster {
+         case .system: ev.post(tap: .cghidEventTap)
+-        case .process(let pid): ev.postToPid(pid)
++        case .process(let pid), .window(let pid, _): ev.postToPid(pid)
++        }
++    }
++
++    func route(_ ev: CGEvent, to target: PostTarget, at point: CGPoint) {
++        let id: CGWindowID?
++        switch target {
++        case .window(_, let captured): id = captured
++        case .process(let pid): id = Self.windowID(pid: pid, at: point)
++        case .system: return
++        }
++        // Events posted to a process skip WindowServer hit testing.
++        if let id {
++            ev.setIntegerValueField(Self.windowUnderPointer, value: Int64(id))
++            ev.setIntegerValueField(Self.windowThatCanHandle, value: Int64(id))
+         }
+@@ -120,8 +136,3 @@ public final class CGEventPoster: EventPoster {
+             }
+-            if case .process(let pid) = target, let wid = Self.windowID(pid: pid, at: point) {
+-                // Events posted to a process skip the window server's hit test;
+-                // without a window number AppKit cannot route the click.
+-                ev.setIntegerValueField(Self.windowUnderPointer, value: Int64(wid))
+-                ev.setIntegerValueField(Self.windowThatCanHandle, value: Int64(wid))
+-            }
++            route(ev, to: target, at: point)
+             tag(ev, flags: e.flags)
+@@ -152,2 +163,3 @@ public final class CGEventPoster: EventPoster {
+             ev.location = point
++            route(ev, to: target, at: point)
+             tag(ev, flags: e.flags)
 diff --git a/app/Sources/FreefallClient/Executor.swift b/app/Sources/FreefallClient/Executor.swift
-index 97aafea..8597f05 100644
+index 97aafea..f364809 100644
 --- a/app/Sources/FreefallClient/Executor.swift
 +++ b/app/Sources/FreefallClient/Executor.swift
-@@ -69,4 +69,10 @@ public final class Executor {
+@@ -69,4 +69,11 @@ public final class Executor {
      let ownPID = ProcessInfo.processInfo.processIdentifier
 -    /// Where the last pid-targeted command went (keyboard follows the last click).
 +    /// Used for releasing held events. Hover and scroll do not change keyboard focus.
      public private(set) var lastPID: pid_t?
 +    private var keyboardPID: pid_t?
 +    var observedWindow: AXNode?
++    var currentWindows = DesktopObservation.windows
 +    var controller = ControlHost.find()
 +    lazy var windowPID: (CGPoint) -> pid_t? = { [ownPID] point in
 +        Apps.pidAt(point, excluding: [ownPID])
 +    }
      /// Background mode tries AX before events. Off = always CGEventPostToPid.
-@@ -173,6 +179,4 @@ public final class Executor {
+@@ -173,6 +180,4 @@ public final class Executor {
          }
 -        if let p = point, let pid = Apps.pidAt(p, excluding: [ownPID]) { return pid }
 -        if let last = lastPID { return last }
@@ -51,7 +122,24 @@ index 97aafea..8597f05 100644
 +        if let p = point { return windowPID(p) }
 +        return keyboardPID
      }
-@@ -191,3 +195,8 @@ public final class Executor {
+@@ -182,2 +187,16 @@ public final class Executor {
+     public func execute(_ cmd: Command, mapping: Mapping?) -> ExecOutcome {
++        execute(cmd, mapping: mapping, window: nil)
++    }
++
++    func execute(_ cmd: Command, mapping: Mapping?, window: WindowTarget?) -> ExecOutcome {
++        if let window {
++            let focus = AXNode.application(pid: window.pid).node(kAXFocusedWindowAttribute)
++            let same = observedWindow.map { previous in
++                focus.map { CFEqual($0.element, previous.element) } ?? false
++            } ?? (focus == nil)
++            guard mode == .background, keyboardPID == window.pid, mapping == window.mapping,
++                  same, window.matches(currentWindows() ?? [], focus: focus?.frame) else {
++                return ExecOutcome(ok: false, error: "stale_keyboard_window", via: "none")
++            }
++        }
+         let selection = selectedAll
+@@ -191,3 +210,8 @@ public final class Executor {
          }
 -        if case .open(let name) = cmd { return open(name) }
 +        if case .open(let name) = cmd {
@@ -61,7 +149,7 @@ index 97aafea..8597f05 100644
 +            return open(name)
 +        }
          // The picture travels with the wire command; the session calls copyPicture.
-@@ -240,3 +249,14 @@ public final class Executor {
+@@ -240,3 +264,14 @@ public final class Executor {
          case .background:
 -            return background(cmd, planned: planned, planHeld: planHeld, cursor: cursor, selection: selection)
 +            let focuses: Bool
@@ -70,49 +158,155 @@ index 97aafea..8597f05 100644
 +            default: focuses = false
 +            }
 +            if focuses {
-+                observedWindow = nil
++                if window == nil { observedWindow = nil }
 +                lastFocused = nil
 +            }
-+            let result = background(cmd, planned: planned, planHeld: planHeld, cursor: cursor, selection: selection)
++            let result = background(cmd, planned: planned, planHeld: planHeld, cursor: cursor, selection: selection, window: window)
 +            if focuses { keyboardPID = result.ok ? lastPID : nil }
 +            return result
          }
-@@ -289,2 +309,7 @@ public final class Executor {
-         guard let pid = targetPID(at: cursor) else { return fail("no_target_app") }
+@@ -271,3 +306,4 @@ public final class Executor {
+
+-    func background(_ cmd: Command, planned: [OSEvent], planHeld: HeldState, cursor: CGPoint?, selection: SelectedAll?) -> ExecOutcome {
++    func background(_ cmd: Command, planned: [OSEvent], planHeld: HeldState, cursor: CGPoint?, selection: SelectedAll?,
++                    window: WindowTarget?) -> ExecOutcome {
+         func fail(_ why: String) -> ExecOutcome { ExecOutcome(ok: false, error: why, via: "none", planned: planned, cursor: cursor) }
+@@ -288,3 +324,8 @@ public final class Executor {
+
+-        guard let pid = targetPID(at: cursor) else { return fail("no_target_app") }
++        guard let pid = window?.pid ?? targetPID(at: cursor) else { return fail("no_target_app") }
 +        if controller?.pid == pid { return fail("instruction_window") }
 +        if cursor == nil, let observedWindow {
 +            guard let current = AXNode.application(pid: pid).node(kAXFocusedWindowAttribute),
 +                  CFEqual(current.element, observedWindow.element) else { return fail("stale_keyboard_window") }
 +        }
          if !held.isEmpty && lastPID != pid {
-@@ -658,3 +683,11 @@ public final class Executor {
+@@ -303,2 +344,6 @@ public final class Executor {
+             if let p = cursor, let hit = app.elementOrDeepest(at: p) {
++                if window != nil {
++                    guard let observedWindow, let owner = hit.node(kAXWindowAttribute),
++                          CFEqual(owner.element, observedWindow.element) else { break }
++                }
+                 if let out = axClick(hit, planned: planned, cursor: p) { return out }
+@@ -326,3 +371,3 @@ public final class Executor {
+         do {
+-            try postAll(planned, to: .process(pid))
++            try postAll(planned, to: window.map { .window(pid, $0.id) } ?? .process(pid))
+         } catch {
+@@ -566,4 +611,9 @@ public final class Executor {
+     /// bring it forward (drive); background opens without taking focus.
+-    /// Returns an error string or nil. Replaceable in tests.
+-    public var performOpen: (OpenTarget, Bool) -> String? = { target, activate in
++    /// LaunchServices may resolve an app alias or choose a different web handler.
++    /// The process returned by the open operation is the authoritative target.
++    public enum OpenFailure: String, Error {
++        case failed = "open_failed"
++        case timeout = "open_timeout"
++    }
++    public var performOpen: (OpenTarget, Bool) -> Result<pid_t, OpenFailure> = { target, activate in
+         let ws = NSWorkspace.shared
+@@ -572,3 +622,7 @@ public final class Executor {
+         let done = DispatchSemaphore(value: 0)
+-        var failed = false
++        var result: Result<pid_t, OpenFailure> = .failure(.failed)
++        func finish(_ app: NSRunningApplication?, _ error: Error?) {
++            if error == nil, let app, !app.isTerminated { result = .success(app.processIdentifier) }
++            done.signal()
++        }
+         switch target {
+@@ -576,27 +630,15 @@ public final class Executor {
+             if let browser {
+-                ws.open([url], withApplicationAt: browser, configuration: cfg) { _, e in
+-                    failed = e != nil
+-                    done.signal()
+-                }
++                ws.open([url], withApplicationAt: browser, configuration: cfg, completionHandler: finish)
+             } else {
+-                ws.open(url, configuration: cfg) { _, e in
+-                    failed = e != nil
+-                    done.signal()
+-                }
++                ws.open(url, configuration: cfg, completionHandler: finish)
+             }
+         case .app(let path):
+-            ws.openApplication(at: URL(fileURLWithPath: path), configuration: cfg) { _, e in
+-                failed = e != nil
+-                done.signal()
+-            }
++            ws.openApplication(at: URL(fileURLWithPath: path), configuration: cfg, completionHandler: finish)
+         case .folder(let path):
+-            // Finder, never the folder's default handler: a folder only ever shows in Finder.
+-            guard let finder = ws.urlForApplication(withBundleIdentifier: "com.apple.finder") else { return "open_failed" }
+-            ws.open([URL(fileURLWithPath: path, isDirectory: true)], withApplicationAt: finder, configuration: cfg) { _, e in
+-                failed = e != nil
+-                done.signal()
+-            }
++            guard let finder = ws.urlForApplication(withBundleIdentifier: "com.apple.finder") else { return .failure(.failed) }
++            ws.open([URL(fileURLWithPath: path, isDirectory: true)], withApplicationAt: finder,
++                    configuration: cfg, completionHandler: finish)
+         }
+-        if done.wait(timeout: .now() + 5) == .timedOut { return "open_timeout" }
+-        return failed ? "open_failed" : nil
++        if done.wait(timeout: .now() + 5) == .timedOut { return .failure(.timeout) }
++        return result
+     }
+@@ -605,3 +647,2 @@ public final class Executor {
+     public var targetBrowser: () -> URL? = { nil }
+-    public var defaultHandler: (URL) -> URL? = { NSWorkspace.shared.urlForApplication(toOpen: $0) }
+
+@@ -658,16 +699,21 @@ public final class Executor {
          }
 -        let t = clock.now()
+-        if let err = performOpen(target, mode == .drive) { return fail(err) }
+-        // Background opens without bringing the app forward, so nothing says
+-        // where the next keys go: a `press cmd+l` straight after `open
+-        // "Safari"` came back as no_target_app, or went to the app used before.
+-        // The app just opened is now the one that receives pointless commands
+-        // (keys, typing) until a click names another.
++        let pid: pid_t
 +        if mode == .background, case .app(let path) = target, let controller,
 +           controller.url == URL(fileURLWithPath: path).standardizedFileURL {
-+            guard let pid = controller.openSeparateInstance() else {
++            guard let separate = controller.openSeparateInstance() else {
 +                return fail("cannot_isolate_instruction_window")
 +            }
-+            keyboardPID = pid
-+            lastPID = pid
-+            return ExecOutcome(ok: true, via: "workspace", postedAt: clock.now(), observed: ["open": kind])
++            pid = separate
++        } else {
++            switch performOpen(target, mode == .drive) {
++            case .success(let opened): pid = opened
++            case .failure(let error): return fail(error.rawValue)
++            }
 +        }
-         if let err = performOpen(target, mode == .drive) { return fail(err) }
-@@ -668,3 +701,4 @@ public final class Executor {
-             case .app(let path):
+         if mode == .background, held.isEmpty {
+             switch target {
+-            case .app(let path):
 -                if let pid = runningPID(path) { lastPID = pid }
-+                lastPID = runningPID(path)
-+                keyboardPID = lastPID
-             case .link(let url, let browser):
-@@ -672,2 +706,3 @@ public final class Executor {
-                 lastPID = (browser ?? defaultHandler(url)).flatMap { runningPID($0.path) }
-+                keyboardPID = lastPID
+-            case .link(let url, let browser):
+-                // A following key must not go to the app used before the link.
+-                lastPID = (browser ?? defaultHandler(url)).flatMap { runningPID($0.path) }
++            case .app, .link:
++                guard pid != controller?.pid else { return fail("instruction_window") }
++                lastPID = pid
++                keyboardPID = pid
              case .folder: break
-@@ -680,3 +715,3 @@ public final class Executor {
+@@ -676,3 +722,3 @@ public final class Executor {
+         var observed = ["open": kind]
+-        if mode == .drive, case .app(let path) = target, let pid = runningPID(path),
++        if mode == .drive, case .app(let path) = target,
+            let app = NSRunningApplication(processIdentifier: pid), app.bundleURL?.path == path {
+@@ -680,3 +726,3 @@ public final class Executor {
          }
 -        return ExecOutcome(ok: true, via: "workspace", postedAt: t, observed: observed)
 +        return ExecOutcome(ok: true, via: "workspace", postedAt: clock.now(), observed: observed)
      }
+@@ -711,8 +757,2 @@ public final class Executor {
+
+-    /// The running process for an app bundle path. Replaceable in tests.
+-    public var runningPID: (String) -> pid_t? = { path in
+-        let url = URL(fileURLWithPath: path).standardizedFileURL
+-        return NSWorkspace.shared.runningApplications.first { $0.bundleURL?.standardizedFileURL == url }?.processIdentifier
+-    }
+-
+     // MARK: element commands (press #N, type #N "...", focus #N)
 diff --git a/app/Sources/freefall-client/Connect.swift b/app/Sources/freefall-client/Connect.swift
 index 1c276d6..4a92cd3 100644
 --- a/app/Sources/freefall-client/Connect.swift
@@ -135,3 +329,73 @@ index 1c276d6..4a92cd3 100644
 +            o.model.followPointer = false
 +            o.drawing.setVisibleToModel(false)
              o.show()
+diff --git a/app/Tests/FreefallClientTests/ApplicationNamesTests.swift b/app/Tests/FreefallClientTests/ApplicationNamesTests.swift
+index 457426b..1cc3edc 100644
+--- a/app/Tests/FreefallClientTests/ApplicationNamesTests.swift
++++ b/app/Tests/FreefallClientTests/ApplicationNamesTests.swift
+@@ -93,4 +93,3 @@ import Testing
+         var opened: [OpenTarget] = []
+-        ex.performOpen = { target, _ in opened.append(target); return nil }
+-        ex.runningPID = { _ in nil }
++        ex.performOpen = { target, _ in opened.append(target); return .success(4242) }
+         return (ex, { opened })
+@@ -157,4 +156,3 @@ import Testing
+             var opened: [OpenTarget] = []
+-            ex.performOpen = { target, _ in opened.append(target); return nil }
+-            ex.runningPID = { _ in nil }
++            ex.performOpen = { target, _ in opened.append(target); return .success(4242) }
+             #expect(ex.open("Autre").ok)
+diff --git a/app/Tests/FreefallClientTests/BackgroundSelectAllTests.swift b/app/Tests/FreefallClientTests/BackgroundSelectAllTests.swift
+index 79b3a5a..799b201 100644
+--- a/app/Tests/FreefallClientTests/BackgroundSelectAllTests.swift
++++ b/app/Tests/FreefallClientTests/BackgroundSelectAllTests.swift
+@@ -33,4 +33,3 @@ import Testing
+         ex.resolveOpen = { _ in .app(path: "/tmp/FixtureApp.app") }
+-        ex.performOpen = { _, _ in nil }
+-        ex.runningPID = { _ in 42 }
++        ex.performOpen = { _, _ in .success(42) }
+         _ = ex.execute(.open(target: "FixtureApp"), mapping: nil)  // route plain type to the stub pid
+diff --git a/app/Tests/FreefallClientTests/GuideTests.swift b/app/Tests/FreefallClientTests/GuideTests.swift
+index e040f70..06e6154 100644
+--- a/app/Tests/FreefallClientTests/GuideTests.swift
++++ b/app/Tests/FreefallClientTests/GuideTests.swift
+@@ -67,3 +67,3 @@ final class FakeSink: PCMSink {
+             ex.resolveOpen = { _ in resolved += 1; return .app(path: "/Applications/Safari.app") }
+-            ex.performOpen = { _, _ in opened += 1; return nil }
++            ex.performOpen = { _, _ in opened += 1; return .success(4242) }
+             let out = ex.execute(.open(target: "Safari"), mapping: m)
+@@ -77,3 +77,3 @@ final class FakeSink: PCMSink {
+         bg.resolveOpen = { _ in .app(path: "/Applications/Safari.app") }
+-        bg.performOpen = { _, _ in opened += 1; return nil }
++        bg.performOpen = { _, _ in opened += 1; return .success(4242) }
+         #expect(bg.execute(.open(target: "Safari"), mapping: m).ok && opened == 1)
+diff --git a/app/Tests/FreefallClientTests/InstantClientTests.swift b/app/Tests/FreefallClientTests/InstantClientTests.swift
+index 0c61692..1905a88 100644
+--- a/app/Tests/FreefallClientTests/InstantClientTests.swift
++++ b/app/Tests/FreefallClientTests/InstantClientTests.swift
+@@ -23,3 +23,3 @@ import Testing
+             opens.calls.append((t, activate))
+-            return nil
++            return .success(4242)
+         }
+@@ -49,4 +49,2 @@ import Testing
+         let e = executor(.background, opens: opens)
+-        e.defaultHandler = { _ in URL(fileURLWithPath: "/Applications/Browser.app") }
+-        e.runningPID = { $0 == "/Applications/Browser.app" ? 4242 : nil }
+         #expect(e.execute(.open(target: "https://example.com"), mapping: nil).ok)
+@@ -136,3 +134,2 @@ import Testing
+         let e = executor(.background, opens: opens)
+-        e.runningPID = { $0 == "/Applications/Safari.app" ? 4242 : nil }
+         #expect(e.lastPID == nil)
+@@ -143,5 +140,4 @@ import Testing
+         #expect(e.lastPID == 4242)
+-        // An app that is not running yet (still launching) changes nothing.
+-        e.runningPID = { _ in nil }
+-        #expect(e.execute(.open(target: "Safari"), mapping: nil).ok && e.lastPID == 4242)
++        e.performOpen = { _, _ in .failure(.failed) }
++        #expect(!e.execute(.open(target: "Safari"), mapping: nil).ok && e.targetPID(at: nil) == nil)
+         // Dry-run and drive never retarget this way.
+@@ -149,3 +145,2 @@ import Testing
+             let other = executor(mode, opens: opens)
+-            other.runningPID = { _ in 4242 }
+             #expect(other.execute(.open(target: "Safari"), mapping: nil).ok && other.lastPID == nil)
