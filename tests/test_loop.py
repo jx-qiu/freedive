@@ -53,7 +53,7 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         self.memory = Memory(":memory:", "job", "Review the list.", recent=1)
         self.addCleanup(self.memory.close)
         self.screen = Screen()
-        self.screen.act = AsyncMock(return_value=None)
+        self.screen.dispatch = AsyncMock(return_value=None)
         self.screen.dry_run = False
         self.screen.push(1, jpeg())
 
@@ -66,18 +66,18 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         model = Model(["mo", "ve 5 6\ncli", "ck 100 1", ConnectionError("cut off")])
         with self.assertRaisesRegex(ConnectionError, "cut off"):
             await self.agent(model).run()
-        self.screen.act.assert_awaited_once()
-        self.assertEqual(self.screen.act.await_args.args[0].line, "move 5 6")
+        self.screen.dispatch.assert_awaited_once()
+        self.assertEqual(self.screen.dispatch.await_args.args[0].line, "move 5 6")
         self.assertIn("acked: move 5 6", self.memory.history(10))
         self.assertNotIn("click", self.memory.history(10))
         self.assertEqual(model.closed, 1)
 
     async def test_successful_stream_flushes_the_last_line_only_at_eof(self):
         self.screen.dry_run = True
-        model = Model(["click 100 1", self.screen.act.assert_not_awaited, "20"])
+        model = Model(["click 100 1", self.screen.dispatch.assert_not_awaited, "20"])
         await self.agent(model).run()
-        self.screen.act.assert_awaited_once()
-        self.assertEqual(self.screen.act.await_args.args[0].point, (100, 120))
+        self.screen.dispatch.assert_awaited_once()
+        self.assertEqual(self.screen.dispatch.await_args.args[0].point, (100, 120))
         self.assertIn("dry-run: click 100 120", self.memory.history(1))
 
     async def test_small_change_at_target_replans_before_dispatch(self):
@@ -90,14 +90,14 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         model = Model(["click 100 ", change, "100\npress enter\n"], ['done "Rechecked"'])
         agent = self.agent(model)
         self.assertEqual(await agent.run(), "Rechecked")
-        self.screen.act.assert_not_awaited()
+        self.screen.dispatch.assert_not_awaited()
         self.assertIn("Stale target", model.requests[1][1])
         self.assertEqual([m["frame"] for m in agent.metrics], [1, 2])
 
     async def test_done_must_be_alone(self):
         model = Model(['done "First"\n', "click 10 20\n"], ['done "Second"'])
         self.assertEqual(await self.agent(model).run(), "Second")
-        self.screen.act.assert_not_awaited()
+        self.screen.dispatch.assert_not_awaited()
         self.assertIn("Use done alone", model.requests[1][1])
 
     async def test_changed_screen_invalidates_pending_done(self):
@@ -110,7 +110,7 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
     async def test_inspection_supplements_full_screen_for_one_turn(self):
         model = Model(["inspect 10 20 80 50\npress enter\n"], ['wait 1'], ['done "verified"'])
         self.assertEqual(await self.agent(model).run(), "verified")
-        self.screen.act.assert_not_awaited()
+        self.screen.dispatch.assert_not_awaited()
         sizes = []
         for _, _, images in model.requests:
             sizes.append([])
@@ -128,9 +128,9 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
             if cmd.switches_focus:
                 asyncio.get_running_loop().call_later(
                     .02, self.screen.push, frame.seq + 1, jpeg("black" if frame.seq == 1 else "white"))
-        self.screen.act.side_effect = act
+        self.screen.dispatch.side_effect = act
         self.assertEqual(await agent.run(), "verified")
-        self.assertEqual([args[0].line for args, _ in self.screen.act.await_args_list],
+        self.assertEqual([args[0].line for args, _ in self.screen.dispatch.await_args_list],
                          ['open "TextEdit"', 'type "correct"', 'press cmd+tab'])
         self.assertEqual([m["frame"] for m in agent.metrics], [1, 2, 3])
 
@@ -160,4 +160,4 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([m["window"] for m in agent.metrics], [0, 1, 1])
         self.assertEqual(self.memory.window_index, 1)
         self.assertEqual(model.closed, 4)
-        self.screen.act.assert_not_awaited()
+        self.screen.dispatch.assert_not_awaited()

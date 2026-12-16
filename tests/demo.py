@@ -65,7 +65,7 @@ class Fixture(Screen):
         except Exception:
             self.stop("Test window closed or capture unavailable")
 
-    async def act(self, cmd: Command, frame: Frame):
+    async def dispatch(self, cmd: Command, frame: Frame):
         line = native_line(cmd, 720 / frame.pixels.width, 440 / frame.pixels.height)
         ack = await self._rpc(op="act", line=line)
         return None if ack["ok"] else ack["error"]

@@ -81,10 +81,10 @@ class Agent:
                       f"x=0..{width - 1}, y=0..{height - 1} in THIS image.")
             self.log(f"Turn {turn} · frame {frame.seq} · {width}×{height} {zone}")
             result, acted = await self._turn(view, prompt, turn)
-            if self.screen.dry_run:
-                return "Dry run finished without posting any input"
             if result:
                 return result
+            if self.screen.dry_run:
+                return "Dry run finished without posting any input"
             if acted:
                 # Never start another plan from a frame captured before the ACK.
                 # The native client sends a heartbeat even on a static screen.
@@ -125,9 +125,6 @@ class Agent:
                     verb, args = cmd.verb, cmd.args
                     ended = verb in END or cmd.switches_focus
                     if verb in PHYSICAL:
-                        current = self.screen.frames[-1]
-                        if view.frame.changed(current, cmd.point):
-                            raise ValueError("Stale target. Observe again.")
                         if self.screen.dry_run:
                             self.log(f"  → dry run {line!r}")
                         else:
@@ -145,7 +142,7 @@ class Agent:
                         done = args[0]
                     elif verb == "stop":
                         self.memory.record("blocked", args[0])
-                        raise RuntimeError(f"Model requested assistance: {ascii(args[0])}")
+                        raise RuntimeError(f"Model requested assistance: {args[0]!r}")
                     elif verb == "inspect":
                         self.log(f"  → inspect {args[2] - args[0]}×{args[3] - args[1]}")
                         self.crop = (view.frame, args)

@@ -5,7 +5,6 @@ from collections import deque
 from dataclasses import dataclass
 from io import BytesIO
 from math import ceil
-from time import monotonic
 
 from PIL import Image, ImageChops
 
@@ -29,7 +28,6 @@ def fit(width: int, height: int, budget: int) -> tuple[int, int]:
 @dataclass
 class Frame:
     seq: int
-    at: float
     pixels: Image.Image
     thumbnail: Image.Image
 
@@ -72,8 +70,16 @@ class Screen:
                 raise ValueError("Bad source frame")
             rgb = image.convert("RGB")
         thumb = rgb.resize((128, 80), Image.Resampling.BILINEAR).convert("L")
-        self.frames.append(Frame(seq, monotonic(), rgb, thumb))
+        self.frames.append(Frame(seq, rgb, thumb))
         self.updated.set()
+
+    async def act(self, command, observed: Frame):
+        if self.stopped.is_set():
+            raise RuntimeError(self.reason)
+        latest = self.frames[-1]
+        if observed.changed(latest, command.point):
+            return "Stale target. Observe again."
+        return await self.dispatch(command, latest)
 
     async def latest(self, after: int = -1, timeout: float = 8) -> Frame:
         async with asyncio.timeout(timeout):

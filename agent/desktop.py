@@ -27,8 +27,6 @@ async def _launch(binary, *args, **kwargs):
 
 
 async def _reap(proc):
-    if not proc:
-        return
     try:
         await asyncio.wait_for(proc.wait(), 1)
     except TimeoutError:
@@ -135,17 +133,12 @@ class Desktop(Screen):
         finally:
             self.stop("Mac client disconnected")
 
-    async def act(self, cmd: Command, frame: Frame):
-        if self.stopped.is_set():
-            raise RuntimeError(self.reason)
-        latest = self.frames[-1]
-        if frame.changed(latest, cmd.point):
-            return "screen changed before dispatch"
+    async def dispatch(self, cmd: Command, frame: Frame):
         key = secrets.token_hex(12)
         fut = self.pending[key] = asyncio.get_running_loop().create_future()
         try:
             await self._send("computer.commands", cmds=[{"cmd_id": key, "mode": self.mode,
-                              "frame_seq": latest.seq, "line": native_line(cmd)}])
+                              "frame_seq": frame.seq, "line": native_line(cmd)}])
             return await asyncio.wait_for(fut, 6)
         finally:
             del self.pending[key]

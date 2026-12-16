@@ -32,7 +32,7 @@ class VirtualDesktop(Screen):
     async def __aexit__(self, *exc):
         self.closed.set()
 
-    async def act(self, cmd, frame):
+    async def dispatch(self, cmd, frame):
         self.actions.append(cmd.line)
         asyncio.get_running_loop().call_later(.01, self.push, frame.seq + 1, jpeg("black"))
 

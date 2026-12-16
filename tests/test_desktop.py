@@ -175,7 +175,7 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
             await screen.latest(after=7, timeout=2)
             with patch.object(screen, "_send", wraps=screen._send) as output:
                 for command in (CLICK, Command("type", ("Test",), 'type "Test"')):
-                    self.assertIn("changed", await screen.act(command, old))
+                    self.assertIn("Stale", await screen.act(command, old))
                 output.assert_not_awaited()
                 self.assertFalse(screen.pending)
 
