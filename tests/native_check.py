@@ -29,7 +29,9 @@ async def main():
             view = View(frame, 768)
             lines = ('open "TextEdit"', "press cmd+n", "press cmd+a", "press cmd+f",
                      'open "Safari"', "press cmd+l", "click 40 70", "double 40 70",
-                     'type "Test"', "press enter", "scroll 50 50 0 -100")
+                     'type "Test"', "press enter", "scroll 50 50 0 -100",
+                     'open "TextEdit"', "press cmd+shift+t", 'type "print(\'Hello\')"', "press cmd+s",
+                     'open "Terminal"', 'type "python3 hello.py"', "press enter")
             if demo:
                 print("Move your mouse while the agent cursor visits four points. No clicks are posted.",
                       flush=True)

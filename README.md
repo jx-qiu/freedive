@@ -75,7 +75,13 @@ The client sends `reasoning.effort=none` on visual turns and memory summaries. T
 - Pass `--task-id ID` with a previously printed session ID to continue with its history and files. Enter a new prompt as usual. A restart preserves text memory and observes the current desktop.
 - Each instruction can take up to 1,000 model turns (`--turns`) or 180 seconds (`--timeout`), whichever comes first. Time waiting for user input is excluded. To allow more time, use the CLI with a longer timeout, for example `.venv/bin/python -m agent --execute --timeout 3600`. `--budget` controls the text memory estimate.
 
-The planner expects plain command lines. If it receives prose, Markdown, an unknown verb or an unsupported key, it reports the problem and discards the rest of that response. The instructions direct it to use `stop "reason"` when blocked, including when a step requires typing in Terminal or running code.
+The planner expects plain command lines. If it receives prose, Markdown, an unknown verb or an unsupported key, it reports the problem and discards the rest of that response. It uses `stop "reason"` when blocked.
+
+## Writing and running code
+
+The agent can edit and save source files and run commands through the visible Terminal app. It uses ordinary desktop actions such as `type "python3 hello.py"` and `press enter`. Its `write` and `append` actions manage virtual files in task memory. For shell work, keep a separate Terminal window visible so the agent can distinguish the shell prompt from the prompt running `make live`.
+
+Live commands run with the permissions of that shell. Terminal output is visible to the model, and the agent records typed commands in local task history.
 
 ## How the agent sees the desktop
 

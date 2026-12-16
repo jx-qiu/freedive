@@ -61,8 +61,8 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         return Agent(self.screen, model, self.memory, max_turns=turns, log=lambda _: None)
 
     async def test_reject_prose_without_executing_embedded_command_and_recover(self):
-        model = Model(["Here is my plan.\n", "click 10 20\n"], ['stop "Terminal step blocked"'])
-        with self.assertRaisesRegex(RuntimeError, "Terminal step blocked"):
+        model = Model(["Here is my plan.\n", "click 10 20\n"], ['stop "Window covered"'])
+        with self.assertRaisesRegex(RuntimeError, "Window covered"):
             await self.agent(model).run()
         self.screen.dispatch.assert_not_awaited()
         first, retry = (req[1] for req in model.requests)
@@ -70,6 +70,27 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Expected a command line", retry)
         self.assertIn('stop "reason"', retry)
         self.assertNotIn("Here is my plan", retry)
+
+    async def test_editor_and_terminal_use_desktop_actions(self):
+        self.memory.instruct("Write hello.py and run it in Terminal.")
+        batches = [
+            'open "TextEdit"', 'press cmd+n', 'press cmd+shift+t',
+            'type "print(\'Hello\')"\npress cmd+s', 'type "hello.py"\npress enter',
+            'open "Terminal"', 'type "python3 hello.py"\npress enter',
+        ]
+        model = Model(*[[batch] for batch in batches], ['done "Hello"'])
+
+        async def act(cmd, frame):
+            if cmd.switches_focus:
+                asyncio.get_running_loop().call_soon(self.screen.push, frame.seq + 1, jpeg())
+
+        self.screen.dispatch.side_effect = act
+        self.assertEqual(await self.agent(model, turns=8).run(), "Hello")
+        self.assertEqual([args[0].line for args, _ in self.screen.dispatch.await_args_list],
+                         [line for batch in batches for line in batch.splitlines()])
+        system, prompt, _ = model.requests[0]
+        self.assertIn("write and run code", system)
+        self.assertNotIn("typing into Terminal", prompt)
 
     async def test_default_turn_budget_exceeds_twenty_and_respects_override(self):
         model = Model(*[["wait 1"] for _ in range(20)], ['done "verified"'])

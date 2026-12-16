@@ -38,7 +38,7 @@ class CommandTests(unittest.TestCase):
     def test_cross_app_commands_require_a_new_observation(self):
         for line in (
             'open "TextEdit"', 'open "Google Chrome"', 'open "微信"',
-            "press cmd+l",
+            "press cmd+l", "press cmd+s", "press cmd+shift+t",
             "press cmd+f", "press cmd+n", "press cmd+t", "press enter", "press escape",
             "press tab", "press shift+tab",
         ):
