@@ -5,7 +5,8 @@ REV = e369e3ecf6733df6e6de389d2050f487c8f361cf
 CLIENT = $(FREEFALL)/app/.build/debug/freefall-client
 
 -include local.mk
-export SKYDIVE_BASE_URL SKYDIVE_MODEL
+SKYDIVE_REASONING ?= none
+export SKYDIVE_BASE_URL SKYDIVE_MODEL SKYDIVE_REASONING
 
 .PHONY: live preview setup test demo cursor-demo client doctor check pointer-test
 .DEFAULT_GOAL := demo

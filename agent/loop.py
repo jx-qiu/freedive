@@ -60,11 +60,12 @@ class Agent:
         return "".join(chunks)
 
     async def _plan(self):
-        prev = -1
         for turn in range(1, self.max_turns + 1):
             if await self.memory.compact_if_needed(self._summarize):
                 self.log(f"  Compacted history into window {self.memory.window_index}")
-            frame = await self.screen.latest(prev)
+            requested = monotonic()
+            frame = await self.screen.latest()
+            wait_ms = round((monotonic() - requested) * 1000)
             box = None
             if self.crop:
                 old, bounds = self.crop
@@ -76,29 +77,25 @@ class Agent:
             view = View(frame, 2048 if box else 768, box)
             width, height = view.size
             zone = "second image (detail)" if view.is_crop else "full screen"
+            age_ms = frame.age_ms
             prompt = (f"{self.memory.context()}\nTurn {turn}/{self.max_turns}. "
+                      f"Frame age at request ~{age_ms} ms. "
                       f"Current {zone} is {width}x{height}. Use pixel coordinates "
                       f"x=0..{width - 1}, y=0..{height - 1} in THIS image.")
-            self.log(f"Turn {turn} · frame {frame.seq} · {width}×{height} {zone}")
-            result, acted = await self._turn(view, prompt, turn)
+            self.log(f"Turn {turn} · frame {frame.seq} · {width}×{height} {zone} · "
+                     f"waited {wait_ms} ms · ~{age_ms} ms old")
+            result = await self._turn(view, prompt, turn, age_ms, wait_ms)
             if result:
                 return result
             if self.screen.dry_run:
                 return "Dry run finished without posting any input"
-            if acted:
-                # Never start another plan from a frame captured before the ACK.
-                # The native client sends a heartbeat even on a static screen.
-                prev = self.screen.frames[-1].seq
-                await asyncio.sleep(.16)
-            else:
-                prev = -1
         raise RuntimeError(f"Turn limit ({self.max_turns}) reached without completion")
 
-    async def _turn(self, view, prompt, turn):
+    async def _turn(self, view, prompt, turn, age_ms, wait_ms):
         start = monotonic()
         first_action = None
         done = None
-        ended = acted = False
+        ended = False
         count = 0
         # The Responses limit also covers any hidden reasoning tokens.
         images = (view.jpeg,)
@@ -135,7 +132,6 @@ class Agent:
                         if error:
                             raise ValueError(error)
                         self.memory.record("dry-run" if self.screen.dry_run else "acked", line)
-                        acted = True
                     elif verb == "done":
                         if count != 1:
                             raise ValueError("Use done alone on its own turn")
@@ -171,11 +167,16 @@ class Agent:
         usage = self.model.usage
         self.metrics.append(dict(turn=turn, frame=view.frame.seq, width=view.size[0], height=view.size[1],
                                  text_bytes=len(prompt.encode()), jpeg_bytes=sum(map(len, images)),
-                                 images=len(images),
+                                 images=len(images), frame_age_ms=age_ms, frame_wait_ms=wait_ms,
                                  window=self.memory.window_index, first_action_ms=first_action,
                                  elapsed_ms=duration, usage=usage, summaries=self.summaries))
         self.summaries = []
         tokens = f" · {usage['input_tokens']} input tokens" if "input_tokens" in usage else ""
+        if "output_tokens" in usage:
+            tokens += f" · {usage['output_tokens']} output tokens"
+        reasoning = usage.get("output_tokens_details", {}).get("reasoning_tokens")
+        if reasoning is not None:
+            tokens += f" ({reasoning} reasoning)"
         latency = f" · first action {first_action} ms" if first_action is not None else ""
         self.log(f"  {duration} ms{latency}{tokens}")
         if done and view.frame.changed(self.screen.frames[-1]):
@@ -183,5 +184,5 @@ class Agent:
             done = None
         if done:
             self.memory.record("reported", done)
-        return done, acted
+        return done
 

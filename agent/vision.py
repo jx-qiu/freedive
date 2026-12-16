@@ -5,6 +5,7 @@ from collections import deque
 from dataclasses import dataclass
 from io import BytesIO
 from math import ceil
+from time import monotonic
 
 from PIL import Image, ImageChops
 
@@ -30,6 +31,12 @@ class Frame:
     seq: int
     pixels: Image.Image
     thumbnail: Image.Image
+    captured: float | None  # Native session clock shared with command results.
+    local_time: float  # Local receipt time minus native encoding time.
+
+    @property
+    def age_ms(self) -> int:
+        return round((monotonic() - self.local_time) * 1000)
 
     def changed(self, newer: "Frame", point: tuple[int, int] | None = None) -> bool:
         if self.seq == newer.seq:
@@ -55,6 +62,8 @@ class Screen:
         self.updated = asyncio.Event()
         self.stopped = asyncio.Event()
         self.reason = "User interrupted"
+        self.posted_at = None
+        self.ack_seq = -1
 
     def stop(self, reason: str):
         if not self.stopped.is_set():
@@ -62,15 +71,16 @@ class Screen:
         self.stopped.set()
         self.updated.set()
 
-    def push(self, seq: int, jpeg: bytes):
+    def push(self, seq: int, jpeg: bytes, *, captured: float | None = None, encoding_s: float = 0):
         if self.frames and seq <= self.frames[-1].seq:
             return
+        local_time = monotonic() - encoding_s
         with Image.open(BytesIO(jpeg)) as image:
             if image.format != "JPEG" or image.width * image.height > 16_000_000:
                 raise ValueError("Bad source frame")
             rgb = image.convert("RGB")
         thumb = rgb.resize((128, 80), Image.Resampling.BILINEAR).convert("L")
-        self.frames.append(Frame(seq, rgb, thumb))
+        self.frames.append(Frame(seq, rgb, thumb, captured, local_time))
         self.updated.set()
 
     async def act(self, command, observed: Frame):
@@ -79,14 +89,25 @@ class Screen:
         latest = self.frames[-1]
         if observed.changed(latest, command.point):
             return "Stale target. Observe again."
-        return await self.dispatch(command, latest)
+        error = await self.dispatch(command, latest)
+        if not error:
+            self.ack_seq = self.frames[-1].seq
+        return error
+
+    def after_action(self, frame: Frame) -> bool:
+        # A frame can arrive before its action's ACK or be in flight when input is posted.
+        if self.posted_at is not None and frame.captured is not None:
+            return frame.captured > self.posted_at
+        return frame.seq > self.ack_seq
 
     async def latest(self, after: int = -1, timeout: float = 8) -> Frame:
         async with asyncio.timeout(timeout):
             while not self.stopped.is_set():
                 self.updated.clear()
-                if self.frames and self.frames[-1].seq > after:
-                    return self.frames[-1]
+                if self.frames:
+                    newest = self.frames[-1]
+                    if newest.seq > after and self.after_action(newest):
+                        return newest
                 await self.updated.wait()
         raise RuntimeError(self.reason)
 

@@ -140,9 +140,11 @@ async def _events(source) -> AsyncIterator[dict]:
 
 
 class Responses:
-    def __init__(self, base_url: str, model: str, api_key: str, timeout: float = 90.0, *, system_curl: bool = False):
+    def __init__(self, base_url: str, model: str, api_key: str, timeout: float = 90.0, *,
+                 system_curl: bool = False, reasoning: str = "none"):
         self.url = _endpoint(base_url)
         self.model = model.strip()
+        self.reasoning = reasoning
         if not self.model:
             raise ResponseError("Missing Responses model")
         if not api_key or len(api_key) > 4096 or not all("!" <= c <= "~" for c in api_key):
@@ -176,6 +178,7 @@ class Responses:
             content.append({"type": "input_image", "image_url": f"data:image/jpeg;base64,{encoded}"})
         body = {
             "model": self.model,
+            "reasoning": {"effort": self.reasoning},
             "instructions": system,
             "input": [{"role": "user", "content": content}],
             "max_output_tokens": max_output_tokens,

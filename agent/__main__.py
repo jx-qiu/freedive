@@ -19,6 +19,8 @@ def options(argv=None):
     parser.add_argument("--base-url", default=os.environ.get("SKYDIVE_BASE_URL"),
                         help="Responses API root including /v1, or full endpoint")
     parser.add_argument("--model", default=os.environ.get("SKYDIVE_MODEL"))
+    parser.add_argument("--reasoning", choices=("none", "adaptive"), default=os.getenv("SKYDIVE_REASONING", "none"),
+                        help="use adaptive only if the endpoint supports native adaptive effort")
     parser.add_argument("--execute", action="store_true", help="act in background apps with a separate cursor")
     parser.add_argument("--task", help="initial instruction (otherwise read from the terminal)")
     parser.add_argument("--task-id", help="continue a previous session with its saved memory")
@@ -60,7 +62,8 @@ async def run_instruction(args, model, memory, incoming, state, log):
             await asyncio.gather(work, return_exceptions=True)
             with (state / "metrics.jsonl").open("a") as file:
                 for event in agent.metrics:
-                    print(json.dumps({"task": memory.task_id, "session": screen.session, **event}), file=file)
+                    print(json.dumps({"task": memory.task_id, "session": screen.session,
+                                      "reasoning_effort": args.reasoning, **event}), file=file)
 
 
 async def session(args, model, state, reader=None, log=print):
@@ -117,9 +120,9 @@ async def main(args):
         if not interactive:
             raise ValueError("Set SKYDIVE_API_KEY in this shell")
         key = getpass.getpass("Responses API key (hidden): ")
-    async with Responses(args.base_url, args.model, key, system_curl=True) as model:
+    async with Responses(args.base_url, args.model, key, system_curl=True, reasoning=args.reasoning) as model:
         mode = "Background control" if args.execute else "Preview only"
-        print(f"{mode} · full display sent to {model.url.host} · {args.model!r}", flush=True)
+        print(f"{mode} · full display sent to {model.url.host} · {args.model!r} · reasoning {args.reasoning}", flush=True)
         if not interactive:
             return await session(args, model, state)
         reader = asyncio.StreamReader()

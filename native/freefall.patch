@@ -63,13 +63,14 @@ index 97aafea..791971f 100644
 +                keyboardPID = lastPID
              case .folder: break
 diff --git a/app/Sources/freefall-client/Connect.swift b/app/Sources/freefall-client/Connect.swift
-index 1c276d6..5a84cec 100644
+index 1c276d6..4a92cd3 100644
 --- a/app/Sources/freefall-client/Connect.swift
 +++ b/app/Sources/freefall-client/Connect.swift
-@@ -32,2 +32,11 @@ enum Connect {
+@@ -32,2 +32,12 @@ enum Connect {
          cfg.captureEnabled = !args.flags.contains("no-capture")
 +        cfg.capture.maxEdge = 2560
 +        cfg.capture.jpegQuality = 0.88
++        cfg.capture.heartbeat = 1 / cfg.capture.maxFPS
 +        if cfg.mode == .background && !CGPreflightPostEventAccess() {
 +            fail("Background input requires Accessibility. Check permissions with make doctor.")
 +        }
@@ -78,7 +79,7 @@ index 1c276d6..5a84cec 100644
 +            cfg.blankFrames = true
 +        }
          if let c = args.options["confirm"] { cfg.autoConfirm = (c == "yes") }
-@@ -51,2 +60,4 @@ enum Connect {
+@@ -51,2 +61,4 @@ enum Connect {
              let o = OverlayController()
 +            o.model.followPointer = false
 +            o.drawing.setVisibleToModel(false)

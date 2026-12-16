@@ -15,14 +15,14 @@ DONE = 'data: {"type":"response.completed","response":{"usage":{"input_tokens":8
 DELTA = 'data: {"type":"response.output_text.delta","delta":"ok"}\n\n'
 
 
-def mock_client(handler, base=BASE, timeout=2.0):
+def mock_client(handler, base=BASE, timeout=2.0, **kwargs):
     factory = httpx.AsyncClient
 
     def build(**options):
         return factory(transport=httpx.MockTransport(handler), **options)
 
     with patch("agent.responses.httpx.AsyncClient", side_effect=build) as create:
-        client = Responses(base, "test-model", KEY, timeout=timeout)
+        client = Responses(base, "test-model", KEY, timeout=timeout, **kwargs)
         assert create.call_args.kwargs["trust_env"] is False
         assert create.call_args.kwargs["follow_redirects"] is False
         return client
@@ -69,7 +69,18 @@ class ResponsesTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(f"Authorization: Bearer {KEY}", headers)
         self.assertNotIn(KEY, json.dumps(body))
         self.assertTrue(body["stream"])
+        self.assertEqual(body["reasoning"], {"effort": "none"})
         self.assertEqual(headers[0], "POST /v1/responses HTTP/1.1")
+
+    async def test_native_adaptive_effort_for_images_and_text(self):
+        def handler(request):
+            body = json.loads(request.content)
+            self.assertEqual(body["reasoning"], {"effort": "adaptive"})
+            return httpx.Response(200, text=DELTA + DONE)
+
+        async with mock_client(handler, reasoning="adaptive") as client:
+            await read(client, (b"image",))
+            await read(client)
 
     async def test_explicit_output_limit(self):
         data = {"type": "response.incomplete", "response": {
@@ -87,6 +98,7 @@ class ResponsesTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(request.headers["accept"], "text/event-stream")
             body = json.loads(request.content)
             self.assertEqual(body["model"], "test-model")
+            self.assertEqual(body["reasoning"], {"effort": "none"})
             self.assertTrue(body["stream"])
             self.assertFalse(body["store"])
             self.assertEqual(body["instructions"], "rules")

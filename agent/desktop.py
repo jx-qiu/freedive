@@ -105,9 +105,9 @@ class Desktop(Screen):
             pending_frames = {}
             async for msg in ws:
                 if isinstance(msg, bytes):
-                    kind, _, seq = struct.unpack_from(">BdI", msg)
+                    kind, sent, seq = struct.unpack_from(">BdI", msg)
                     if kind == 1:
-                        pending_frames[seq] = msg[13:]
+                        pending_frames[seq] = sent, msg[13:]
                         if len(pending_frames) > 8:
                             pending_frames.pop(next(iter(pending_frames)))
                     continue
@@ -115,9 +115,12 @@ class Desktop(Screen):
                 data = env["data"]
                 match env["type"]:
                     case "media.frame.meta":
-                        jpeg = pending_frames.pop(data["seq"], None)
-                        if jpeg:
-                            self.push(data["seq"], jpeg)
+                        item = pending_frames.pop(data["seq"], None)
+                        if item:
+                            sent, jpeg = item
+                            captured = data.get("captured")
+                            self.push(data["seq"], jpeg, captured=captured,
+                                      encoding_s=sent - captured if captured is not None else 0)
                     case "computer.input.nack":
                         self.stop("Stopped by the Mac client (" + data["scope"] + ")")
                         break
@@ -125,6 +128,8 @@ class Desktop(Screen):
                         for ack in data["results"]:
                             fut = self.pending.get(ack["cmd_id"])
                             if fut and not fut.done():
+                                if ack["ok"]:
+                                    self.posted_at = ack["at"]
                                 fut.set_result(None if ack["ok"] else ack.get("error") or "command failed")
                     case "error":
                         self.stop("Client error: " + str(data.get("code", "capture")))

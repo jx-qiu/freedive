@@ -33,11 +33,11 @@ async def receive(ws, kind):
     return msg["data"]
 
 
-async def frame(ws, seq, color="white"):
+async def frame(ws, seq, color="white", *, captured=None, sent=0.1):
     jpeg = BytesIO()
     Image.new("RGB", (120, 80), color).save(jpeg, format="JPEG")
-    await ws.send(struct.pack(">BdI", 1, 0.1, seq) + jpeg.getvalue())
-    await send(ws, "media.frame.meta", seq=seq, width=120, height=80, display=1)
+    await ws.send(struct.pack(">BdI", 1, sent, seq) + jpeg.getvalue())
+    await send(ws, "media.frame.meta", seq=seq, width=120, height=80, display=1, captured=captured)
 
 
 def hello(execute):
@@ -151,10 +151,40 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(cmd["line"], CLICK.line)
             await send(ws, "computer.command.results", results=[
                 {"cmd_id": "unrelated", "ok": False},
-                {"cmd_id": cmd["cmd_id"], "ok": True},
+                {"cmd_id": cmd["cmd_id"], "ok": True, "at": 0.2},
             ])
             self.assertIsNone(await asyncio.wait_for(action, 2))
             self.assertFalse(screen.pending)
+
+    async def test_capture_after_posting_can_beat_ack(self):
+        async with connected(execute=True) as (screen, ws, old):
+            action = asyncio.create_task(screen.act(CLICK, old))
+            cmd, = (await receive(ws, "computer.commands"))["cmds"]
+            await frame(ws, 8, "black", captured=0.21, sent=0.24)
+            await send(ws, "computer.command.results", results=[
+                {"cmd_id": cmd["cmd_id"], "ok": True, "at": 0.20},
+            ])
+            self.assertIsNone(await asyncio.wait_for(action, 2))
+            current = await screen.latest(timeout=0.2)
+            self.assertEqual(current.seq, 8)
+            self.assertGreaterEqual(current.age_ms, 30)
+
+    async def test_frame_in_flight_when_action_posted_is_skipped(self):
+        async with connected(execute=True) as (screen, ws, old):
+            action = asyncio.create_task(screen.act(CLICK, old))
+            cmd, = (await receive(ws, "computer.commands"))["cmds"]
+            await send(ws, "computer.command.results", results=[
+                {"cmd_id": cmd["cmd_id"], "ok": True, "at": 0.20},
+            ])
+            self.assertIsNone(await asyncio.wait_for(action, 2))
+            waiting = asyncio.create_task(screen.latest(timeout=2))
+            screen.updated.clear()
+            await frame(ws, 8, captured=0.19, sent=0.22)
+            await asyncio.wait_for(screen.updated.wait(), 2)
+            self.assertEqual(screen.frames[-1].seq, 8)
+            self.assertFalse(waiting.done())
+            await frame(ws, 9, "black", captured=0.25, sent=0.26)
+            self.assertEqual((await waiting).seq, 9)
 
     async def test_background_dispatches_app_open_and_propagates_errors(self):
         async with connected(execute=True) as (screen, ws, observed):

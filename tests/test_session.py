@@ -118,6 +118,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("previous request: 改用 TextEdit。", m.history(10))
         metrics = (self.state / "metrics.jsonl").read_text().splitlines()
         self.assertEqual([json.loads(line)["turn"] for line in metrics], [1, 2])
+        self.assertEqual({json.loads(line)["reasoning_effort"] for line in metrics}, {self.args.reasoning})
 
     async def test_native_escape_and_stop_require_explicit_new_input(self):
         self.args.task = "Review the window"

@@ -134,6 +134,19 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
                          ['open "TextEdit"', 'type "correct"', 'open "Safari"'])
         self.assertEqual([m["frame"] for m in agent.metrics], [1, 2, 3])
 
+    async def test_use_newest_frame_while_stream_finishes_without_another_capture(self):
+        model = Model(["click 10 20\n", lambda: self.screen.push(2, jpeg("gray")),
+                       lambda: self.screen.push(3, jpeg("black"))], ['done "ready"'])
+        agent = self.agent(model)
+        self.assertEqual(await asyncio.wait_for(agent.run(), 1), "ready")
+        self.assertEqual([m["frame"] for m in agent.metrics], [1, 3])
+        system, prompt, images = model.requests[1]
+        self.assertIn("Observations can lag", system)
+        self.assertIn(f"Frame age at request ~{agent.metrics[1]['frame_age_ms']} ms", prompt)
+        self.assertLess(agent.metrics[1]["frame_wait_ms"], 100)
+        with Image.open(BytesIO(images[0])) as image:
+            self.assertEqual(image.getpixel((0, 0)), (0, 0, 0))
+
     async def test_continue_after_compaction_with_notes_file_and_summary(self):
         # The first action turn adds three events, triggering the 64-event
         # checkpoint before the second action turn.
