@@ -23,7 +23,9 @@ async def main():
 
     with patch("agent.desktop._launch", offline):
         async with Desktop(execute=False) as screen:
-            frame = await screen.latest()
+            frame, desktop = await screen.observe()
+            if desktop is not None:
+                raise AssertionError("Capture disabled but received desktop metadata")
             if any(low != high for low, high in frame.pixels.getextrema()):
                 raise AssertionError("Expected a plain synthetic image")
             view = View(frame, 768)

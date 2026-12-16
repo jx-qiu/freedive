@@ -108,6 +108,10 @@ class Screen:
                 await self.updated.wait()
         raise RuntimeError(self.reason)
 
+    async def observe(self) -> tuple[Frame, dict | None]:
+        """Synthetic screens have no macOS app state."""
+        return await self.latest(), None
+
 
 class View:
     def __init__(self, frame: Frame, budget: int, box: tuple[int, int, int, int] | None = None):

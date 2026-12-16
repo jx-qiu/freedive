@@ -26,7 +26,7 @@ make live
 3. Move the pointer onto the display you want to use. Enter an instruction and press Return. Keep the relevant windows on that display. The native client uses the full display under the pointer when each instruction starts.
 4. To steer the agent, return to the terminal, type the correction and press Return. The agent also waits for follow-ups after finishing. Each instruction gets a fresh set of screen observations and keeps the session's memory.
 
-**Both `make live` and `make preview` send full-display images and task text to the configured provider.** This includes other windows you use while the agent works. Hide sensitive content, including shell history and notifications. `make live` executes background actions without asking on each action. `make preview` runs one planning turn per instruction with simulated input. `make demo` runs a separate, local AppKit test with a scripted server and no desktop capture.
+**Both `make live` and `make preview` send full-display images, app names, visibility and task text to the configured provider.** This includes other windows you use while the agent works. Hide sensitive content, including shell history and notifications. `make live` executes background actions without asking on each action. `make preview` runs one planning turn per instruction with simulated input. `make demo` runs a separate, local AppKit test with a scripted server and no desktop capture.
 
 ### Example conversation
 
@@ -87,6 +87,10 @@ Live commands run with the permissions of that shell. Terminal output is visible
 
 During an instruction, ScreenCaptureKit continuously streams the display to the local agent over a loopback WebSocket, at up to 10 fps. Each visual Responses request automatically includes the newest eligible frame. The model never has to request a screenshot. Only selected images go to the provider. New frames continue to arrive locally while the model generates a response.
 
+Each visual turn, including an `inspect` turn, gets a fresh [desktop snapshot](native/DesktopObservation.swift) alongside the image. The agent's `keyboard_target` starts as `null` and can differ from the user's `frontmost_app`. Its `target_visibility` can be `visible`, `covered`, `hidden`, `no window on display`, or `unknown`. The `visible_apps` list includes apps with at least some exposed normal window area on the captured display.
+
+The client estimates visibility from window bounds and stacking order once per turn. Transparent regions and changes between the frame and the snapshot can affect the estimate. The metadata excludes window titles, field contents and process IDs. It stays out of task history and summaries.
+
 After input, the planner compares the frame's capture time with the time macOS posted the action. If a newer frame is already buffered, the planner uses it immediately, even if it arrived before the command acknowledgment. Otherwise it waits for the stream. When capture timestamps are unavailable, it uses the next frame after acknowledgment. The model gets the estimated frame age and a reminder that an app may still be updating. It can issue `wait 200` to check again.
 
 ## Agent design
@@ -100,6 +104,6 @@ After input, the planner compares the frame's capture time with the time macOS p
 
 ## Tests and local state
 
-`make test` covers steering during a partial response, native command boundaries, interruption, compaction, and a 100-step memory test. `make pointer-test` exercises Swift event routing, independent pointer movement and double Escape using a recording backend. `make check` includes both suites, the [AppKit directory](tests/demo.py) and native dry-run commands using synthetic gray frames. These checks do not drive other apps or transmit desktop screenshots.
+`make test` covers steering during a partial response, desktop observations, native command boundaries, interruption, compaction, and a 100-step memory test. `make pointer-test` exercises window visibility, Swift event routing, independent pointer movement and double Escape using synthetic windows and a recording backend. `make check` includes both suites, the [AppKit directory](tests/demo.py) and native dry-run commands using synthetic gray frames. These checks do not drive other apps or transmit desktop screenshots.
 
 `.state/tasks.sqlite` stores unencrypted task text, including typed strings, previous requests and virtual files. `.state/metrics.jsonl` records the frame wait (`frame_wait_ms`), estimated image age at request time (`frame_age_ms`), time to the first parsed physical command (`first_action_ms`), image dimensions, window index and provider token counts when available. Disk history can grow over time. Screenshots stay in memory locally. The state directory, dependencies and machine-specific settings are ignored by Git.

@@ -45,6 +45,7 @@ class Desktop(Screen):
         self.path = "/v1/session/" + self.session
         self.ws = None
         self.pending = {}
+        self.observations = asyncio.Queue()
         self.start = monotonic()
 
     async def __aenter__(self):
@@ -115,6 +116,8 @@ class Desktop(Screen):
                             self.push(seq, pending_frame[MEDIA_HEADER.size:], captured=captured,
                                       encoding_s=sent - captured if captured is not None else 0)
                             pending_frame = None
+                    case "desktop.observation":
+                        self.observations.put_nowait(data)
                     case "computer.input.nack":
                         self.stop("Stopped by the Mac client (" + data["scope"] + ")")
                         break
@@ -131,6 +134,15 @@ class Desktop(Screen):
             self.stop(f"Mac client protocol failed ({type(error).__name__})")
         finally:
             self.stop("Mac client disconnected")
+
+    async def observe(self):
+        # One request per planning turn, after any input ACK, even if the
+        # first post-action frame arrived before that ACK.
+        await self.latest()
+        await self._send("desktop.observe")
+        state = await asyncio.wait_for(self.observations.get(), 2)
+        fields = ("keyboard_target", "target_visibility", "frontmost_app", "visible_apps")
+        return self.current, {key: state.get(key) for key in fields} if state else None
 
     async def dispatch(self, cmd: Command, frame: Frame):
         key = secrets.token_hex(12)

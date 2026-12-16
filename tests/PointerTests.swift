@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 import Testing
 @testable import FreefallClient
@@ -31,12 +32,15 @@ import Testing
         send(key, to: nil)
         send(.click(x: 120, y: 80, button: .left, count: 1), to: a)
         send(.move(x: 300, y: 80), to: b)
+        #expect(executor.targetPID(at: nil) == a)
         send(key, to: a)
         send(.scroll(x: 300, y: 80, dx: 0, dy: 120), to: b)
+        #expect(executor.targetPID(at: nil) == a)
         send(.type(text: "query"), to: a)
         send(.click(x: 300, y: 80, button: .left, count: 1), to: b)
         send(key, to: b)
         send(.click(x: 540, y: 80, button: .left, count: 1), to: nil)
+        #expect(executor.targetPID(at: nil) == nil)
         send(key, to: nil)
 
         executor.resolveOpen = { .app(path: "/Applications/\($0).app") }
@@ -46,15 +50,56 @@ import Testing
         for (name, pid) in [("A", a), ("B", b)] {
             poster.clear()
             #expect(executor.execute(.open(target: name), mapping: nil).ok)
+            #expect(executor.targetPID(at: nil) == pid)
             #expect(poster.log.isEmpty)
             send(key, to: pid)
         }
         executor.runningPID = { _ in nil }
         poster.clear()
         _ = executor.execute(.open(target: "Missing"), mapping: nil)
+        #expect(executor.targetPID(at: nil) == nil)
         #expect(poster.log.isEmpty)
         #expect(activations == [false, false, false])
         send(key, to: nil)
+    }
+
+    @Test func observationsDistinguishExposedAndCoveredApps() throws {
+        let display = CGRect(x: 0, y: 0, width: 300, height: 100)
+        let editor: pid_t = 900001, browser: pid_t = 900002
+        func window(_ pid: pid_t, _ name: String, _ rect: CGRect, alpha: CGFloat = 1) -> [String: Any] {
+            [kCGWindowLayer as String: 0, kCGWindowOwnerPID as String: pid,
+             kCGWindowOwnerName as String: name, kCGWindowName as String: "Private title",
+             kCGWindowBounds as String: rect.dictionaryRepresentation, kCGWindowAlpha as String: alpha]
+        }
+        func observe(_ windows: [[String: Any]]?, hidden: Bool = false) -> DesktopObservation {
+            DesktopObservation(display: display, windows: windows, frontmost: "Browser",
+                               keyboard: (editor, "Editor", hidden))
+        }
+        let behind = window(editor, "Editor", display)
+        let (left, right) = display.divided(atDistance: 150, from: .minXEdge)
+        let front = window(browser, "Browser", left)
+        let covered = observe([front, window(browser, "Browser", right), behind])
+        #expect(covered.keyboard_target == "Editor")
+        #expect(covered.frontmost_app == "Browser")
+        #expect(covered.visible_apps == ["Browser"])
+        #expect(covered.target_visibility == "covered")
+        let partial = observe([window(ProcessInfo.processInfo.processIdentifier, "Overlay", display),
+                               window(browser, "Browser", display, alpha: 0), front, behind])
+        #expect(partial.visible_apps == ["Browser", "Editor"])
+        #expect(partial.target_visibility == "visible")
+        #expect(observe([window(browser, "Browser", display, alpha: 0.7), behind]).target_visibility == "visible")
+        let offscreen = window(editor, "Editor", display.offsetBy(dx: 300, dy: 0))
+        #expect(observe([offscreen]).target_visibility == "no window on display")
+        #expect(observe([], hidden: true).target_visibility == "hidden")
+        #expect(observe(nil).target_visibility == "unknown")
+        #expect(observe(nil).visible_apps == nil)
+        let unset = DesktopObservation(display: display, windows: [front], frontmost: "Browser", keyboard: nil)
+        #expect(unset.keyboard_target == nil)
+        #expect(unset.target_visibility == nil)
+        let data = try JSONEncoder().encode(covered)
+        let fields = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        #expect(Set(fields.keys) == ["keyboard_target", "frontmost_app", "target_visibility", "visible_apps"])
+        #expect(!String(decoding: data, as: UTF8.self).contains("Private title"))
     }
 
     @MainActor @Test func overlayStaysAtItsOwnTarget() {

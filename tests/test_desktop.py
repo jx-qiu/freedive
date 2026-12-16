@@ -16,6 +16,7 @@ from agent.actions import Command
 from agent.desktop import Desktop
 from agent.loop import Agent
 from agent.memory import Memory
+from tests.test_loop import Model
 
 
 CLICK = Command("click", (12, 20), "click 12 20")
@@ -31,6 +32,11 @@ async def receive(ws, kind):
     if msg["type"] != kind:
         raise AssertionError(f"Expected {kind}, received {msg['type']}")
     return msg["data"]
+
+
+async def observe(ws, **state):
+    await receive(ws, "desktop.observe")
+    await send(ws, "desktop.observation", **state)
 
 
 async def frame(ws, seq, color="white", *, captured=None, sent=0.1):
@@ -223,12 +229,44 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
                 output.assert_not_awaited()
                 self.assertFalse(screen.pending)
 
+    async def test_fresh_app_state_on_full_and_detail_turns_without_filtering_repeated_opens(self):
+        async with connected(execute=True) as (screen, ws, _):
+            model = Model([OPEN.line], [OPEN.line], ["inspect 5 5 60 40"], ['done "checked"'])
+            with closing(Memory(":memory:", "test", "Check the editor")) as memory:
+                agent = Agent(screen, model, memory, log=lambda _: None)
+                run = asyncio.create_task(agent.run())
+                initial = dict(frontmost_app="Finder", visible_apps=["Finder"])
+                covered = dict(frontmost_app="Browser", visible_apps=["Browser"],
+                               keyboard_target="TextEdit", target_visibility="covered")
+                visible = covered | dict(visible_apps=["Browser", "TextEdit"], target_visibility="visible")
+                for seq, state in enumerate((initial, covered), start=7):
+                    await observe(ws, **state, window_title="Private title")
+                    cmd, = (await receive(ws, "computer.commands"))["cmds"]
+                    self.assertEqual((cmd["line"], cmd["frame_seq"]), (OPEN.line, seq))
+                    # Identical pixels. The first eligible frame beats the ACK.
+                    await frame(ws, seq + 1, captured=seq + .1, sent=seq + .2)
+                    await send(ws, "computer.command.results", results=[
+                        {"cmd_id": cmd["cmd_id"], "ok": True, "at": seq},
+                    ])
+                await observe(ws, **visible)
+                await observe(ws, **covered)
+                self.assertEqual(await asyncio.wait_for(run, 2), "checked")
+                self.assertEqual([len(images) for _, _, images in model.requests], [1, 1, 1, 2])
+                initial.update(keyboard_target=None, target_visibility=None)
+                for (_, prompt, _), expected in zip(model.requests, [initial, covered, visible, covered]):
+                    line, = [line for line in prompt.splitlines() if line.startswith("Desktop state ")]
+                    self.assertEqual(json.loads(line.removeprefix("Desktop state ")), expected)
+                    self.assertNotIn("Private title", prompt)
+                self.assertNotIn("Browser", memory.history(10))
+                self.assertNotIn("feedback", memory.history(10))
+
     async def test_nack_cancels_pending_ack_and_open_stream(self):
         async with connected(execute=True) as (screen, ws, _):
             model = Planner()
             with closing(Memory(":memory:", "test", "Click")) as memory:
                 agent = Agent(screen, model, memory, log=lambda _: None)
                 run = asyncio.create_task(agent.run())
+                await observe(ws)
                 cmd, = (await receive(ws, "computer.commands"))["cmds"]
                 await send(ws, "computer.input.nack", scope="escape",
                            cmd_ids=[cmd["cmd_id"]], released=[])
@@ -244,6 +282,7 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
                 async with connected(execute=True) as (screen, ws, _):
                     model = Planner(block=True)
                     run = asyncio.create_task(Agent(screen, model, memory, log=lambda _: None).run())
+                    await observe(ws)
                     await asyncio.wait_for(model.started.wait(), 2)
                     await send(ws, "computer.input.nack", scope=scope, cmd_ids=[], released=[])
                     with self.assertRaisesRegex(RuntimeError, scope):

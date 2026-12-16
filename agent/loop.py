@@ -1,6 +1,7 @@
 """One planning agent. The latest screen stays in memory and task state lives in SQLite."""
 import asyncio
 from contextlib import aclosing
+import json
 from time import monotonic
 
 from .actions import OUTPUT_RULES, PHYSICAL, SYSTEM, parse
@@ -78,7 +79,7 @@ class Agent:
             self.log(f"  Compacted history into window {self.memory.window_index}")
 
         requested = monotonic()
-        frame = await self.screen.latest()
+        frame, desktop = await self.screen.observe()
         wait_ms = round((monotonic() - requested) * 1000)
         box = None
         if self.crop:
@@ -91,7 +92,8 @@ class Agent:
         width, height = view.size
         zone = "second image (detail)" if view.is_crop else "full screen"
         age_ms = frame.age_ms
-        prompt = (f"{self.memory.context()}\nTurn {turn}/{self.max_turns}. "
+        state = json.dumps(desktop, ensure_ascii=False, separators=(",", ":"))
+        prompt = (f"{self.memory.context()}\nDesktop state {state}\nTurn {turn}/{self.max_turns}. "
                   f"Frame age at request ~{age_ms} ms. "
                   f"Current {zone} is {width}x{height}. Use pixel coordinates "
                   f"x=0..{width - 1}, y=0..{height - 1} in THIS image.\n{OUTPUT_RULES}")

@@ -7,6 +7,19 @@ index ee8b0be..45d2fd3 100644
 -        cfg.showsCursor = true
 +        cfg.showsCursor = false
          cfg.queueDepth = 3
+diff --git a/app/Sources/FreefallClient/ClientSession.swift b/app/Sources/FreefallClient/ClientSession.swift
+index c7ebd87..f121cff 100644
+--- a/app/Sources/FreefallClient/ClientSession.swift
++++ b/app/Sources/FreefallClient/ClientSession.swift
+@@ -659,2 +659,8 @@ public final class ClientSession {
+         switch env.type {
++        case "desktop.observe":
++            guard config.captureEnabled, config.captureMode == .screen, !busy, let display = latest?.display else {
++                send("desktop.observation", [String: String]())
++                return
++            }
++            send("desktop.observation", DesktopObservation.read(display: display, keyboardPID: executor.targetPID(at: nil)))
+         case EventType.sessionCreated:
 diff --git a/app/Sources/FreefallClient/Executor.swift b/app/Sources/FreefallClient/Executor.swift
 index 97aafea..791971f 100644
 --- a/app/Sources/FreefallClient/Executor.swift
