@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, patch
 
 from PIL import Image
 
-from agent.loop import Agent, PLAN, REVIEW, SUMMARY, SYSTEM
+from agent.loop import Agent, PLAN, REVIEW, SUMMARY, SYSTEM, past_labels
 from agent.memory import Memory
 from agent.vision import Frame, Screen
 
@@ -189,6 +189,8 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(proposal, model.requests[0][1])
         self.assertNotIn(proposal, model.requests[1][1])
         self.assertIn("The title is missing.", model.requests[1][1])
+        self.assertNotIn("The title is missing.", model.checks[-1][1])
+        self.assertNotIn("The title is missing.", self.memory.context())
         self.assertEqual([s for s, *_ in model.checks], [PLAN, REVIEW, REVIEW])
         self.assertIn(f"Goal: {self.memory.goal}", model.checks[0][1])
         self.assertIn("previous request: Review the list.", model.checks[0][1])
@@ -208,6 +210,24 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Missing evidence for completion.", model.requests[1][1])
         self.assertIn("Missing confirmation.", model.requests[2][1])
         self.assertEqual(self.memory.history(10).count("reported:"), 1)
+
+    def test_previous_labels_are_bounded_historical_and_scoped_to_one_window(self):
+        first = Frame.decode(1, jpeg(), window_id=12)
+        last = Frame.decode(2, jpeg(), window_id=12)
+        still = dict(role="Button", name="Next", center=[10, 10])
+        old = dict(role="CheckBox", name="Archive", checked=False, center=[25, 88])
+        first.controls = [still, old, old, dict(role="OCR", name="Approximate")] + [
+            dict(role="StaticText", name=f"Item {i}") for i in range(20)]
+        last.controls = [still]
+        text = past_labels(first, last)
+        self.assertEqual(text.count('CheckBox unchecked "Archive"'), 1)
+        self.assertEqual(text.count("StaticText"), 15)
+        for obsolete in ("Next", "25 88", "Approximate"):
+            self.assertNotIn(obsolete, text)
+        last.window_id = 13
+        self.assertEqual(past_labels(first, last), "")
+        self.assertEqual(past_labels(None, last), "")
+        self.assertEqual(past_labels(first, first), "")
 
     async def test_screen_change_mid_batch_skips_remaining_actions(self):
         model = Model(['type "Maya"\n', lambda: self.screen.push(2, jpeg("black")),

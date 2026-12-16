@@ -242,7 +242,9 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
                 run = asyncio.create_task(agent.run())
                 initial = dict(frontmost_app="Finder", visible_apps=["Finder"])
                 covered = dict(frontmost_app="Browser", visible_apps=["Browser"],
-                               keyboard_target="TextEdit", target_visibility="covered")
+                               keyboard_target="TextEdit", target_visibility="covered",
+                               keyboard_focus="AXTextArea", window_edited=False,
+                               text_selection=dict(start=5, length=0, total=10, line_index=1))
                 visible = covered | dict(visible_apps=["Browser", "TextEdit"], target_visibility="visible")
                 for seq, state in enumerate((initial, covered), start=7):
                     window = base64.b64encode(jpeg()).decode() if state is covered else None

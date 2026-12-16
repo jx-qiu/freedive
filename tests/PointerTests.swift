@@ -18,11 +18,12 @@ import Testing
         }
     }
 
-    @Test func onlySingleGraphicSymbolsBecomeLandmarks() {
-        #expect(Control.symbol("☰") == "☰")
-        #expect(Control.symbol("✎") == "✎")
-        for text in [nil, "", "a", "8", "© Notice", "→→", "名字"] {
-            #expect(Control.symbol(text) == nil)
+    @Test func captionsAreBoundedAndNeverTruncated() {
+        for text in ["☰", "✎", "15.25", "场地 A", "↔", "Monday"] {
+            #expect(Control.caption(" " + text + " ") == text)
+        }
+        for text in [nil, " ", "two\nlines", String(repeating: "a", count: 65), String(repeating: "字", count: 50)] {
+            #expect(Control.caption(text) == nil)
         }
     }
 

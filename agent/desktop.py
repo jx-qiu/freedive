@@ -179,8 +179,9 @@ class Desktop(Screen):
             window.controls = tuple(state.get("controls", ()))
         fields = ("keyboard_target", "target_visibility", "frontmost_app", "visible_apps")
         desktop = {key: state.get(key) for key in fields} if state else None
-        if desktop and state.get("keyboard_focus"):
-            desktop["keyboard_focus"] = state["keyboard_focus"]
+        for key in ("window_edited", "keyboard_focus", "text_selection"):
+            if state.get(key) is not None:
+                desktop[key] = state[key]
         return window, desktop
 
     async def observe(self, *, after_seq: int = -1):
