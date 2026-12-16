@@ -166,12 +166,12 @@ class Responses:
         await self._client.aclose()
 
     async def stream(
-        self, system: str, prompt: str, jpeg: bytes | None = None, max_output_tokens: int = 512
+        self, system: str, prompt: str, images: tuple[bytes, ...] = (), max_output_tokens: int = 512
     ) -> AsyncIterator[str]:
         if self._client.is_closed:
             raise ResponseError("Responses client is closed")
         content = [{"type": "input_text", "text": prompt}]
-        if jpeg is not None:
+        for jpeg in images:
             encoded = base64.b64encode(jpeg).decode("ascii")
             content.append({"type": "input_image", "image_url": f"data:image/jpeg;base64,{encoded}"})
         body = {

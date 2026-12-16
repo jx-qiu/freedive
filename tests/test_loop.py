@@ -1,5 +1,6 @@
 """Exercise the planning loop with local JPEGs and scripted stream chunks."""
 
+import asyncio
 from io import BytesIO
 import unittest
 from unittest.mock import AsyncMock
@@ -30,8 +31,8 @@ class Model:
         self.requests = []
         self.closed = 0
 
-    async def stream(self, system, prompt, jpeg=None, *, max_output_tokens):
-        self.requests.append((system, prompt, jpeg))
+    async def stream(self, system, prompt, images=(), *, max_output_tokens):
+        self.requests.append((system, prompt, images))
         chunks = next(self.turns, None)
         if chunks is None:
             raise AssertionError("Unexpected model call")
@@ -106,16 +107,32 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Screen changed during final check", model.requests[1][1])
         self.assertNotIn("reported: First", self.memory.history(10))
 
-    async def test_inspection_lasts_one_turn_and_requires_full_view_to_finish(self):
-        model = Model(["inspect 10 20 80 50\npress enter\n"], ['done "premature"'], ['done "verified"'])
+    async def test_inspection_supplements_full_screen_for_one_turn(self):
+        model = Model(["inspect 10 20 80 50\npress enter\n"], ['wait 1'], ['done "verified"'])
         self.assertEqual(await self.agent(model).run(), "verified")
         self.screen.act.assert_not_awaited()
         sizes = []
-        for _, _, image in model.requests:
-            with Image.open(BytesIO(image)) as view:
-                sizes.append(view.size)
-        self.assertEqual(sizes, [(320, 200), (80, 50), (320, 200)])
-        self.assertIn("full screen", model.requests[2][1])
+        for _, _, images in model.requests:
+            sizes.append([])
+            for image in images:
+                with Image.open(BytesIO(image)) as view:
+                    sizes[-1].append(view.size)
+        self.assertEqual(sizes, [[(320, 200)], [(320, 200), (80, 50)], [(320, 200)]])
+        self.assertIn("second image", model.requests[1][1])
+
+    async def test_switch_apps_requires_new_pixels_before_typing(self):
+        model = Model(['open "TextEdit"\ntype "wrong"\n'],
+                      ['type "correct"\npress cmd+tab\npress enter\n'], ['done "verified"'])
+        agent = self.agent(model)
+        async def act(cmd, frame):
+            if cmd.switches_focus:
+                asyncio.get_running_loop().call_later(
+                    .02, self.screen.push, frame.seq + 1, jpeg("black" if frame.seq == 1 else "white"))
+        self.screen.act.side_effect = act
+        self.assertEqual(await agent.run(), "verified")
+        self.assertEqual([args[0].line for args, _ in self.screen.act.await_args_list],
+                         ['open "TextEdit"', 'type "correct"', 'press cmd+tab'])
+        self.assertEqual([m["frame"] for m in agent.metrics], [1, 2, 3])
 
     async def test_continue_after_compaction_with_notes_file_and_summary(self):
         # The first action turn adds three events, triggering the 64-event
@@ -132,7 +149,7 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await agent.run(), "Reviewed blue-42")
         self.assertEqual([system for system, _, _ in model.requests], [SYSTEM, SUMMARY, SYSTEM, SYSTEM])
         _, compact_prompt, image = model.requests[1]
-        self.assertIsNone(image)
+        self.assertEqual(image, ())
         self.assertIn("Checked row 0", compact_prompt)
         resumed = model.requests[2][1]
         for text in (self.memory.goal, "Rows 0 to 60 checked.", "Only blue entries", "Files: rows",

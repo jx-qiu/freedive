@@ -15,16 +15,19 @@ async def main():
         return await _launch(binary, *args, "--no-capture", **kwargs)
 
     with patch("agent.desktop._launch", offline):
-        async with Desktop("SyntheticWindow", execute=False) as screen:
+        async with Desktop(execute=False) as screen:
             frame = await screen.latest()
             if any(low != high for low, high in frame.pixels.getextrema()):
                 raise AssertionError("Expected a plain synthetic image")
             view = View(frame, 768)
-            for line in ("click 40 70", 'type "Test"', "press enter", "scroll 50 50 0 -1"):
+            lines = ('open "TextEdit"', "press cmd+tab", "press cmd+space", "press cmd+backtick",
+                     'open "Safari"', "press cmd+l", "click 40 70", "double 40 70",
+                     'type "Test"', "press enter", "scroll 50 50 0 -100")
+            for line in lines:
                 error = await screen.act(parse(line, view), frame)
                 if error:
                     raise AssertionError(f"{line} rejected by client: {error}")
-            print("Native check passed · synthetic frame and 4 dry-run acknowledgments")
+            print(f"Native check passed · synthetic frame and {len(lines)} dry-run acknowledgments")
 
 
 if __name__ == "__main__":

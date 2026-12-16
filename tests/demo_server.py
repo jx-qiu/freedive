@@ -47,16 +47,19 @@ class _Search:
             ]
         if self.step == 1:
             self.step = 2
-            return [f"click {round(298*w/720)} {round(150*h/440)}", 'read "query"']
+            return [f"click {round(298*w/720)} {round(150*h/440)}"]
+        if self.step == 2:
+            self.step = 3
+            return ['read "query"']
 
         # Compare only the heading and records, never the caret or button.
         results = frame.crop((0, round(h * 190 / 440), w, h)).resize((240, 84))
-        if self.step == 2:
+        if self.step == 3:
             prompt = messages[0]["content"][0]["text"]
             if "retrieved: Jev" not in prompt:
                 raise ValueError("Expected the query from task memory")
             self.before = results
-            self.step = 3
+            self.step = 4
             return ['type "Jev"', f"click {round(623*w/720)} {round(150*h/440)}"]
         if ImageChops.difference(results, self.before).getextrema()[1] < 24:
             return ["wait 250"]

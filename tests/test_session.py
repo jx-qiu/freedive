@@ -1,0 +1,165 @@
+"""Continuous instruction handling using synthetic desktops and local streams."""
+import asyncio
+from contextlib import closing
+import json
+import os
+from pathlib import Path
+import pty
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from agent import __main__ as cli
+from agent.memory import Memory
+from agent.vision import Screen
+from tests.test_loop import jpeg
+
+
+class VirtualDesktop(Screen):
+    dry_run = False
+    takeover = None
+
+    def __init__(self, number):
+        super().__init__()
+        self.session = str(number)
+        self.actions = []
+        self.closed = asyncio.Event()
+
+    async def __aenter__(self):
+        self.push(1, jpeg())
+        return self
+
+    async def __aexit__(self, *exc):
+        self.closed.set()
+
+    async def act(self, cmd, frame):
+        self.actions.append(cmd.line)
+        asyncio.get_running_loop().call_later(.01, self.push, frame.seq + 1, jpeg("black"))
+
+
+class SessionTests(unittest.IsolatedAsyncioTestCase):
+    usage = {}
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.state = Path(tmp.name)
+        self.reader = asyncio.StreamReader()
+        self.desktops = []
+        self.pending = asyncio.Queue()
+        self.logs = asyncio.Queue()
+        self.args = cli.options(["--base-url", "http://127.0.0.1:1/v1", "--model", "test",
+                                 "--execute", "--task-id", "job"])
+        self.enterContext(patch.object(cli, "Desktop", self.desktop))
+
+    def desktop(self, execute):
+        self.assertTrue(execute)
+        self.desktops.append(VirtualDesktop(len(self.desktops)))
+        return self.desktops[-1]
+
+    async def stream(self, system, prompt, images, **kwargs):
+        self.assertEqual(len(images), 1)
+        tokens = asyncio.Queue()
+        closed = asyncio.Event()
+        self.pending.put_nowait((prompt, tokens, closed))
+        try:
+            while (delta := await tokens.get()) is not None:
+                yield delta
+        finally:
+            closed.set()
+
+    def enter(self, line):
+        self.reader.feed_data((line + "\n").encode())
+
+    async def request(self):
+        return await asyncio.wait_for(self.pending.get(), 3)
+
+    async def start(self):
+        self.task = asyncio.create_task(cli.session(
+            self.args, self, self.state, self.reader, self.logs.put_nowait))
+
+        async def cleanup():
+            self.task.cancel()
+            await asyncio.gather(self.task, return_exceptions=True)
+
+        self.addAsyncCleanup(cleanup)
+        await asyncio.sleep(0)
+
+    async def test_steer_mid_generation_then_follow_up_after_completion(self):
+        await self.start()
+        self.assertFalse(self.desktops)
+        self.enter("Open Safari")
+        first, tokens, closed = await self.request()
+        self.assertIn("Goal: Open Safari", first)
+        tokens.put_nowait('note "remember this"\nopen "Safari"')
+        await asyncio.sleep(0)
+        self.enter("改用 TextEdit。")
+        second, tokens, _ = await self.request()
+        self.assertTrue(closed.is_set())
+        self.assertTrue(self.desktops[0].closed.is_set())
+        self.assertEqual(self.desktops[0].actions, [])
+        self.assertTrue(second.startswith("Goal: 改用 TextEdit。"))
+        self.assertIn("previous request: Open Safari", second)
+        self.assertIn("remember this", second)
+        tokens.put_nowait('open "TextEdit"\npress enter\n')
+        tokens.put_nowait(None)
+        third, tokens, _ = await self.request()
+        self.assertIn('acked: open "TextEdit"', third)
+        self.assertEqual(self.desktops[1].actions, ['open "TextEdit"'])
+        tokens.put_nowait('done "TextEdit ready"')
+        tokens.put_nowait(None)
+        await asyncio.wait_for(self.desktops[1].closed.wait(), 2)
+        self.enter("Now switch back")
+        fourth, _, _ = await self.request()
+        self.assertIn("reported: TextEdit ready", fourth)
+        self.enter("/quit")
+        await asyncio.wait_for(self.task, 2)
+        self.assertTrue(all(d.closed.is_set() for d in self.desktops))
+        with closing(Memory(self.state / "tasks.sqlite", "job", "Now switch back")) as m:
+            self.assertIn("previous request: 改用 TextEdit。", m.history(10))
+        metrics = (self.state / "metrics.jsonl").read_text().splitlines()
+        self.assertEqual([json.loads(line)["turn"] for line in metrics], [1, 2])
+
+    async def test_native_takeover_and_stop_require_explicit_new_input(self):
+        self.args.task = "Review the window"
+        await self.start()
+        _, _, closed = await self.request()
+        screen = self.desktops[-1]
+        screen.takeover = "user-input"
+        screen.stop("User took over")
+        await asyncio.wait_for(screen.closed.wait(), 2)
+        self.assertTrue(closed.is_set())
+        self.assertEqual(len(self.desktops), 1)
+        self.enter("/resume")
+        prompt, _, _ = await self.request()
+        self.assertIn("Goal: Review the window", prompt)
+        self.assertIn("User took control", prompt)
+        self.enter("/stop")
+        await asyncio.wait_for(self.desktops[-1].closed.wait(), 2)
+        self.enter("/resume")
+        _, _, closed = await self.request()
+        self.reader.feed_eof()
+        await asyncio.wait_for(self.task, 2)
+        self.assertTrue(closed.is_set())
+
+    async def test_terminal_from_start_to_quit_with_no_real_capture_or_network(self):
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+        terminal = self.enterContext(os.fdopen(slave))
+        self.enterContext(patch.object(cli.sys, "stdin", terminal))
+        self.enterContext(patch.object(cli, "ROOT", self.state))
+        self.enterContext(patch.dict(os.environ, SKYDIVE_API_KEY="local-test"))
+        self.enterContext(patch.object(cli.Responses, "stream", self.stream))
+        runner = asyncio.create_task(cli.main(self.args))
+        try:
+            os.write(master, b"Read the title\n")
+            prompt, tokens, _ = await self.request()
+            self.assertIn("Goal: Read the title", prompt)
+            tokens.put_nowait('done "A test"')
+            tokens.put_nowait(None)
+            await asyncio.wait_for(self.desktops[0].closed.wait(), 2)
+            os.write(master, b"/quit\n")
+            await asyncio.wait_for(runner, 2)
+        finally:
+            runner.cancel()
+            await asyncio.gather(runner, return_exceptions=True)

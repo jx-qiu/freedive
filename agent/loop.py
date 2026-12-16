@@ -75,7 +75,7 @@ class Agent:
                 self.crop = None
             view = View(frame, 2048 if box else 768, box)
             width, height = view.size
-            zone = "detail crop" if box and box != (0, 0, *frame.pixels.size) else "full view"
+            zone = "second image (detail)" if view.is_crop else "full screen"
             prompt = (f"{self.memory.context()}\nTurn {turn}/{self.max_turns}. "
                       f"Current {zone} is {width}x{height}. Use pixel coordinates "
                       f"x=0..{width - 1}, y=0..{height - 1} in THIS image.")
@@ -86,14 +86,10 @@ class Agent:
             if result:
                 return result
             if acted:
-                # Discard frames captured while the previous action was executing.
+                # Never start another plan from a frame captured before the ACK.
+                # The native client sends a heartbeat even on a static screen.
                 prev = self.screen.frames[-1].seq
                 await asyncio.sleep(.16)
-                # ScreenCaptureKit can stay idle indefinitely on an unchanged display.
-                try:
-                    await self.screen.latest(prev, timeout=.55)
-                except TimeoutError:
-                    prev = -1
             else:
                 prev = -1
         raise RuntimeError(f"Turn limit ({self.max_turns}) reached without completion")
@@ -105,7 +101,10 @@ class Agent:
         ended = acted = False
         count = 0
         # The Responses limit also covers any hidden reasoning tokens.
-        stream = self.model.stream(SYSTEM, prompt, view.jpeg, max_output_tokens=4096)
+        images = (view.jpeg,)
+        if view.is_crop:
+            images = (View(view.frame, 768).jpeg, view.jpeg)
+        stream = self.model.stream(SYSTEM, prompt, images, max_output_tokens=4096)
         async with aclosing(lines(stream)) as commands:
             async for line in commands:
                 if ended:
@@ -124,7 +123,7 @@ class Agent:
                 try:
                     cmd = parse(line, view)
                     verb, args = cmd.verb, cmd.args
-                    ended = verb in END
+                    ended = verb in END or cmd.switches_focus
                     if verb in PHYSICAL:
                         current = self.screen.frames[-1]
                         if view.frame.changed(current, cmd.point):
@@ -141,10 +140,11 @@ class Agent:
                         self.memory.record("dry-run" if self.screen.dry_run else "acked", line)
                         acted = True
                     elif verb == "done":
-                        if count != 1 or view.box != (0, 0, *view.frame.pixels.size):
-                            raise ValueError("Check the resulting full screen in the next turn before done")
+                        if count != 1:
+                            raise ValueError("Use done alone on its own turn")
                         done = args[0]
                     elif verb == "stop":
+                        self.memory.record("blocked", args[0])
                         raise RuntimeError(f"Model requested assistance: {ascii(args[0])}")
                     elif verb == "inspect":
                         self.log(f"  → inspect {args[2] - args[0]}×{args[3] - args[1]}")
@@ -173,7 +173,8 @@ class Agent:
         duration = round((monotonic() - start) * 1000)
         usage = self.model.usage
         self.metrics.append(dict(turn=turn, frame=view.frame.seq, width=view.size[0], height=view.size[1],
-                                 text_bytes=len(prompt.encode()), jpeg_bytes=len(view.jpeg),
+                                 text_bytes=len(prompt.encode()), jpeg_bytes=sum(map(len, images)),
+                                 images=len(images),
                                  window=self.memory.window_index, first_action_ms=first_action,
                                  elapsed_ms=duration, usage=usage, summaries=self.summaries))
         self.summaries = []

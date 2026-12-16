@@ -114,13 +114,6 @@ class CommandTests(unittest.TestCase):
 
 
 class VisionTests(unittest.TestCase):
-    def test_sheet_opening_invalidates_the_frame(self):
-        screen = Screen()
-        pixels = jpeg()
-        screen.push(1, pixels, windows=1)
-        screen.push(2, pixels, windows=2)
-        self.assertTrue(screen.frames[0].changed(screen.frames[1]))
-
     def test_full_and_inspected_views_budget_pixels(self):
         screen = Screen()
         screen.push(1, jpeg((1440, 880), patch=(100, 100, 200, 200)))
@@ -164,9 +157,7 @@ class VisionTests(unittest.TestCase):
         self.assertTrue(before.changed(screen.frames[-1], (0, 0)))
         screen.push(5, jpeg(patch=(0, 0, 256, 256)))
         self.assertTrue(before.changed(screen.frames[-1], (450, 200)))
-        screen.push(6, jpeg(), region=(10, 10, 512, 256))
-        self.assertTrue(before.changed(screen.frames[-1]))
-        screen.push(7, jpeg((511, 256)))
+        screen.push(6, jpeg((511, 256)))
         self.assertTrue(before.changed(screen.frames[-1]))
 
     def test_non_jpeg_frames_are_refused(self):

@@ -63,7 +63,7 @@ class ResponsesTests(unittest.IsolatedAsyncioTestCase):
         async with await asyncio.start_server(respond, "127.0.0.1", 0) as server:
             port = server.sockets[0].getsockname()[1]
             async with Responses(f"http://127.0.0.1:{port}/v1", "test", KEY, system_curl=True) as client:
-                self.assertEqual(await read(client, b"image"), ["ok"])
+                self.assertEqual(await read(client, (b"image",)), ["ok"])
                 self.assertEqual(client.usage, {"input_tokens": 8})
         headers, body = received[0]
         self.assertIn(f"Authorization: Bearer {KEY}", headers)
@@ -94,6 +94,7 @@ class ResponsesTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(body["input"], [{"role": "user", "content": [
                 {"type": "input_text", "text": "input"},
                 {"type": "input_image", "image_url": "data:image/jpeg;base64,/9j/"},
+                {"type": "input_image", "image_url": "data:image/jpeg;base64,Y3JvcA=="},
             ]}])
             self.assertNotIn(KEY.encode(), request.content)
             return httpx.Response(200, text=(
@@ -103,7 +104,7 @@ class ResponsesTests(unittest.IsolatedAsyncioTestCase):
             ))
 
         async with mock_client(handler) as client:
-            self.assertEqual(await read(client, b"\xff\xd8\xff", 64), ["你好", "ok"])
+            self.assertEqual(await read(client, (b"\xff\xd8\xff", b"crop"), 64), ["你好", "ok"])
             self.assertEqual(client.usage, {"input_tokens": 8})
         with self.assertRaises(ResponseError):
             await read(client)

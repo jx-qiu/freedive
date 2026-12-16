@@ -1,4 +1,4 @@
-"""Keep native pixels local. Deliver a single budgeted view per request."""
+"""Keep a short local frame history for full-screen observations and inspection."""
 
 import asyncio
 from collections import deque
@@ -32,14 +32,11 @@ class Frame:
     at: float
     pixels: Image.Image
     thumbnail: Image.Image
-    region: tuple = ()
-    windows: int | None = None
 
     def changed(self, newer: "Frame", point: tuple[int, int] | None = None) -> bool:
         if self.seq == newer.seq:
             return False
-        if (self.pixels.size != newer.pixels.size or self.region != newer.region
-                or self.windows != newer.windows):
+        if self.pixels.size != newer.pixels.size:
             return True
         diff = ImageChops.difference(self.thumbnail, newer.thumbnail)
         if sum(diff.histogram()[32:]) > diff.width * diff.height * .08:
@@ -67,7 +64,7 @@ class Screen:
         self.stopped.set()
         self.updated.set()
 
-    def push(self, seq: int, jpeg: bytes, region=(), windows=None):
+    def push(self, seq: int, jpeg: bytes):
         if self.frames and seq <= self.frames[-1].seq:
             return
         with Image.open(BytesIO(jpeg)) as image:
@@ -75,7 +72,7 @@ class Screen:
                 raise ValueError("Bad source frame")
             rgb = image.convert("RGB")
         thumb = rgb.resize((128, 80), Image.Resampling.BILINEAR).convert("L")
-        self.frames.append(Frame(seq, monotonic(), rgb, thumb, tuple(region), windows))
+        self.frames.append(Frame(seq, monotonic(), rgb, thumb))
         self.updated.set()
 
     async def latest(self, after: int = -1, timeout: float = 8) -> Frame:
@@ -92,6 +89,7 @@ class View:
     def __init__(self, frame: Frame, budget: int, box: tuple[int, int, int, int] | None = None):
         self.frame = frame
         self.box = box or (0, 0, *frame.pixels.size)
+        self.is_crop = self.box != (0, 0, *frame.pixels.size)
         src = frame.pixels.crop(box) if box else frame.pixels
         self.size = fit(*src.size, budget)
         if self.size != src.size:

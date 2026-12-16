@@ -1,92 +1,139 @@
-"""Run a contained AppKit demonstration or an explicitly selected Mac app."""
+"""Operate the full Mac display with one or more text instructions."""
 import argparse
 import asyncio
-from contextlib import AsyncExitStack, closing
+from contextlib import ExitStack
 import getpass
 import json
 import os
-from pathlib import Path
 import secrets
 import sys
 
-from .desktop import Desktop, Fixture, ROOT
+from .desktop import Desktop, ROOT
 from .loop import Agent
 from .memory import Memory
 from .responses import Responses
 
-DEFAULT_TASK = 'Search the team directory for "Jev". Verify the filtered search result heading before finishing.'
 
-
-def options():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--offline", action="store_true", help="scripted loopback Responses test, fixture only")
+def options(argv=None):
+    parser = argparse.ArgumentParser(prog="python -m agent", description=__doc__)
     parser.add_argument("--base-url", default=os.environ.get("SKYDIVE_BASE_URL"),
                         help="Responses API root including /v1, or full endpoint")
     parser.add_argument("--model", default=os.environ.get("SKYDIVE_MODEL"))
-    parser.add_argument("--app", help="one named Mac app to capture and control (default: internal test window)")
-    parser.add_argument("--execute", action="store_true", help="approve each action on the selected Mac app")
-    parser.add_argument("--task", help="text instruction, required with --app")
-    parser.add_argument("--task-id", help="resume memory for the same task and goal")
-    parser.add_argument("--turns", type=int, default=20)
-    parser.add_argument("--timeout", type=float, default=180, help="session deadline in seconds")
+    parser.add_argument("--execute", action="store_true", help="control the keyboard and pointer autonomously")
+    parser.add_argument("--task", help="initial instruction (otherwise read from the terminal)")
+    parser.add_argument("--task-id", help="continue a previous session with its saved memory")
+    parser.add_argument("--turns", type=int, default=20, help="maximum turns per instruction")
+    parser.add_argument("--timeout", type=float, default=180, help="seconds per instruction, excluding idle time")
     parser.add_argument("--budget", type=int, default=12000, help="estimated text tokens for task memory")
-    parser.add_argument("--hold", type=float, default=2, help="keep the test window open after success in seconds")
-    parser.add_argument("--snapshot", type=Path, help="save the test window's last JPEG")
-    args = parser.parse_args()
-    if args.offline and (args.app or args.task or args.execute):
-        parser.error("--offline only runs the built-in task in the test window")
-    if args.app is not None and (not args.app.strip() or not args.task or args.snapshot):
-        parser.error("--app needs an app name and --task. Snapshots are limited to the test window.")
-    if args.execute and not args.app:
-        parser.error("--execute needs --app")
-    if not args.offline and (not args.base_url or not args.model):
-        parser.error("provide --base-url and --model or use --offline")
-    if not (1 <= args.turns <= 500 and 0 < args.timeout <= 3600 and 0 <= args.hold <= 300):
-        parser.error("invalid --turns, --timeout or --hold")
+    args = parser.parse_args(argv)
+    if not args.base_url or not args.model:
+        parser.error("provide --base-url and --model or set SKYDIVE_BASE_URL and SKYDIVE_MODEL")
+    if args.turns < 1 or not args.timeout > 0:
+        parser.error("--turns and --timeout must be positive")
     return args
+
+
+async def read_line(reader):
+    while data := await reader.readline():
+        if text := data.decode().strip():
+            return text
+    return "/quit"
+
+
+async def run_instruction(args, model, memory, incoming, state, log):
+    # Only capture during active work. A fresh native connection also drops
+    # queued events and old observations between two user instructions.
+    async with Desktop(execute=args.execute) as screen:
+        agent = Agent(screen, model, memory, max_turns=args.turns, log=log)
+        work = asyncio.create_task(agent.run())
+        try:
+            async with asyncio.timeout(args.timeout):
+                if incoming:
+                    await asyncio.wait((work, incoming), return_when=asyncio.FIRST_COMPLETED)
+                    if not work.done():
+                        memory.record("interrupted", "New input. Recheck the screen before continuing.")
+                        return
+                result = await work
+                log(f"Finished · {result!r}")
+        except RuntimeError:
+            if screen.takeover != "user-input" or not incoming:
+                raise
+            memory.record("interrupted", "User took control. Recheck the screen before continuing.")
+            log("Paused · enter a new instruction or /resume")
+        finally:
+            work.cancel()
+            await asyncio.gather(work, return_exceptions=True)
+            with (state / "metrics.jsonl").open("a") as file:
+                for event in agent.metrics:
+                    print(json.dumps({"task": memory.task_id, "session": screen.session, **event}), file=file)
+
+
+async def session(args, model, state, reader=None, log=print):
+    """Keep one memory across completions, mid-stream corrections and takeovers."""
+    task_id = args.task_id or secrets.token_hex(6)
+    log(f"Session {task_id!r}")
+    if reader:
+        log("Enter instructions at any time. /stop pauses, /resume continues, /quit exits.")
+    text = args.task
+    incoming = asyncio.create_task(read_line(reader)) if reader else None
+    try:
+        with ExitStack() as stack:
+            memory = None
+            while text or incoming:
+                if not text:
+                    if not incoming.done():
+                        log("Ready for an instruction")
+                    text = await incoming
+                    if text == "/quit":
+                        return
+                    incoming = asyncio.create_task(read_line(reader))
+                if text == "/stop":
+                    log("Paused")
+                elif text == "/resume" and not memory:
+                    log("Enter an instruction first")
+                else:
+                    if not memory:
+                        memory = Memory(state / "tasks.sqlite", task_id, text, budget=args.budget)
+                        stack.callback(memory.close)
+                    elif text != "/resume":
+                        memory.instruct(text)
+                    try:
+                        await run_instruction(args, model, memory, incoming, state, log)
+                    except (RuntimeError, TimeoutError) as error:
+                        if not incoming:
+                            raise
+                        log(f"Stopped · {str(error) or 'Timed out'}")
+                text = None
+    finally:
+        if incoming:
+            incoming.cancel()
+            await asyncio.gather(incoming, return_exceptions=True)
 
 
 async def main(args):
     os.umask(0o077)
     state = ROOT / ".state"
     state.mkdir(exist_ok=True)
-    goal = args.task or DEFAULT_TASK
-    task_id = args.task_id or secrets.token_hex(6)
-    print(f"Task {task_id!r}", flush=True)
-    async with AsyncExitStack() as stack:
-        if args.offline:
-            from .demo_server import demo_server
-            url = await stack.enter_async_context(demo_server())
-            model = Responses(url, "fixture-script", "local-only")
-            print("Offline · scripted Responses endpoint · only the test window")
-        else:
-            key = os.environ.get("SKYDIVE_API_KEY")
-            if not key:
-                if not sys.stdin.isatty():
-                    raise ValueError("Set SKYDIVE_API_KEY in this shell")
-                key = getpass.getpass("Responses API key (hidden): ")
-            model = Responses(args.base_url, args.model, key, system_curl=True)
-            print(f"Responses · {model.url.host} · {args.model!r} · target {args.app or 'test window'!r}")
-        await stack.enter_async_context(model)
-        memory = stack.enter_context(closing(Memory(state / "tasks.sqlite", task_id, goal, budget=args.budget)))
-        screen = Desktop(args.app, args.execute) if args.app else Fixture()
-        await stack.enter_async_context(screen)
-        agent = Agent(screen, model, memory, max_turns=args.turns, log=lambda text: print(text, flush=True))
+    interactive = sys.stdin.isatty()
+    if not interactive and not args.task:
+        raise ValueError("Supply --task when running without a terminal")
+    key = os.environ.get("SKYDIVE_API_KEY")
+    if not key:
+        if not interactive:
+            raise ValueError("Set SKYDIVE_API_KEY in this shell")
+        key = getpass.getpass("Responses API key (hidden): ")
+    async with Responses(args.base_url, args.model, key, system_curl=True) as model:
+        mode = "Autonomous control" if args.execute else "Preview only"
+        print(f"{mode} · full display sent to {model.url.host} · {args.model!r}", flush=True)
+        if not interactive:
+            return await session(args, model, state)
+        reader = asyncio.StreamReader()
+        transport, _ = await asyncio.get_running_loop().connect_read_pipe(
+            lambda: asyncio.StreamReaderProtocol(reader), sys.stdin)
         try:
-            async with asyncio.timeout(args.timeout):
-                result = await agent.run()
-            if isinstance(screen, Fixture):
-                if not args.task and screen.result != "Results for Jev":
-                    raise RuntimeError(f"Verification failed. Directory showed {screen.result!r}")
-                print(f"Directory readback · {screen.result!r}", flush=True)
-                await asyncio.sleep(args.hold)
-            print(f"Finished · {result!r}", flush=True)
+            await session(args, model, state, reader)
         finally:
-            if args.snapshot and screen.frames:
-                screen.frames[-1].pixels.save(args.snapshot, "JPEG", quality=92)
-            with (state / "metrics.jsonl").open("a") as file:
-                for event in agent.metrics:
-                    print(json.dumps({"task": task_id, **event}), file=file)
+            transport.close()
 
 
 if __name__ == "__main__":
@@ -95,7 +142,6 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         sys.exit("Stopped")
     except TimeoutError:
-        sys.exit("Timed out waiting for a frame, action or task. Check the target and permissions.")
+        sys.exit("Timed out waiting for the desktop or the model.")
     except (ValueError, RuntimeError, OSError, EOFError) as error:
         sys.exit(f"Stopped · {error}")
-

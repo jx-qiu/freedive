@@ -1,4 +1,4 @@
-# Only the optional Mac app adapter needs the Freefall checkout.
+# The desktop agent uses the pinned Freefall client. The test window is separate.
 PY = .venv/bin/python
 FREEFALL = .build/freefall
 REV = e369e3ecf6733df6e6de389d2050f487c8f361cf
@@ -7,14 +7,18 @@ CLIENT = $(FREEFALL)/app/.build/debug/freefall-client
 -include local.mk
 export SKYDIVE_BASE_URL SKYDIVE_MODEL
 
-.PHONY: demo setup test live client doctor check
-demo: setup
-	$(PY) -m agent --offline --budget 160
+.PHONY: live preview setup test demo client doctor check
+.DEFAULT_GOAL := demo
+demo: .venv/.installed .build/fixture
+	$(PY) -m tests.demo
 
 live: setup
+	$(PY) -m agent --execute
+
+preview: setup
 	$(PY) -m agent
 
-setup: .venv/.installed .build/fixture
+setup: .venv/.installed client
 
 .venv/.installed: requirements.txt
 	test -x $(PY) || uv venv --python 3.13 .venv
@@ -45,6 +49,5 @@ $(CLIENT): native/freefall.patch Makefile
 doctor: client
 	$(CLIENT) doctor
 
-check: setup client test
+check: setup test demo
 	$(PY) -m tests.native_check
-	$(PY) -m agent --offline --budget 160 --hold 0
