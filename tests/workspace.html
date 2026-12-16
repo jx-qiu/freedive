@@ -1,0 +1,237 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Harbor Desk</title>
+<style>
+* {box-sizing:border-box}
+body {margin:0; background:#f4f6fa; color:#152740; font:17px -apple-system,BlinkMacSystemFont,sans-serif}
+header {display:flex; align-items:center; gap:32px; background:#132b46; color:white; padding:12px 5%}
+header strong {font-size:24px; letter-spacing:-0.6px; margin-right:15px}
+button, input {font:inherit; color:inherit; border:1px solid #a6b4c6; background:white; padding:9px 15px; border-radius:8px}
+button {cursor:pointer; font-weight:600}
+button:hover {filter:brightness(.93)}
+header button {background:none; border-color:transparent}
+header button[aria-pressed=true] {background:#234969}
+#focus {margin-left:auto; border-color:#7992ad}
+#focus[aria-pressed=true] {background:#aaf1d6; color:#0a4038}
+main {width:90%; max-width:1150px; margin:26px auto}
+.bar {display:flex; align-items:center; gap:18px; margin-bottom:19px}
+h1 {font-size:29px; margin:0; letter-spacing:-.6px}
+#count {color:#475d73}
+#filter {width:32%; margin-left:auto}
+.primary {color:white; background:#075e54; border-color:#075e54}
+section, dialog {background:white; border:1px solid #d0d9e4; border-radius:13px; box-shadow:0 5px 15px #132b4609}
+.grid {display:grid; grid-template-columns:6% 8% 33% 23% 16% 14%; align-items:center; min-height:58px}
+.grid + .grid {border-top:1px solid #e0e6ee}
+.grid > :nth-child(-n+2) {justify-self:center}
+.grid > :last-child {justify-self:center}
+.head {background:#e6ecf3; color:#395269; font-size:16px; font-weight:600; border-radius:13px 13px 0 0; min-height:46px}
+#sort {justify-self:start; font-size:17px; border:none; background:transparent; padding:9px 0; text-decoration:underline}
+#rows .grid:last-child {border-radius:0 0 13px 13px}
+#rows .grid:hover {background:#f5fafe}
+#rows .grid.drop {box-shadow:inset 0 4px #087768; background:#dbf8ed}
+.grip {cursor:grab; padding:9px 13px; color:#455971; font-size:23px; touch-action:none; user-select:none; -webkit-user-select:none}
+input[type=checkbox] {width:23px; height:23px; accent-color:#087768; cursor:pointer}
+.details {padding:6px 16px; background:#eff6fc; color:#184974; border-color:#cbdcec; font-size:16px}
+.name, .owner {overflow:hidden; white-space:nowrap; text-overflow:ellipsis}
+.done .name {text-decoration:line-through; color:#66788b}
+.amount {font-variant-numeric:tabular-nums}
+dialog, #handoff {width:min(560px,94%); padding:30px; color:inherit}
+dialog::backdrop {background:#07132c66}
+form label {display:block; margin-top:20px; font-weight:600}
+form input {display:block; margin-top:7px; width:100%; font-weight:400}
+.actions {display:flex; justify-content:flex-end; gap:12px; align-items:center; margin-top:24px}
+output {color:#075e54; font-weight:600; margin-right:auto}
+@media (min-height:1020px) {
+  #rows .grid {min-height:7vh}
+}
+@media(max-width:850px) {
+  body,button,input,.details {font-size:15px}
+  header {gap:7px}
+  header strong {font-size:20px}
+  main {width:96%}
+  .bar {gap:8px}
+  .details {padding:6px 9px}
+}
+</style>
+<header>
+  <strong>Harbor Desk</strong>
+  <button id="queueTab" aria-pressed="true">Work queue</button>
+  <button id="handoffTab" aria-pressed="false">Handoff</button>
+  <button id="focus" aria-pressed="false">Focus mode · Off</button>
+</header>
+<main>
+  <div id="queue">
+    <div class="bar">
+      <h1>Work queue</h1><span id="count"></span>
+      <input id="filter" type="search" placeholder="Filter by task or owner" aria-label="Filter by task or owner">
+      <button id="add" class="primary">+ New task</button>
+    </div>
+    <section>
+      <div class="grid head">
+        <span></span><span>Done</span><span>Task</span><span>Owner</span>
+        <button id="sort">Budget ↕</button><span></span>
+      </div>
+      <div id="rows"></div>
+    </section>
+  </div>
+  <section id="handoff" hidden>
+    <form id="handoffForm">
+      <h1>Handoff</h1>
+      <label>Coordinator<input id="coordinator" placeholder="Full name" required maxlength="60"></label>
+      <label>Message<input id="message" required maxlength="160"></label>
+      <div class="actions"><output id="saved"></output><button class="primary">Save handoff</button></div>
+    </form>
+  </section>
+</main>
+<template id="row">
+  <div class="grid">
+    <span class="grip" title="Drag to reorder">⠿</span>
+    <input type="checkbox">
+    <strong class="name"></strong><span class="owner"></span><span class="amount"></span>
+    <button class="details">Details</button>
+  </div>
+</template>
+<dialog id="editor">
+  <form id="taskForm">
+    <h1 id="heading"></h1>
+    <label>Task name<input id="task" required maxlength="80" autofocus></label>
+    <label>Owner<input id="owner" required maxlength="60"></label>
+    <label>Budget ($)<input id="budget" inputmode="numeric" pattern="[0-9]+" required maxlength="7"></label>
+    <div class="actions">
+      <button id="cancel" type="button">Cancel</button><button class="primary">Save task</button>
+    </div>
+  </form>
+</dialog>
+<script>
+const $ = id => document.getElementById(id);
+const tasks = __TASKS__;
+const state = {ready:true, revision:0, tasks, focus:false, scrolled:false, handoff:null};
+let sorting = 0, selected, drag, openedAfterScroll;
+function report() {
+  state.revision++;
+  state.editor = $("editor").open;
+  state.pageFocus = document.hasFocus();
+  state.textFocus = document.activeElement?.matches("input:not([type=checkbox])") ?? false;
+  fetch("__ENDPOINT__", {method:"POST", body:JSON.stringify(state)});
+}
+const checkpoints = new EventSource("__ENDPOINT__");
+checkpoints.onmessage = e => {state.checkpoint = Number(e.data); report()};
+function render() {
+  state.query = $("filter").value.trim();
+  const rows = tasks.filter(t => (t.name+" "+t.owner).toLowerCase().includes(state.query.toLowerCase()));
+  if (sorting) rows.sort((a,b) => sorting*(a.budget-b.budget));
+  state.visible = rows.map(t => t.name);
+  $("count").textContent = rows.length + (rows.length===1 ? " task" : " tasks");
+  $("sort").textContent = "Budget " + (sorting===1 ? "↑" : sorting===-1 ? "↓" : "↕");
+  $("rows").replaceChildren();
+  for (const task of rows) {
+    const line = $("row").content.firstElementChild.cloneNode(true);
+    line.dataset.index = tasks.indexOf(task);
+    line.querySelector(".name").textContent = task.name;
+    line.querySelector(".owner").textContent = task.owner;
+    line.querySelector(".amount").textContent = "$"+task.budget.toLocaleString("en-US");
+    line.querySelector("button").onclick = () => edit(task, line);
+    const done = line.querySelector("input");
+    done.setAttribute("aria-label","Mark "+task.name+" complete");
+    done.checked = task.done;
+    done.onchange = () => {
+      task.done = done.checked;
+      line.classList.toggle("done",task.done);
+      report();
+    };
+    line.classList.toggle("done",task.done);
+    line.querySelector(".grip").onpointerdown = e => {
+      e.preventDefault();
+      drag = task;
+      e.target.setPointerCapture(e.pointerId);
+    };
+    $("rows").append(line);
+  }
+  report();
+}
+function rowAt(e) {
+  return document.elementFromPoint(e.clientX,e.clientY)?.closest("[data-index]");
+}
+document.onpointermove = e => {
+  if (!drag) return;
+  document.querySelector(".drop")?.classList.remove("drop");
+  rowAt(e)?.classList.add("drop");
+};
+document.onpointerup = e => {
+  if (!drag) return;
+  const target = rowAt(e);
+  const before = target && tasks[target.dataset.index];
+  if (before && drag!==before) {
+    tasks.splice(tasks.indexOf(drag),1);
+    tasks.splice(tasks.indexOf(before),0,drag);
+    sorting = 0;
+  }
+  drag = null;
+  render();
+};
+document.onpointercancel = () => {drag = null; document.querySelector(".drop")?.classList.remove("drop")};
+$("focus").onclick = () => {
+  state.focus = !state.focus;
+  $("focus").setAttribute("aria-pressed",state.focus);
+  $("focus").textContent = "Focus mode · "+(state.focus ? "On" : "Off");
+  report();
+};
+$("filter").oninput = render;
+$("sort").onclick = () => {sorting = sorting===1 ? -1 : 1; render()};
+function edit(task, row) {
+  selected = task;
+  const bounds = row?.getBoundingClientRect();
+  openedAfterScroll = bounds && window.scrollY>0 && bounds.top<innerHeight && bounds.bottom>0;
+  $("heading").textContent = task ? "Task details" : "New task";
+  $("task").value = task?.name ?? "";
+  $("owner").value = task?.owner ?? "";
+  $("budget").value = task?.budget ?? "";
+  $("editor").showModal();
+  report();
+}
+$("add").onclick = () => edit(null);
+$("cancel").onclick = () => $("editor").close();
+$("editor").onclose = report;
+$("taskForm").onsubmit = e => {
+  e.preventDefault();
+  const values = {name:$("task").value.trim(),owner:$("owner").value.trim(),budget:Number($("budget").value)};
+  if (selected) {
+    Object.assign(selected,values);
+    state.editedAfterScroll = openedAfterScroll ? selected.name : null;
+  }
+  else {
+    tasks.unshift({...values,done:false});
+    $("filter").value = "";
+    sorting = 0;
+  }
+  $("editor").close();
+  render();
+};
+function switchTab(queue) {
+  $("queueTab").setAttribute("aria-pressed",queue);
+  $("handoffTab").setAttribute("aria-pressed",!queue);
+  $("queue").hidden = !queue;
+  $("handoff").hidden = queue;
+  state.visible = queue ? [...$("rows").querySelectorAll(".name")].map(el => el.textContent) : [];
+  report();
+}
+$("queueTab").onclick = () => switchTab(true);
+$("handoffTab").onclick = () => switchTab(false);
+$("handoffForm").oninput = () => {$("saved").textContent = ""};
+$("handoffForm").onsubmit = e => {
+  e.preventDefault();
+  state.handoff = {coordinator:$("coordinator").value.trim(),message:$("message").value.trim()};
+  $("saved").textContent = "Handoff saved";
+  report();
+};
+window.onscroll = () => {
+  if (!state.scrolled && window.scrollY>30) {state.scrolled=true; report()}
+};
+history.scrollRestoration = "manual";
+$("filter").value = "";
+$("handoffForm").reset();
+render();
+</script>
+</html>
