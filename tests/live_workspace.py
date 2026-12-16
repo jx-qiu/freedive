@@ -136,7 +136,10 @@ class Safari(Desktop):
     async def open_document(self, path):
         # Match the fresh random filename to a single window owned by TextEdit.
         # App selection alone could route a save to an unrelated document.
-        subprocess.run(["open", "-a", "TextEdit", str(path)], check=True, timeout=10)
+        # For transfers start on the source page, with the destination in the
+        # background. A foreground destination can obscure the test page.
+        launch = ["open", "-g"] if self.workspace else ["open"]
+        subprocess.run([*launch, "-a", "TextEdit", str(path)], check=True, timeout=10)
         code = """
             import AppKit
             let file = CommandLine.arguments[1]
