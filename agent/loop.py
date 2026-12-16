@@ -58,7 +58,7 @@ def observation(view, second, desktop, prior_window=None):
                 name = json.dumps(item["name"], ensure_ascii=False)
                 controls.append(f'{x} {y} {item["role"]}{checked}{focused} {name}')
             if controls:
-                context += "Image 2 control centers (X Y role label):\n" + "\n".join(controls) + "\n"
+                context += "Image 2 controls and symbols (X Y role label):\n" + "\n".join(controls) + "\n"
     return context, extra, images
 
 

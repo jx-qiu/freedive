@@ -144,7 +144,7 @@ index 5cfa609..abb9c64 100644
 +            route(ev, to: target, at: point)
              tag(ev, flags: e.flags)
 diff --git a/app/Sources/FreefallClient/Executor.swift b/app/Sources/FreefallClient/Executor.swift
-index 97aafea..c3d3cfc 100644
+index 97aafea..e03de12 100644
 --- a/app/Sources/FreefallClient/Executor.swift
 +++ b/app/Sources/FreefallClient/Executor.swift
 @@ -9,3 +9,3 @@ public struct ExecOutcome: Sendable {
@@ -287,16 +287,16 @@ index 97aafea..c3d3cfc 100644
                  if let out = axClick(hit, planned: planned, cursor: p) { return out }
 @@ -323,6 +383,18 @@ public final class Executor {
 
-+        // Some custom views discard inactive-window button events. Only an
-+        // unattended run may activate the target, and only for raw mouse input.
-+        if allowActivation, let window, planned.contains(where: { $0.kind == .mouseDown }),
-+           frontmostPID() != pid {
++        // Some apps ignore key equivalents and mouse buttons while inactive.
++        // Limit activation to direct input on an observed target in unattended mode.
++        if allowActivation, let observedWindow, pid == keyboardPID, frontmostPID() != pid,
++           planned.contains(where: { $0.kind == .keyDown || (window != nil && $0.kind == .mouseDown) }) {
 +            guard app.set(kAXFrontmostAttribute, kCFBooleanTrue), waitFrontmost(pid) else {
 +                return fail("activation_failed")
 +            }
-+            guard let observedWindow, let current = app.node(kAXFocusedWindowAttribute),
++            guard let current = app.node(kAXFocusedWindowAttribute),
 +                  CFEqual(observedWindow.element, current.element),
-+                  window.matches(currentWindows() ?? [], focus: current.frame) else {
++                  window?.matches(currentWindows() ?? [], focus: current.frame) != false else {
 +                return fail("stale_keyboard_window")
 +            }
 +        }

@@ -49,16 +49,32 @@ struct Control: Encodable {
     let checked: Bool?
     let focused: Bool?
 
+    // A custom control may expose only its icon as static text. Avoid
+    // treating ordinary document text, numbers or field contents as labels.
+    static func symbol(_ text: String?) -> String? {
+        guard let text, text.utf8.count <= 16, text.count == 1,
+              let scalar = text.unicodeScalars.first, CharacterSet.symbols.contains(scalar) else { return nil }
+        return text
+    }
+
     static func visible(in window: AXNode, target: WindowTarget, focus: AXNode?) -> [Self] {
         let deadline = ProcessInfo.processInfo.systemUptime + 0.08
         var result = [Self]()
+        var symbols = [Self]()
         var pending = [(window, target.bounds)]
         var remaining = 800
         while let (node, clip) = pending.popLast(), remaining > 0, result.count < 36,
               ProcessInfo.processInfo.systemUptime < deadline {
             remaining -= 1
             let role = node.role
-            if ["AXStaticText", "AXImage", "AXMenu", "AXMenuBar"].contains(role) { continue }
+            if role == "AXStaticText" {
+                if symbols.count < 12, let icon = symbol(node.value), let rect = node.frame,
+                   clip.contains(CGPoint(x: rect.midX, y: rect.midY)), let point = target.center(of: rect) {
+                    symbols.append(Self(center: point, role: "Symbol", name: icon, checked: nil, focused: nil))
+                }
+                continue
+            }
+            if ["AXImage", "AXMenu", "AXMenuBar"].contains(role) { continue }
             if AXNode.textRoles.contains(role) || AXNode.pressRoles.contains(role) {
                 guard !node.isSecure, node.enabled, let rect = node.frame,
                       clip.contains(CGPoint(x: rect.midX, y: rect.midY)),
@@ -84,7 +100,7 @@ struct Control: Encodable {
             let nodes = children.map { $0.map(AXNode.init) } ?? node.children
             pending += nodes.prefix(remaining).reversed().map { ($0, viewport) }
         }
-        return result
+        return result + symbols
     }
 }
 

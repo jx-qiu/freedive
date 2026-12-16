@@ -5,6 +5,14 @@ import Testing
 @testable import FreefallCore
 
 @Suite struct PointerTests {
+    @Test func onlySingleGraphicSymbolsBecomeLandmarks() {
+        #expect(Control.symbol("☰") == "☰")
+        #expect(Control.symbol("✎") == "✎")
+        for text in [nil, "", "a", "8", "© Notice", "→→", "名字"] {
+            #expect(Control.symbol(text) == nil)
+        }
+    }
+
     @Test func windowEventsCarryBothGlobalAndLocalCoordinates() throws {
         let poster = CGEventPoster()
         let point = CGPoint(x: -602, y: -91)
