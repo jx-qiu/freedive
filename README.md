@@ -8,7 +8,9 @@ Run `make cursor-demo` and move your mouse. The agent's colored pointer visits f
 
 In `make live`, the colored pointer shows where the agent is acting. The native client sends actions through macOS Accessibility or to the process owning the window at that point. Your mouse stays under your control. To work side by side, leave the agent's window visible and use a different app. The agent's typing goes to the app it last clicked or opened, even if you switch to another app. Scrolling and hovering do not redirect its typing.
 
-Both of you still share a desktop, clipboard and the state of each app. Editing the same field can interfere with the task. Opening an app in the background can leave it covered. Some apps ignore background events, and system shortcuts, the Dock and menu bar are outside this mode's scope. The agent can request help if it needs you to uncover a window.
+Both of you still share a desktop, clipboard and the state of each app. Editing the same field can interfere with the task. Opening an app in the background can leave it covered. A covered app can receive keystrokes, but the display stream only shows exposed pixels and clicks go to the window on top at that point. Some apps ignore background events.
+
+The [operator prompt](agent/actions.py) tells the model to handle routine decisions, setup, recovery and verification itself. It can switch apps or use a different approach within your instructions. It should finish independent work before asking for help. The prompt requires clear user authorization for sending messages, purchases and deleting user data. These are instructions to the model. Live mode has no separate confirmation dialog for each action.
 
 ## Start a session
 
@@ -69,17 +71,17 @@ make setup
 
 The endpoint can end in `/v1` or `/responses`. The client requires HTTPS outside loopback. Live requests use macOS curl, TLS verification, no redirects or ambient proxies, a private pipe for the bearer header, and `store: false`. The provider's retention policy still applies.
 
-The client sends `reasoning.effort=none` on visual turns and memory summaries. The tested TokenLink `hy4-high-tps` deployment accepted `none` and rejected `adaptive` and `auto`. When switching to an endpoint that supports native `reasoning.effort=adaptive`, set `SKYDIVE_REASONING=adaptive` or pass `--reasoning adaptive`. The client sends that setting directly. It does not run a separate model to decide how much reasoning to use.
+The client defaults to `reasoning.effort=none` on visual turns and memory summaries. The tested TokenLink `hy4-high-tps` deployment accepted `none` and rejected `adaptive` and `auto`. [DeepSeek's Responses API](https://api-docs.deepseek.com/api/create-response/) documents `none`, `low`, `high` and `max` for V4.1 Flash. Leave the default in place for that model. For an endpoint with native adaptive reasoning, set `SKYDIVE_REASONING=adaptive` or pass `--reasoning adaptive`. The client sends that setting directly.
 
 - Omit `--execute` for preview. Omit `--task` to wait for the first terminal prompt. A noninteractive invocation runs one instruction and needs `--task`.
 - Pass `--task-id ID` with a previously printed session ID to continue with its history and files. Enter a new prompt as usual. A restart preserves text memory and observes the current desktop.
 - Each instruction can take up to 1,000 model turns (`--turns`) or 180 seconds (`--timeout`), whichever comes first. Time waiting for user input is excluded. To allow more time, use the CLI with a longer timeout, for example `.venv/bin/python -m agent --execute --timeout 3600`. `--budget` controls the text memory estimate.
 
-The planner expects plain command lines. If it receives prose, Markdown, an unknown verb or an unsupported key, it reports the problem and discards the rest of that response. It uses `stop "reason"` when blocked.
+The planner expects plain command lines. If it receives prose, Markdown, an unknown verb or an unsupported key, it reports the problem and discards the rest of that response. The model can use `stop "reason"` to identify a blocker that requires your help. You can still interrupt at any time.
 
 ## Writing and running code
 
-The agent can edit and save source files and run commands through the visible Terminal app. It uses ordinary desktop actions such as `type "python3 hello.py"` and `press enter`. Its `write` and `append` actions manage virtual files in task memory. For shell work, keep a separate Terminal window visible so the agent can distinguish the shell prompt from the prompt running `make live`.
+The agent can create Mac files in an editor or shell and run commands through Terminal. It uses ordinary desktop actions such as `type "python3 hello.py"` and `press enter`. The shell prompt must be separate from the prompt running `make live`. The agent's `write`, `append` and `read` actions operate only on virtual files in task memory. The planner labels these files in its history and asks the model to verify actual results in the app or shell.
 
 Live commands run with the permissions of that shell. Terminal output is visible to the model, and the agent records typed commands in local task history.
 

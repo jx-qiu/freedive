@@ -157,7 +157,7 @@ class Memory:
         names = self._db.execute("SELECT name FROM files WHERE task=? ORDER BY name LIMIT 32", (self.task_id,))
         files = _clip(", ".join(r[0] for r in names), limit // 16)
         if files:
-            header += f"Files: {files}\n"
+            header += f"Virtual files: {files}\n"
         return header + "Recent events:\n"
 
     def context(self) -> str:

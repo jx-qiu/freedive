@@ -66,15 +66,25 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
             asyncio.get_running_loop().call_soon(self.screen.push, frame.seq + 1, image)
 
     async def test_reject_prose_without_executing_embedded_command_and_recover(self):
-        model = Model(["Here is my plan.\n", "click 10 20\n"], ['stop "Window covered"'])
-        with self.assertRaisesRegex(RuntimeError, "Window covered"):
-            await self.agent(model).run()
+        model = Model(["Here is my plan.\n", "click 10 20\n"], ["inspect 10 20 80 50"], ['done "Reviewed"'])
+        self.assertEqual(await self.agent(model).run(), "Reviewed")
         self.screen.dispatch.assert_not_awaited()
-        first, retry = (req[1] for req in model.requests)
+        first, retry, detail = (req[1] for req in model.requests)
         self.assertIn("Output command lines only", first)
         self.assertIn("Expected a command line", retry)
-        self.assertIn('stop "reason"', retry)
         self.assertNotIn("Here is my plan", retry)
+        self.assertIn("second image", detail)
+        for system, prompt, _ in model.requests:
+            self.assertNotIn("ask the user to uncover", " ".join(system.split()).lower())
+            self.assertNotIn("stop", prompt)
+
+    async def test_model_can_still_request_user_only_input(self):
+        model = Model(['stop "Sign in to continue"\n', "click 10 20\n"])
+        with self.assertRaisesRegex(RuntimeError, "Sign in to continue"):
+            await self.agent(model).run()
+        self.assertIn("blocked: Sign in to continue", self.memory.history(1))
+        self.screen.dispatch.assert_not_awaited()
+        self.assertEqual(len(model.requests), 1)
 
     async def test_editor_and_terminal_use_desktop_actions(self):
         self.memory.instruct("Write hello.py and run it in Terminal.")
@@ -212,8 +222,9 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(image, ())
         self.assertIn("Checked row 0", compact_prompt)
         resumed = model.requests[2][1]
-        for text in (self.memory.goal, "Rows 0 to 60 checked.", "Only blue entries", "Files: rows",
-                     "append 'rows' succeeded"):
+        self.assertIn("virtual file: write 'rows'", compact_prompt)
+        for text in (self.memory.goal, "Rows 0 to 60 checked.", "Only blue entries", "Virtual files: rows",
+                     "virtual file: append 'rows'"):
             self.assertIn(text, resumed)
         self.assertNotIn("Checked row 0", resumed)
         self.assertIn("retrieved: blue-42", model.requests[3][1])
