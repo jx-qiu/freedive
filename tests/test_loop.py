@@ -37,7 +37,7 @@ class Model:
     async def stream(self, system, prompt, images=(), *, max_output_tokens, pattern=None):
         if system in (PLAN, REVIEW):
             self.checks.append((system, prompt, images, pattern))
-            yield self.plan if system == PLAN else next(self.reviews, "OK")
+            yield self.plan if system == PLAN else next(self.reviews, "The result is visible.\nOK")
             return
         self.requests.append((system, prompt, images))
         chunks = next(self.turns, None)
@@ -128,6 +128,14 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Last desktop input was", model.requests[-1][1])
         self.assertEqual(self.memory.history(10).count("seen: Pending"), 1)
 
+    async def test_facts_beyond_a_common_prefix_survive_screen_changes(self):
+        prefix = "The heading and opening text are unchanged. " * 5
+        model = Model([f'seen "{prefix}First fact."\nwait 1'],
+                      [f'seen "{prefix}Second fact."\nwait 1'], ['done "Compared both views"'])
+        await self.agent(model).run()
+        self.assertIn("First fact.", model.requests[-1][1])
+        self.assertIn("Second fact.", model.requests[-1][1])
+
     async def test_identical_receipts_are_grouped_in_context_only(self):
         batch = 'seen "Pending"\nnote "Queued"\nclick 1 40 20'
         model = Model([batch], [batch], ['done "Arrived"'])
@@ -145,7 +153,7 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         self.memory.instruct("Select a report and check its title.")
         proposal = 'click 1 90 100'
         model = Model(['done "Selected"'], ['click 1 40 20'], ['done "Report Q2"'],
-                      plan=proposal, reviews=["The title is missing.", "OK"])
+                      plan=proposal, reviews=["The title is missing.", "The title reads Report Q2.\nOK"])
         self.screen.dispatch.side_effect = self.refresh_after_action
         self.assertEqual(await self.agent(model).run(), "Report Q2")
         self.screen.dispatch.assert_awaited_once()
@@ -164,6 +172,14 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("acked: click 1 40 20", model.checks[-1][1])
         self.assertNotIn("reported: Selected", self.memory.history(10))
         self.assertIn("reported: Report Q2", self.memory.history(10))
+
+    async def test_review_requires_evidence_and_an_explicit_final_approval(self):
+        model = Model(['done "First"'], ['done "Second"'], ['done "Third"'],
+                      reviews=["OK", "Title OK\nMissing confirmation.", "The confirmation is visible.\nOK"])
+        self.assertEqual(await self.agent(model).run(), "Third")
+        self.assertIn("Missing evidence for completion.", model.requests[1][1])
+        self.assertIn("Missing confirmation.", model.requests[2][1])
+        self.assertEqual(self.memory.history(10).count("reported:"), 1)
 
     async def test_screen_change_mid_batch_skips_remaining_actions(self):
         model = Model(['type "Maya"\n', lambda: self.screen.push(2, jpeg("black")),

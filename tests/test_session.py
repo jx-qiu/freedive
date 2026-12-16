@@ -60,7 +60,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
 
     async def stream(self, system, prompt, images=(), **kwargs):
         if system in (PLAN, REVIEW):
-            yield "OK" if system == REVIEW else "Inspect the window."
+            yield "The result is visible.\nOK" if system == REVIEW else "Inspect the window."
             return
         self.assertEqual(len(images), 1)
         tokens = asyncio.Queue()

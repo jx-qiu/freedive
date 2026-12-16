@@ -24,7 +24,7 @@ class _Search:
         if request["instructions"] == PLAN:
             return ["Search the directory, then check the filtered results."]
         if request["instructions"] == REVIEW:
-            return ["OK"]
+            return ["The directory results changed after submission.", "OK"]
         if not images:
             return ["Query saved. Check the heading after submitting."]
 
