@@ -1,0 +1,17 @@
+diff --git a/app/Sources/freefall-client/Connect.swift b/app/Sources/freefall-client/Connect.swift
+index 1c276d6..ff0cefa 100644
+--- a/app/Sources/freefall-client/Connect.swift
++++ b/app/Sources/freefall-client/Connect.swift
+@@ -30,6 +30,12 @@ enum Connect {
+         cfg.capture.maxFPS = Double(args.options["fps"] ?? "4") ?? 4
+         cfg.capture.cropToTarget = !args.flags.contains("full-display")
+         cfg.captureEnabled = !args.flags.contains("no-capture")
++        cfg.capture.maxEdge = 2560
++        cfg.capture.jpegQuality = 0.88
++        if cfg.mode == .dryRun && !cfg.captureEnabled {
++            cfg.inputTap = false
++            cfg.blankFrames = true
++        }
+         if let c = args.options["confirm"] { cfg.autoConfirm = (c == "yes") }
+         cfg.flyToTargets = args.flags.contains("overlay")
+         if let i = args.options["interrupt-on-input"] { cfg.interruptOnUserInput = (i == "yes") }

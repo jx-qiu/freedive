@@ -1,0 +1,8 @@
+.build/
+.venv/
+.state/
+__pycache__/
+*.py[cod]
+.DS_Store
+.env*
+local.mk

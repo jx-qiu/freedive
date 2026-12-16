@@ -1,0 +1,146 @@
+"""Exercise the planning loop with local JPEGs and scripted stream chunks."""
+
+from io import BytesIO
+import unittest
+from unittest.mock import AsyncMock
+
+from PIL import Image
+
+from agent.loop import Agent, SUMMARY, SYSTEM
+from agent.memory import Memory
+from agent.vision import Screen
+
+
+def jpeg(color="white", patch=None):
+    image = Image.new("RGB", (320, 200), color)
+    if patch:
+        image.paste("black", patch)
+    buf = BytesIO()
+    image.save(buf, "JPEG", quality=95)
+    return buf.getvalue()
+
+
+class Model:
+    """A script entry can also change the screen or raise a transport error."""
+
+    usage = {}
+
+    def __init__(self, *turns):
+        self.turns = iter(turns)
+        self.requests = []
+        self.closed = 0
+
+    async def stream(self, system, prompt, jpeg=None, *, max_output_tokens):
+        self.requests.append((system, prompt, jpeg))
+        chunks = next(self.turns, None)
+        if chunks is None:
+            raise AssertionError("Unexpected model call")
+        try:
+            for part in chunks:
+                if isinstance(part, Exception):
+                    raise part
+                if callable(part):
+                    part()
+                else:
+                    yield part
+        finally:
+            self.closed += 1
+
+
+class LoopTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.memory = Memory(":memory:", "job", "Review the list.", recent=1)
+        self.addCleanup(self.memory.close)
+        self.screen = Screen()
+        self.screen.act = AsyncMock(return_value=None)
+        self.screen.dry_run = False
+        self.screen.push(1, jpeg())
+
+    def agent(self, model, turns=3):
+        return Agent(self.screen, model, self.memory, max_turns=turns, log=lambda _: None)
+
+    async def test_failed_stream_does_not_flush_an_unterminated_action(self):
+        # The unfinished line parses as a valid click, but the next chunk
+        # might have continued the coordinate. Only the complete line can run.
+        model = Model(["mo", "ve 5 6\ncli", "ck 100 1", ConnectionError("cut off")])
+        with self.assertRaisesRegex(ConnectionError, "cut off"):
+            await self.agent(model).run()
+        self.screen.act.assert_awaited_once()
+        self.assertEqual(self.screen.act.await_args.args[0].line, "move 5 6")
+        self.assertIn("acked: move 5 6", self.memory.history(10))
+        self.assertNotIn("click", self.memory.history(10))
+        self.assertEqual(model.closed, 1)
+
+    async def test_successful_stream_flushes_the_last_line_only_at_eof(self):
+        self.screen.dry_run = True
+        model = Model(["click 100 1", self.screen.act.assert_not_awaited, "20"])
+        await self.agent(model).run()
+        self.screen.act.assert_awaited_once()
+        self.assertEqual(self.screen.act.await_args.args[0].point, (100, 120))
+        self.assertIn("dry-run: click 100 120", self.memory.history(1))
+
+    async def test_small_change_at_target_replans_before_dispatch(self):
+        def change():
+            self.screen.push(2, jpeg(patch=(80, 80, 120, 120)))
+            before, after = self.screen.frames
+            self.assertFalse(before.changed(after))  # global change threshold not met
+            self.assertTrue(before.changed(after, (100, 100)))
+
+        model = Model(["click 100 ", change, "100\npress enter\n"], ['done "Rechecked"'])
+        agent = self.agent(model)
+        self.assertEqual(await agent.run(), "Rechecked")
+        self.screen.act.assert_not_awaited()
+        self.assertIn("Stale target", model.requests[1][1])
+        self.assertEqual([m["frame"] for m in agent.metrics], [1, 2])
+
+    async def test_done_must_be_alone(self):
+        model = Model(['done "First"\n', "click 10 20\n"], ['done "Second"'])
+        self.assertEqual(await self.agent(model).run(), "Second")
+        self.screen.act.assert_not_awaited()
+        self.assertIn("Use done alone", model.requests[1][1])
+
+    async def test_changed_screen_invalidates_pending_done(self):
+        model = Model(['done "First"\n', lambda: self.screen.push(2, jpeg("black"))],
+                      ['done "Second"'])
+        self.assertEqual(await self.agent(model).run(), "Second")
+        self.assertIn("Screen changed during final check", model.requests[1][1])
+        self.assertNotIn("reported: First", self.memory.history(10))
+
+    async def test_inspection_lasts_one_turn_and_requires_full_view_to_finish(self):
+        model = Model(["inspect 10 20 80 50\npress enter\n"], ['done "premature"'], ['done "verified"'])
+        self.assertEqual(await self.agent(model).run(), "verified")
+        self.screen.act.assert_not_awaited()
+        sizes = []
+        for _, _, image in model.requests:
+            with Image.open(BytesIO(image)) as view:
+                sizes.append(view.size)
+        self.assertEqual(sizes, [(320, 200), (80, 50), (320, 200)])
+        self.assertIn("full screen", model.requests[2][1])
+
+    async def test_continue_after_compaction_with_notes_file_and_summary(self):
+        # The first action turn adds three events, triggering the 64-event
+        # checkpoint before the second action turn.
+        for i in range(61):
+            self.memory.record("receipt", f"Checked row {i}")
+        model = Model(
+            ['note "Only blue entries"\nwrite "rows" "blue"\n', 'append "rows" "-42"'],
+            ["Rows 0 to 60 ", "checked."],
+            ['read "rows"'],
+            ['done "Reviewed blue-42"'],
+        )
+        agent = self.agent(model)
+        self.assertEqual(await agent.run(), "Reviewed blue-42")
+        self.assertEqual([system for system, _, _ in model.requests], [SYSTEM, SUMMARY, SYSTEM, SYSTEM])
+        _, compact_prompt, image = model.requests[1]
+        self.assertIsNone(image)
+        self.assertIn("Checked row 0", compact_prompt)
+        resumed = model.requests[2][1]
+        for text in (self.memory.goal, "Rows 0 to 60 checked.", "Only blue entries", "Files: rows",
+                     "append 'rows' succeeded"):
+            self.assertIn(text, resumed)
+        self.assertNotIn("Checked row 0", resumed)
+        self.assertIn("retrieved: blue-42", model.requests[3][1])
+        self.assertEqual([m["window"] for m in agent.metrics], [0, 1, 1])
+        self.assertEqual(self.memory.window_index, 1)
+        self.assertEqual(model.closed, 4)
+        self.screen.act.assert_not_awaited()

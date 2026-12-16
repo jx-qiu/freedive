@@ -1,0 +1,119 @@
+"""Keep native pixels local. Deliver a single budgeted view per request."""
+
+import asyncio
+from collections import deque
+from dataclasses import dataclass
+from io import BytesIO
+from math import ceil
+from time import monotonic
+
+from PIL import Image, ImageChops
+
+
+def fit(width: int, height: int, budget: int) -> tuple[int, int]:
+    """Largest aspect-preserving fit on the logical 32 px tile grid."""
+    if budget < 1:
+        raise ValueError("Tile budget must be positive")
+    if ceil(width / 32) * ceil(height / 32) <= budget:
+        return width, height
+    lo, hi = 0., 1.
+    for _ in range(20):
+        mid = (lo + hi) / 2
+        if ceil(width * mid / 32) * ceil(height * mid / 32) > budget:
+            hi = mid
+        else:
+            lo = mid
+    return max(1, round(width * lo)), max(1, round(height * lo))
+
+
+@dataclass
+class Frame:
+    seq: int
+    at: float
+    pixels: Image.Image
+    thumbnail: Image.Image
+    region: tuple = ()
+    windows: int | None = None
+
+    def changed(self, newer: "Frame", point: tuple[int, int] | None = None) -> bool:
+        if self.seq == newer.seq:
+            return False
+        if (self.pixels.size != newer.pixels.size or self.region != newer.region
+                or self.windows != newer.windows):
+            return True
+        diff = ImageChops.difference(self.thumbnail, newer.thumbnail)
+        if sum(diff.histogram()[32:]) > diff.width * diff.height * .08:
+            return True
+        if point:
+            x, y = point
+            patch = (max(0, x - 24), max(0, y - 24),
+                     min(x + 24, self.pixels.width), min(y + 24, self.pixels.height))
+            a = self.pixels.crop(patch).convert("L")
+            b = newer.pixels.crop(patch).convert("L")
+            return sum(ImageChops.difference(a, b).histogram()[40:]) > a.width * a.height * .12
+        return False
+
+
+class Screen:
+    def __init__(self):
+        self.frames: deque[Frame] = deque(maxlen=8)
+        self.updated = asyncio.Event()
+        self.stopped = asyncio.Event()
+        self.reason = "User interrupted"
+
+    def stop(self, reason: str):
+        if not self.stopped.is_set():
+            self.reason = reason
+        self.stopped.set()
+        self.updated.set()
+
+    def push(self, seq: int, jpeg: bytes, region=(), windows=None):
+        if self.frames and seq <= self.frames[-1].seq:
+            return
+        with Image.open(BytesIO(jpeg)) as image:
+            if image.format != "JPEG" or image.width * image.height > 16_000_000:
+                raise ValueError("Bad source frame")
+            rgb = image.convert("RGB")
+        thumb = rgb.resize((128, 80), Image.Resampling.BILINEAR).convert("L")
+        self.frames.append(Frame(seq, monotonic(), rgb, thumb, tuple(region), windows))
+        self.updated.set()
+
+    async def latest(self, after: int = -1, timeout: float = 8) -> Frame:
+        async with asyncio.timeout(timeout):
+            while not self.stopped.is_set():
+                self.updated.clear()
+                if self.frames and self.frames[-1].seq > after:
+                    return self.frames[-1]
+                await self.updated.wait()
+        raise RuntimeError(self.reason)
+
+
+class View:
+    def __init__(self, frame: Frame, budget: int, box: tuple[int, int, int, int] | None = None):
+        self.frame = frame
+        self.box = box or (0, 0, *frame.pixels.size)
+        src = frame.pixels.crop(box) if box else frame.pixels
+        self.size = fit(*src.size, budget)
+        if self.size != src.size:
+            src = src.resize(self.size, Image.Resampling.LANCZOS)
+        buf = BytesIO()
+        src.save(buf, format="JPEG", quality=90)
+        self.jpeg = buf.getvalue()
+
+    def point(self, x: int, y: int):
+        w, h = self.size
+        if not (0 <= x < w and 0 <= y < h):
+            raise ValueError("Point outside current image")
+        l, t, r, b = self.box
+        return l + int((x + .5) * (r - l) / w), t + int((y + .5) * (b - t) / h)
+
+    def crop(self, x: int, y: int, w: int, h: int):
+        if w <= 0 or h <= 0:
+            raise ValueError("Empty inspection rectangle")
+        width, height = self.size
+        if x < 0 or y < 0 or x + w > width or y + h > height:
+            raise ValueError("Inspection rectangle outside current image")
+        l, t, r, b = self.box
+        return (l + x * (r - l) // width, t + y * (b - t) // height,
+                l + ceil((x + w) * (r - l) / width), t + ceil((y + h) * (b - t) / height))
+

@@ -1,0 +1,207 @@
+"""Task-scoped text memory. Raw events and virtual files stay in SQLite.
+
+The prompt budget estimates three UTF-8 bytes per token. It applies to the
+memory block only, excluding model instructions, current images and output.
+"""
+
+from collections.abc import Awaitable, Callable, Iterator
+from pathlib import Path
+import sqlite3
+
+
+def _size(text: str) -> int:
+    return len(text.encode("utf-8"))
+
+
+def _clip(text: str, limit: int) -> str:
+    data = text.encode("utf-8")
+    if len(data) <= limit:
+        return text
+    if limit < 3:
+        return ""
+    return data[:limit - 3].decode("utf-8", "ignore") + "…"
+
+
+class Memory:
+    """One immutable goal per task. Call compact_if_needed between actions."""
+
+    def __init__(self, path: str | Path, task_id: str, goal: str, budget: int = 12000, recent: int = 16):
+        if not task_id.strip() or not task_id.isprintable() or len(task_id) > 256:
+            raise ValueError("invalid task id")
+        if not goal.strip():
+            raise ValueError("empty goal")
+        if budget < 128 or recent < 0:
+            raise ValueError("budget must be at least 128 tokens and recent must be nonnegative")
+        self.task_id = task_id
+        self.goal = goal
+        self._limit = budget * 3
+        if _size(goal) > self._limit // 5:
+            raise ValueError(
+                f"goal exceeds {self._limit // 5} UTF-8 bytes. Shorten it or increase the memory budget"
+            )
+        self._recent = recent
+        self._db = sqlite3.connect(path)
+        try:
+            self._db.executescript("""
+                CREATE TABLE IF NOT EXISTS tasks (
+                    task TEXT PRIMARY KEY, goal TEXT NOT NULL, summary TEXT NOT NULL DEFAULT '',
+                    through INTEGER NOT NULL DEFAULT 0, window_index INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE IF NOT EXISTS events (
+                    id INTEGER PRIMARY KEY, task TEXT NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS task_events ON events(task, id);
+                CREATE INDEX IF NOT EXISTS task_notes ON events(task, kind, id);
+                CREATE TABLE IF NOT EXISTS files (
+                    task TEXT NOT NULL, name TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(task, name)
+                );
+            """)
+            with self._db:
+                self._db.execute("INSERT OR IGNORE INTO tasks(task, goal) VALUES (?, ?)", (task_id, goal))
+                if self._db.execute("SELECT goal FROM tasks WHERE task=?", (task_id,)).fetchone()[0] != goal:
+                    raise ValueError("task id already belongs to a different goal")
+        except Exception:
+            self.close()
+            raise
+
+    def close(self) -> None:
+        self._db.close()
+
+    def _state(self) -> tuple[int, int, str]:
+        return self._db.execute(
+            "SELECT window_index, through, summary FROM tasks WHERE task=?", (self.task_id,)
+        ).fetchone()
+
+    @property
+    def window_index(self) -> int:
+        return self._state()[0]
+
+    def record(self, kind: str, text: str) -> None:
+        if not kind.strip() or not kind.isprintable() or len(kind) > 64:
+            raise ValueError("invalid event kind")
+        with self._db:
+            self._db.execute("INSERT INTO events(task, kind, body) VALUES (?, ?, ?)", (self.task_id, kind, text))
+
+    def note(self, text: str) -> None:
+        self.record("note", text)
+
+    @staticmethod
+    def _check_name(name: str) -> None:
+        if (not name.isprintable() or "\\" in name or _size(name) > 256
+                or any(p.strip() in ("", ".", "..") for p in name.split("/"))):
+            raise ValueError("expected a relative virtual file name")
+
+    def write(self, name: str, text: str, append: bool = False) -> None:
+        self._check_name(name)
+        with self._db:
+            self._db.execute("""
+                INSERT INTO files(task, name, body) VALUES (?, ?, ?)
+                ON CONFLICT(task, name) DO UPDATE SET
+                    body = CASE WHEN ? THEN files.body || excluded.body ELSE excluded.body END
+            """, (self.task_id, name, text, append))
+
+    def read(self, name: str) -> str:
+        self._check_name(name)
+        row = self._db.execute("SELECT body FROM files WHERE task=? AND name=?", (self.task_id, name)).fetchone()
+        if row is None:
+            raise FileNotFoundError(name)
+        return row[0]
+
+    def _events(self, after: int, *, newest_first: bool, through: int = 2**63 - 1) -> Iterator[tuple[int, str]]:
+        # Limit the amount SQLite materializes even for very long tool results.
+        order = "DESC" if newest_first else "ASC"
+        cap = self._limit // 4 - 1
+        rows = self._db.execute(
+            f"SELECT id, kind, substr(body, 1, ?) FROM events WHERE task=? AND id>? AND id<=? ORDER BY id {order}",
+            (cap, self.task_id, after, through),
+        )
+        for event_id, kind, text in rows:
+            yield event_id, _clip(f"[{event_id}] {kind}: {text}", cap) + "\n"
+
+    def _tail(self, after: int, limit: int, count: int | None = None, through: int = 2**63 - 1) -> str:
+        lines = []
+        for _, line in self._events(after, newest_first=True, through=through):
+            if (count is not None and len(lines) >= count) or _size(line) > limit:
+                break
+            lines.append(line)
+            limit -= _size(line)
+        return "".join(reversed(lines))
+
+    def history(self, n: int, before: int = 2**63) -> str:
+        """One page of events in chronological order, including prior windows."""
+        return self._tail(0, self._limit, n, before - 1)
+
+    def _header(self, window: int, through: int, summary: str) -> str:
+        limit = self._limit
+        header = f"Goal: {self.goal}\nWindow: {window}\n"
+        if summary:
+            header += f"Summary: {_clip(summary, limit // 8)}\n"
+        # Notes already in the active window are shown with the other events.
+        notes = self._db.execute(
+            "SELECT substr(body, 1, ?) FROM events WHERE task=? AND kind='note' AND id<=? ORDER BY id DESC LIMIT 6",
+            (limit // 12, self.task_id, through),
+        )
+        pinned = _clip(" | ".join(r[0] for r in notes), limit // 12)
+        if pinned:
+            header += f"Notes: {pinned}\n"
+        names = self._db.execute("SELECT name FROM files WHERE task=? ORDER BY name LIMIT 32", (self.task_id,))
+        files = _clip(", ".join(r[0] for r in names), limit // 16)
+        if files:
+            header += f"Files: {files}\n"
+        return header + "Recent events:\n"
+
+    def context(self) -> str:
+        window, through, summary = self._state()
+        header = self._header(window, through, summary)
+        return header + self._tail(through, self._limit - _size(header))
+
+    async def compact_if_needed(self, summarize: Callable[[str], Awaitable[str]]) -> bool:
+        """Roll over at 75% occupancy or after many small events.
+
+        Process a backlog in bounded batches. No SQLite transaction is open
+        during inference. New events stay beyond the checkpoint being saved.
+        """
+        changed = False
+        newest = self._db.execute("SELECT max(id) FROM events WHERE task=?", (self.task_id,)).fetchone()[0]
+        if newest is None:
+            return False
+        while True:
+            window, through, summary = self._state()
+            header = self._header(window, through, summary)
+            size = _size(header)
+            batch = []
+            for event in self._events(through, newest_first=False, through=newest):
+                batch.append(event)
+                size += _size(event[1])
+                if len(batch) == 1 and self._recent:
+                    continue
+                if size >= self._limit * 3 // 4 or len(batch) >= max(64, self._recent * 4):
+                    break
+            else:
+                return changed
+            # Reserve at most a quarter of the next window for the raw tail.
+            keep = self._limit // 4
+            for _ in range(min(self._recent, len(batch) - 1)):
+                if _size(batch[-1][1]) > keep:
+                    break
+                keep -= _size(batch.pop()[1])
+            end = batch[-1][0]
+            lines = "".join(line for _, line in batch)
+            try:
+                result = (await summarize(_clip(header + lines, self._limit))).strip()
+                if not result:
+                    raise ValueError("empty summary")
+                result = _clip(result, self._limit // 8)
+            except Exception:
+                # Keep an extract from both the previous state and the latest
+                # receipts. All raw records remain available through history().
+                tail = lines.encode("utf-8")[-(self._limit // 16):].decode("utf-8", "ignore")
+                result = "… " + _clip(summary, self._limit // 24) + " " + tail
+            with self._db:
+                update = self._db.execute("""
+                    UPDATE tasks SET summary=?, through=?, window_index=window_index+1
+                    WHERE task=? AND window_index=?
+                """, (result, end, self.task_id, window))
+            if not update.rowcount:
+                return changed
+            changed = True

@@ -1,0 +1,155 @@
+"""Pure command and image tests. All frames are generated in memory."""
+
+import unittest
+from io import BytesIO
+from math import ceil
+
+from PIL import Image
+
+from agent.actions import native_line, parse
+from agent.vision import Screen, View, fit
+
+
+def jpeg(size=(512, 256), patch=None):
+    image = Image.new("RGB", size, "white")
+    if patch:
+        image.paste("black", patch)
+    buf = BytesIO()
+    image.save(buf, "JPEG")
+    return buf.getvalue()
+
+
+class CommandTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        screen = Screen()
+        screen.push(1, jpeg())
+        cls.view = View(screen.frames[-1], 32)  # 256 x 128, 2x backing
+
+    def test_full_image_coordinates_and_native_scaling(self):
+        click = parse("click 85 105", self.view)
+        self.assertEqual(click.point, (171, 211))
+        self.assertEqual(native_line(click, .5, .5), "click 85 105")
+        self.assertEqual(parse("move 255 127", self.view).point, (511, 255))
+        scroll = parse("scroll 0 0 -20 20", self.view)
+        self.assertEqual(native_line(scroll), "scroll 1 1 -20 20")
+
+    def test_inspection_maps_edges_and_crop_relative_points(self):
+        full = parse("inspect 0 0 256 128", self.view)
+        self.assertEqual(full.args, (0, 0, 512, 256))
+        region = parse("inspect 64 32 128 64", self.view)
+        self.assertEqual(region.args, (128, 64, 384, 192))
+        detail = View(self.view.frame, 8, region.args)
+        self.assertEqual(detail.size, (128, 64))
+        self.assertEqual(parse("click 0 0", detail).point, (129, 65))
+        self.assertEqual(parse("click 127 63", detail).point, (383, 191))
+        self.assertEqual(parse("inspect 127 63 1 1", detail).args, (382, 190, 384, 192))
+        with self.assertRaises(ValueError):
+            parse("click 128 64", detail)
+
+    def test_quoted_text_and_nonphysical_commands(self):
+        typed = parse(r'type "Search \"Jev\" 中文 🚀"', self.view)
+        self.assertEqual(typed.args, ('Search "Jev" 中文 🚀',))
+        self.assertEqual(native_line(typed), typed.line)
+        self.assertEqual(native_line(parse("press cmd+a", self.view)), "press cmd+a")
+        for line, args in [
+            ('write "notes" "a\\nb"', ("notes", "a\nb")),
+            ('append "notes" "c"', ("notes", "c")),
+            ('done "Finished"', ("Finished",)),
+            ("history 30", (30,)),
+            ("history 20 341", (20, 341)),
+            ("wait 2000", (2000,)),
+        ]:
+            with self.subTest(line=line):
+                action = parse(line, self.view)
+                self.assertEqual(action.args, args)
+                self.assertIsNone(action.point)
+                with self.assertRaises(ValueError):
+                    native_line(action)
+
+    def test_invalid_arguments_or_actions_are_refused(self):
+        for line in [
+            "", "click 1", "click 1.5 2", "click 4 4 4", "click -1 0", "click 0 128",
+            "move 256 0", "scroll 0 0 0 -21", "inspect 1 1 0 4", "inspect 0 0 2 -1",
+            "inspect 255 127 2 1", "inspect 0 -1 1 1", "history 0", "history 31",
+            "history 1 0", "history 1 1 1", "history -1 10",
+            "wait -1", "wait 2001", "press cmd+q", "shell whoami", 'write "missing"',
+            'type ""', 'type "unclosed', 'type "x" press enter', r'type "a\nb"',
+            r'note "\u0000"', 'type "' + "x" * 513 + '"', "click 0 0\npress enter",
+        ]:
+            with self.subTest(line=line), self.assertRaises(ValueError):
+                parse(line, self.view)
+
+
+class VisionTests(unittest.TestCase):
+    def test_sheet_opening_invalidates_the_frame(self):
+        screen = Screen()
+        pixels = jpeg()
+        screen.push(1, pixels, windows=1)
+        screen.push(2, pixels, windows=2)
+        self.assertTrue(screen.frames[0].changed(screen.frames[1]))
+
+    def test_full_and_inspected_views_budget_pixels(self):
+        screen = Screen()
+        screen.push(1, jpeg((1440, 880), patch=(100, 100, 200, 200)))
+        frame = screen.frames[-1]
+        normal = View(frame, 768)
+        hd = View(frame, 2048, (0, 0, 1440, 880))
+        crop = View(frame, 2048, (100, 100, 200, 200))
+        self.assertLess(normal.size[0], hd.size[0])
+        self.assertEqual(hd.size, (1440, 880))
+        self.assertEqual(crop.size, (100, 100))
+        for view, budget in [(normal, 768), (hd, 2048), (crop, 2048)]:
+            w, h = view.size
+            self.assertLessEqual(ceil(w / 32) * ceil(h / 32), budget)
+            with Image.open(BytesIO(view.jpeg)) as decoded:
+                self.assertEqual(decoded.format, "JPEG")
+                self.assertEqual(decoded.size, view.size)
+                if view is crop:
+                    self.assertLess(max(decoded.getpixel((50, 50))), 8)
+
+    def test_fit_preserves_small_frames_and_handles_unusual_shapes(self):
+        self.assertEqual(fit(31, 29, 1), (31, 29))
+        for w, h, budget in [(4096, 2160, 2048), (1025, 769, 768), (31, 900, 2), (900, 1, 1)]:
+            with self.subTest(size=(w, h)):
+                x, y = fit(w, h, budget)
+                self.assertTrue(1 <= x <= w and 1 <= y <= h)
+                self.assertLessEqual(ceil(x / 32) * ceil(y / 32), budget)
+        with self.assertRaises(ValueError):
+            fit(512, 256, 0)
+
+    def test_stale_target_is_distinct_from_an_unrelated_small_update(self):
+        screen = Screen()
+        screen.push(1, jpeg())
+        screen.push(2, jpeg())
+        screen.push(3, jpeg(patch=(148, 68, 172, 92)))
+        before, still, changed = screen.frames
+        self.assertFalse(before.changed(still, (160, 80)))
+        self.assertFalse(before.changed(changed))
+        self.assertFalse(before.changed(changed, (450, 200)))
+        self.assertTrue(before.changed(changed, (160, 80)))
+        screen.push(4, jpeg(patch=(0, 0, 15, 15)))
+        self.assertTrue(before.changed(screen.frames[-1], (0, 0)))
+        screen.push(5, jpeg(patch=(0, 0, 256, 256)))
+        self.assertTrue(before.changed(screen.frames[-1], (450, 200)))
+        screen.push(6, jpeg(), region=(10, 10, 512, 256))
+        self.assertTrue(before.changed(screen.frames[-1]))
+        screen.push(7, jpeg((511, 256)))
+        self.assertTrue(before.changed(screen.frames[-1]))
+
+    def test_non_jpeg_frames_are_refused(self):
+        screen = Screen()
+        buf = BytesIO()
+        Image.new("L", (16, 16)).save(buf, format="PNG")
+        with self.assertRaises(ValueError):
+            screen.push(1, buf.getvalue())
+        self.assertFalse(screen.frames)
+
+    def test_ring_ignores_out_of_order_frames(self):
+        screen = Screen()
+        data = jpeg((32, 32))
+        for seq in range(12):
+            screen.push(seq, data)
+        screen.push(7, data)
+        screen.push(11, data)
+        self.assertEqual([f.seq for f in screen.frames], list(range(4, 12)))

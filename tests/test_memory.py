@@ -1,0 +1,185 @@
+import asyncio
+from pathlib import Path
+import sqlite3
+import tempfile
+import unittest
+from unittest.mock import AsyncMock
+
+from agent.memory import Memory
+
+
+class MemoryTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name) / "session.sqlite"
+
+    def memory(self, task_id="task", goal="Check every page.", budget=512, recent=3):
+        m = Memory(self.path, task_id, goal, budget, recent)
+        self.addCleanup(m.close)
+        return m
+
+    async def test_100_steps_compact_and_resume(self):
+        m = self.memory()
+        m.note("Use the English labels.")
+        m.write("report/rows.csv", "page,status")
+        prompts = []
+
+        async def summarize(text):
+            prompts.append(text)
+            return f"Processed batch {len(prompts)}"
+
+        self.assertFalse(await m.compact_if_needed(summarize))
+        self.assertEqual(prompts, [])
+        for step in range(100):
+            m.record("receipt", f"page {step:03}: completed and verified")
+            rolled = await m.compact_if_needed(summarize)
+            context = m.context()
+            self.assertLessEqual(len(context.encode()), 512 * 3)
+            self.assertIn(m.goal, context)
+            self.assertIn("Use the English labels.", context)
+            self.assertIn("report/rows.csv", context)
+            self.assertNotIn("page,status", context)
+            for i in range(max(0, step - 2), step + 1):
+                receipt = f"page {i:03}: completed and verified"
+                self.assertIn(receipt, context)
+                if rolled:
+                    self.assertNotIn(receipt, prompts[-1])
+        self.assertGreater(m.window_index, 1)
+        self.assertEqual(m.window_index, len(prompts))
+        self.assertIn("Processed batch 1", prompts[1])
+        self.assertIn(f"Processed batch {len(prompts)}", context)
+        self.assertNotIn("page 000:", context)
+        self.assertEqual(len(m.history(3).splitlines()), 3)
+        self.assertLess(m.history(3).index("page 097:"), m.history(3).index("page 099:"))
+        m.close()
+        resumed = self.memory()
+        self.assertEqual(resumed.context(), context)
+        self.assertEqual(resumed.window_index, len(prompts))
+        self.assertEqual(resumed.read("report/rows.csv"), "page,status")
+        self.assertFalse(await resumed.compact_if_needed(summarize))
+        # Reopen with a larger recall budget to retrieve the raw first event.
+        self.assertIn("page 000:", self.memory(budget=4096).history(101))
+
+    def test_task_isolation_and_virtual_files(self):
+        a, b = self.memory("first"), self.memory("second")
+        a.write("notes/rows", "one")
+        a.write("notes/rows", " two", append=True)
+        a.note("private fact")
+        self.assertEqual(a.read("notes/rows"), "one two")
+        self.assertNotIn("notes/rows", b.context())
+        self.assertNotIn("private fact", b.history(5))
+        with self.assertRaises(FileNotFoundError):
+            b.read("notes/rows")
+        b.write("notes/rows", "other", append=True)
+        a.write("notes/rows", "replaced")
+        self.assertEqual(b.read("notes/rows"), "other")
+        self.assertEqual(a.read("notes/rows"), "replaced")
+        self.assertFalse((self.path.parent / "notes").exists())
+        self.assertEqual(a.history(0), "")
+        with self.assertRaises(ValueError):
+            self.memory("first", "different goal")
+        for name in ("", "/etc/file", "a/../b", "a//b", "a\\b", "a\nfile"):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                a.write(name, "bad")
+
+    def test_history_pages_exclude_cursor_and_other_tasks(self):
+        a, b = self.memory("a"), self.memory("b")
+        a.record("ok", "first")
+        b.record("ok", "unrelated")
+        a.record("ok", "second")
+        a.record("ok", "third")
+        self.assertEqual(a.history(2, 3), "[1] ok: first\n")
+        self.assertEqual(a.history(1, 4), "[3] ok: second\n")
+        self.assertEqual(a.history(3, 1), "")
+
+    def test_goal_must_fit_without_truncation(self):
+        self.assertIn("字" * 25, self.memory(goal="字" * 25, budget=128).context())
+        with self.assertRaisesRegex(ValueError, "Shorten it or increase"):
+            self.memory("other", goal="字" * 26, budget=128)
+
+    async def test_short_receipts_stay_visible_until_summarized(self):
+        m = self.memory(budget=12000, recent=16)
+        summarize = AsyncMock(return_value="Checkpoints 0 through 47")
+        for index in range(63):
+            m.record("ok", f"item #{index:02}")
+        self.assertFalse(await m.compact_if_needed(summarize))
+        self.assertIn("item #00", m.context())
+        m.record("ok", "item #63")
+        self.assertTrue(await m.compact_if_needed(summarize))
+        prompt = summarize.await_args.args[0]
+        for index in range(64):
+            item = f"item #{index:02}"
+            self.assertIn(item, prompt if index < 48 else m.context())
+        self.assertIn("Checkpoints 0 through 47", m.context())
+        self.assertNotIn("item #00", m.context())
+        self.assertIn("item #00", m.history(64))
+
+    async def test_compaction_is_scoped_to_one_task(self):
+        for bad in ("", " ", "task\nother"):
+            with self.subTest(task_id=bad), self.assertRaises(ValueError):
+                self.memory(bad)
+        first, second = self.memory("a"), self.memory("b")
+        for index in range(30):
+            first.record("result", f"{index} first task succeeded" * 3)
+            second.record("result", f"{index} confidential")
+        summarize = AsyncMock(return_value="A only")
+        self.assertTrue(await first.compact_if_needed(summarize))
+        self.assertNotIn("confidential", first.context())
+        for call in summarize.await_args_list:
+            self.assertNotIn("confidential", call.args[0])
+        self.assertEqual(second.window_index, 0)
+        self.assertNotIn("A only", second.context())
+
+    async def test_bounded_oversized_input_and_output(self):
+        m = self.memory(budget=256)
+        big = "数据🥝" * 20000
+        for i in range(10):
+            m.record("action", f"{i} {big}")
+        m.write("big", big)
+        self.assertEqual(m.read("big"), big)
+        self.assertLessEqual(len(m.context().encode()), 768)
+        summarize = AsyncMock(return_value=big)
+        self.assertTrue(await m.compact_if_needed(summarize))
+        for call in summarize.await_args_list:
+            self.assertLessEqual(len(call.args[0].encode()), 768)
+        self.assertLessEqual(len(m.context().encode()), 768)
+        self.assertLessEqual(len(m.history(999999).encode()), 768)
+        self.assertIn("9 数据", m.context())
+        with sqlite3.connect(self.path) as db:
+            self.addCleanup(db.close)
+            self.assertEqual(db.execute("SELECT body FROM events ORDER BY id LIMIT 1").fetchone()[0], "0 " + big)
+
+    async def test_failed_or_blank_summaries_keep_goal_and_recent_receipts(self):
+        for name, summarize in [
+            ("offline", AsyncMock(side_effect=RuntimeError("private exception"))),
+            ("blank", AsyncMock(return_value="  ")),
+        ]:
+            m = self.memory(name, recent=2)
+            for i in range(20):
+                m.record("action", f"operation {i} " + "x" * 40)
+            self.assertTrue(await m.compact_if_needed(summarize))
+            self.assertIn("Summary", m.context())
+            self.assertIn(m.goal, m.context())
+            self.assertIn("operation 19 ", m.context())
+            self.assertNotIn("private exception", m.context())
+            self.assertFalse(await m.compact_if_needed(summarize))
+
+    async def test_cancellation_and_events_during_inference(self):
+        m = self.memory()
+        for i in range(20):
+            m.record("receipt", f"row {i} " + "-" * 42)
+        before = m.context()
+        with self.assertRaises(asyncio.CancelledError):
+            await m.compact_if_needed(AsyncMock(side_effect=asyncio.CancelledError))
+        self.assertEqual(m.context(), before)
+        self.assertEqual(m.window_index, 0)
+
+        async def summarize(text):
+            self.assertNotIn("new receipt", text)
+            self.memory().record("receipt", "new receipt")
+            return "progress"
+
+        self.assertTrue(await m.compact_if_needed(summarize))
+        self.assertIn("new receipt", m.context())
+        self.assertEqual(m.window_index, 1)
