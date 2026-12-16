@@ -73,7 +73,8 @@ class Fixture(Screen):
 
 async def main():
     print("Offline · scripted Responses endpoint · only the test window")
-    async with demo_server() as url, Responses(url, "fixture-script", "local-only") as model, Fixture() as screen:
+    async with demo_server() as url, Fixture() as screen:
+        model = Responses(url, "fixture-script", "local-only")
         with closing(Memory(":memory:", "demo", GOAL, budget=160)) as memory:
             async with asyncio.timeout(30):
                 await Agent(screen, model, memory).run()

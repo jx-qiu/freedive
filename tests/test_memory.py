@@ -199,6 +199,14 @@ class MemoryTests(unittest.IsolatedAsyncioTestCase):
             self.addCleanup(db.close)
             self.assertEqual(db.execute("SELECT body FROM events ORDER BY id LIMIT 1").fetchone()[0], "0 " + big)
 
+    async def test_programming_errors_do_not_silently_compact_history(self):
+        memory = self.memory("error")
+        for _ in range(64):
+            memory.record("action", "Checked")
+        with self.assertRaises(TypeError):
+            await memory.compact_if_needed(AsyncMock(side_effect=TypeError("bug")))
+        self.assertEqual(memory.window_index, 0)
+
     async def test_failed_or_blank_summaries_keep_goal_and_recent_receipts(self):
         for name, summarize in [
             ("offline", AsyncMock(side_effect=RuntimeError("private exception"))),

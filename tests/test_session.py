@@ -161,10 +161,9 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.dict(os.environ, SKYDIVE_API_KEY="unused",
                                      SKYDIVE_API_KEY_ENV="TOKENLINK_API_KEY", TOKENLINK_API_KEY="local-test"))
         options = ["--base-url", "https://gateway.invalid/v1", "--model", "test", "--task", "Read title"]
-        with patch.object(cli, "session") as run:
+        with patch.object(cli, "session"), patch.object(cli, "Responses", wraps=cli.Responses) as create:
             await cli.main(cli.options(options))
-            model = run.await_args.args[1]
-            self.assertEqual(model._client.headers["authorization"], "Bearer local-test")
+            self.assertEqual(create.call_args.args[2], "local-test")
         self.assertEqual(cli.options(options + ["--api-key-env", "OTHER_KEY"]).api_key_env, "OTHER_KEY")
 
     async def test_terminal_from_start_to_quit_with_no_real_capture_or_network(self):

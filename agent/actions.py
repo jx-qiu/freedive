@@ -69,7 +69,7 @@ OUTPUT_RULES = ('Output command lines only. Begin with the verb. No planning, pr
 
 _POINTER = {"move", "click", "double", "scroll"}
 PHYSICAL = _POINTER | {"open", "type", "press"}
-END = {"done", "stop", "wait", "inspect", "history", "read"}
+_END_TURN = {"open", "click", "double", "done", "stop", "wait", "inspect", "history", "read"}
 KEYS = _FOCUS_KEYS + _EDIT_KEYS
 _SHORTCUT = re.compile(r"(?:(?:cmd|command|ctrl|shift|alt|option)\+){1,3}[a-z0-9]{1,12}", re.I)
 _COUNTS = {"inspect": 4, "click": 2, "double": 2, "move": 2, "scroll": 4, "wait": 1}
@@ -86,8 +86,8 @@ class Command:
         return self.args[:2] if self.verb in _POINTER else None
 
     @property
-    def switches_focus(self) -> bool:
-        return self.verb in {"open", "click", "double"} or (
+    def ends_turn(self) -> bool:
+        return self.verb in _END_TURN or (
             self.verb == "press" and self.args[0] in _FOCUS_KEYS
         )
 

@@ -3,41 +3,39 @@
 import asyncio
 import base64
 from collections.abc import AsyncIterator
-from contextlib import aclosing
+from contextlib import aclosing, suppress
 import ipaddress
 import json
 import math
 import os
-
-import httpx
+from urllib.parse import SplitResult, urlsplit
 
 
 class ResponseError(RuntimeError):
     """A request failed. Messages are safe to display without logging provider data."""
 
 
-def _endpoint(base: str) -> httpx.URL:
-    if not base or any(c.isspace() or c in "@?#\\" for c in base):
+def _endpoint(base: str) -> SplitResult:
+    if not base.isprintable() or any(c.isspace() or c in "@?#\\" for c in base):
         raise ResponseError("Use a base URL without credentials, query or fragment")
     try:
-        url = httpx.URL(base.rstrip("/"))
-        host = url.host
-        if not url.raw_path.endswith(b"/responses"):
-            url = url.copy_with(raw_path=url.raw_path.rstrip(b"/") + b"/responses")
-    except (httpx.InvalidURL, ValueError):
+        url = urlsplit(base.rstrip("/"))
+        host = url.hostname
+        if not host or "%" in host or url.port == 0:
+            raise ValueError
+        host.encode("idna").decode("idna")  # urlsplit accepts malformed punycode.
+    except ValueError:
         raise ResponseError("Invalid Responses URL") from None
-    if not host or url.userinfo or "%" in host or (url.port is not None and not 0 < url.port <= 65535):
-        raise ResponseError("Invalid Responses host")
-    if url.scheme == "https":
-        return url
-    if url.scheme == "http":
+    if url.scheme != "https":
         try:
             local = ipaddress.ip_address(host).is_loopback
         except ValueError:
             local = host.rstrip(".") == "localhost"
-        if local:
-            return url
-    raise ResponseError("Responses requires HTTPS except on loopback")
+        if url.scheme != "http" or not local:
+            raise ResponseError("Responses requires HTTPS except on loopback")
+    if not url.path.endswith("/responses"):
+        url = url._replace(path=url.path + "/responses")
+    return url
 
 
 def _usage(result: dict) -> dict:
@@ -57,26 +55,17 @@ def _usage(result: dict) -> dict:
     return counts
 
 
-async def _http_lines(client, url, body):
-    async with client.stream("POST", url, json=body) as response:
-        if not response.is_success:
-            # An upstream error can echo the Authorization header or screen contents.
-            raise ResponseError(f"Responses returned HTTP {response.status_code}")
-        async for line in response.aiter_lines():
-            yield line
-
-
-async def _curl_lines(client, url, body):
+async def _curl_lines(url, key, body):
     """Use the system TLS stack. Pass the header by pipe, never argv or disk."""
     read_fd, write_fd = os.pipe()
     try:
         with os.fdopen(write_fd, "wb") as pipe:
-            pipe.write(("Authorization: " + client.headers["authorization"] + "\n").encode())
+            pipe.write(f"Authorization: Bearer {key}\n".encode())
         proc = await asyncio.create_subprocess_exec(
             "/usr/bin/curl", "-q", "--silent", "--globoff", "--no-buffer", "--noproxy", "*",
-            "--max-time", "120", "--include", "--header", f"@/dev/fd/{read_fd}",
+            "--include", "--header", f"@/dev/fd/{read_fd}",
             "--header", "Content-Type: application/json", "--header", "Accept: text/event-stream",
-            "--header", "Expect:", "--data-binary", "@-", str(url),
+            "--header", "Expect:", "--data-binary", "@-", url,
             pass_fds=(read_fd,), env={}, stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE, limit=8 << 20,
         )
@@ -91,18 +80,17 @@ async def _curl_lines(client, url, body):
             raise ResponseError(f"System curl failed (exit {await proc.wait()})")
         if len(status) < 2 or not status[1].isdigit():
             raise ResponseError("Invalid HTTP status")
-        if not 200 <= int(status[1]) < 300:
-            raise ResponseError(f"Responses returned HTTP {int(status[1])}")
+        code = int(status[1])
+        if not 200 <= code < 300:
+            raise ResponseError(f"Responses returned HTTP {code}")
         while (await proc.stdout.readline()).strip():
             pass
         async for line in proc.stdout:
             yield line.decode("utf-8").rstrip("\r\n")
     finally:
         if proc.returncode is None:
-            try:
+            with suppress(ProcessLookupError):
                 proc.kill()
-            except ProcessLookupError:
-                pass
         await proc.communicate()
 
 
@@ -141,7 +129,7 @@ async def _events(source) -> AsyncIterator[dict]:
 
 class Responses:
     def __init__(self, base_url: str, model: str, api_key: str, timeout: float = 90.0, *,
-                 system_curl: bool = False, reasoning: str = "none"):
+                 reasoning: str = "none"):
         self.url = _endpoint(base_url)
         self.model = model.strip()
         self.reasoning = reasoning
@@ -152,26 +140,12 @@ class Responses:
         if not math.isfinite(timeout) or timeout <= 0:
             raise ResponseError("Timeout must be finite and positive")
         self.timeout = timeout
-        self._lines = _curl_lines if system_curl else _http_lines
+        self._key = api_key
         self.usage: dict = {}
-        self._client = httpx.AsyncClient(
-            headers={"Authorization": f"Bearer {api_key}", "Accept": "text/event-stream"},
-            trust_env=False,
-            follow_redirects=False,
-            timeout=timeout,
-        )
-
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, *exc):
-        await self._client.aclose()
 
     async def stream(
         self, system: str, prompt: str, images: tuple[bytes, ...] = (), max_output_tokens: int = 512
     ) -> AsyncIterator[str]:
-        if self._client.is_closed:
-            raise ResponseError("Responses client is closed")
         content = [{"type": "input_text", "text": prompt}]
         for jpeg in images:
             encoded = base64.b64encode(jpeg).decode("ascii")
@@ -187,7 +161,8 @@ class Responses:
         }
         deadline = asyncio.get_running_loop().time() + self.timeout
         try:
-            async with aclosing(_events(self._lines(self._client, self.url, body))) as events:
+            source = _curl_lines(self.url.geturl(), self._key, body)
+            async with aclosing(_events(source)) as events:
                 while True:
                     # Limit even a stream of keepalives. Never cancel the consumer at yield.
                     async with asyncio.timeout_at(deadline):
@@ -219,7 +194,7 @@ class Responses:
                             raise ResponseError("Incomplete model response")
                         case "error" | "response.error" | "response.failed":
                             raise ResponseError("Responses provider reported an error")
-        except (TimeoutError, httpx.TimeoutException):
+        except TimeoutError:
             raise ResponseError("Responses request timed out") from None
-        except (httpx.HTTPError, httpx.InvalidURL, OSError):
+        except OSError:
             raise ResponseError("Responses transport failed") from None

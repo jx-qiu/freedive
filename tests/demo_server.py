@@ -16,28 +16,22 @@ class _Search:
         self.before = None
 
     def commands(self, request):
-        images = []
-        messages = request["input"]
-        if isinstance(messages, str):
-            messages = []
-        for message in messages:
-            if isinstance(message["content"], str):
-                continue
-            for part in message["content"]:
-                if part["type"] == "input_image":
-                    url = part["image_url"]
-                    if not url.startswith("data:image/jpeg;base64,"):
-                        raise ValueError("Expected an inline JPEG")
-                    data = base64.b64decode(url.split(",", 1)[1], validate=True)
-                    with Image.open(io.BytesIO(data), formats=["JPEG"]) as image:
-                        if not (1 <= image.width <= 4096 and 1 <= image.height <= 4096):
-                            raise ValueError("Invalid frame size")
-                        images.append(image.convert("L"))
+        message, = request["input"]
+        text, *images = message["content"]
+        prompt = text["text"]
         if not images:
             return ["Query saved. Check the heading after submitting."]
 
-        frame, = images
-        w, h = frame.size
+        part, = images
+        url = part["image_url"]
+        if part["type"] != "input_image" or not url.startswith("data:image/jpeg;base64,"):
+            raise ValueError("Expected an inline JPEG")
+        data = base64.b64decode(url.split(",", 1)[1], validate=True)
+        with Image.open(io.BytesIO(data), formats=["JPEG"]) as image:
+            w, h = image.size
+            if not (1 <= w <= 4096 and 1 <= h <= 4096):
+                raise ValueError("Invalid frame size")
+            frame = image.convert("L")
         if self.step == 0:
             self.step = 1
             return [
@@ -55,7 +49,6 @@ class _Search:
         # Compare only the heading and records, never the caret or button.
         results = frame.crop((0, round(h * 190 / 440), w, h)).resize((240, 84))
         if self.step == 3:
-            prompt = messages[0]["content"][0]["text"]
             if "retrieved: Jev" not in prompt:
                 raise ValueError("Expected the query from task memory")
             self.before = results

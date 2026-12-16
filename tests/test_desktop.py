@@ -116,7 +116,7 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
                     async with connect(url, proxy=None) as ws:
                         await send(ws, "session.create", **(hello(execute) | wrong))
                         await asyncio.wait_for(screen.stopped.wait(), 2)
-                        self.assertFalse(screen.frames)
+                        self.assertIsNone(screen.current)
                         self.assertFalse(screen.pending)
 
     async def test_session_rejects_wrong_path_origin_and_second_client(self):
@@ -138,12 +138,13 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
             screen.proc.stdout.feed_data(b"error capture_start: Check Screen Recording permission\n")
             with self.assertRaisesRegex(RuntimeError, "Screen Recording"):
                 await screen.latest(timeout=2)
-            self.assertFalse(screen.frames)
+            self.assertIsNone(screen.current)
 
     async def test_dry_run_uses_latest_equivalent_frame_and_matching_ack(self):
         async with connected() as (screen, ws, old):
+            screen.updated.clear()
             await frame(ws, 8)
-            await screen.latest(after=7, timeout=2)
+            await asyncio.wait_for(screen.updated.wait(), 2)
             action = asyncio.create_task(screen.act(CLICK, old))
             cmd, = (await receive(ws, "computer.commands"))["cmds"]
             self.assertEqual(cmd["mode"], "dry-run")
@@ -169,6 +170,20 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(current.seq, 8)
             self.assertGreaterEqual(current.age_ms, 30)
 
+    async def test_only_latest_jpeg_is_paired_with_its_own_metadata(self):
+        async with connected() as (screen, ws, old):
+            screen.updated.clear()
+            await ws.send(struct.pack(">BdI", 1, 0.2, 8) + b"superseded")
+            image = BytesIO()
+            Image.new("RGB", (120, 80), "black").save(image, format="JPEG")
+            await ws.send(struct.pack(">BdI", 1, 0.3, 9) + image.getvalue())
+            await send(ws, "media.frame.meta", seq=8, captured=0.18)
+            await send(ws, "media.frame.meta", seq=9, captured=0.28)
+            await asyncio.wait_for(screen.updated.wait(), 2)
+            self.assertEqual(screen.current.seq, 9)
+            self.assertEqual(screen.current.captured, 0.28)
+            self.assertTrue(old.changed(screen.current))
+
     async def test_frame_in_flight_when_action_posted_is_skipped(self):
         async with connected(execute=True) as (screen, ws, old):
             action = asyncio.create_task(screen.act(CLICK, old))
@@ -181,7 +196,7 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
             screen.updated.clear()
             await frame(ws, 8, captured=0.19, sent=0.22)
             await asyncio.wait_for(screen.updated.wait(), 2)
-            self.assertEqual(screen.frames[-1].seq, 8)
+            self.assertEqual(screen.current.seq, 8)
             self.assertFalse(waiting.done())
             await frame(ws, 9, "black", captured=0.25, sent=0.26)
             self.assertEqual((await waiting).seq, 9)
@@ -199,8 +214,9 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_screen_change_invalidates_click_and_typing(self):
         async with connected(execute=True) as (screen, ws, old):
+            screen.updated.clear()
             await frame(ws, 8, "black")
-            await screen.latest(after=7, timeout=2)
+            await asyncio.wait_for(screen.updated.wait(), 2)
             with patch.object(screen, "_send", wraps=screen._send) as output:
                 for command in (CLICK, Command("type", ("Test",), 'type "Test"')):
                     self.assertIn("Stale", await screen.act(command, old))

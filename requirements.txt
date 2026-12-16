@@ -1,3 +1,2 @@
-httpx==0.29.0
 Pillow==13.0.0
 websockets==17.4

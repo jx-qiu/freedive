@@ -1,7 +1,6 @@
-"""Keep a short local frame history for full-screen observations and inspection."""
+"""Keep the latest display frame and map model coordinates to desktop pixels."""
 
 import asyncio
-from collections import deque
 from dataclasses import dataclass
 from io import BytesIO
 from math import ceil
@@ -58,7 +57,7 @@ class Frame:
 
 class Screen:
     def __init__(self):
-        self.frames: deque[Frame] = deque(maxlen=8)
+        self.current: Frame | None = None
         self.updated = asyncio.Event()
         self.stopped = asyncio.Event()
         self.reason = "User interrupted"
@@ -72,7 +71,7 @@ class Screen:
         self.updated.set()
 
     def push(self, seq: int, jpeg: bytes, *, captured: float | None = None, encoding_s: float = 0):
-        if self.frames and seq <= self.frames[-1].seq:
+        if self.current and seq <= self.current.seq:
             return
         local_time = monotonic() - encoding_s
         with Image.open(BytesIO(jpeg)) as image:
@@ -80,18 +79,18 @@ class Screen:
                 raise ValueError("Bad source frame")
             rgb = image.convert("RGB")
         thumb = rgb.resize((128, 80), Image.Resampling.BILINEAR).convert("L")
-        self.frames.append(Frame(seq, rgb, thumb, captured, local_time))
+        self.current = Frame(seq, rgb, thumb, captured, local_time)
         self.updated.set()
 
     async def act(self, command, observed: Frame):
         if self.stopped.is_set():
             raise RuntimeError(self.reason)
-        latest = self.frames[-1]
+        latest = self.current
         if observed.changed(latest, command.point):
             return "Stale target. Observe again."
         error = await self.dispatch(command, latest)
         if not error:
-            self.ack_seq = self.frames[-1].seq
+            self.ack_seq = self.current.seq
         return error
 
     def after_action(self, frame: Frame) -> bool:
@@ -100,14 +99,12 @@ class Screen:
             return frame.captured > self.posted_at
         return frame.seq > self.ack_seq
 
-    async def latest(self, after: int = -1, timeout: float = 8) -> Frame:
+    async def latest(self, timeout: float = 8) -> Frame:
         async with asyncio.timeout(timeout):
             while not self.stopped.is_set():
+                if self.current and self.after_action(self.current):
+                    return self.current
                 self.updated.clear()
-                if self.frames:
-                    newest = self.frames[-1]
-                    if newest.seq > after and self.after_action(newest):
-                        return newest
                 await self.updated.wait()
         raise RuntimeError(self.reason)
 

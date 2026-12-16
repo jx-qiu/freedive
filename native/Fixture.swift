@@ -108,19 +108,11 @@ private final class Directory: NSView {
             } else { return "Click missed both the search field and button" }
             return nil
         }
-        if ["press enter", "press return"].contains(line) {
-            button.performClick(nil)
-            return nil
-        }
+        guard line.hasPrefix("type "),
+              let text = try? JSONDecoder().decode(String.self, from: Data(line.dropFirst(5).utf8))
+        else { return "Unsupported fixture action" }
         guard let editor = field.currentEditor() as? NSTextView else { return "Click the search field first" }
-        if line.hasPrefix("type "),
-           let text = try? JSONDecoder().decode(String.self, from: Data(line.dropFirst(5).utf8)) {
-            editor.insertText(text, replacementRange: editor.selectedRange())
-        } else if line == "press cmd+a" {
-            editor.selectAll(nil)
-        } else if line == "press backspace" {
-            editor.deleteBackward(nil)
-        } else { return "Unsupported fixture action" }
+        editor.insertText(text, replacementRange: editor.selectedRange())
         return nil
     }
 
@@ -135,7 +127,6 @@ private final class Directory: NSView {
             if let error = act(request?["line"] ?? "") {
                 reply(["ok": false, "error": error])
             } else { reply(["ok": true]) }
-        case "quit": NSApp.terminate(nil)
         default: reply(["ok": false, "error": "Unknown fixture request"])
         }
     }

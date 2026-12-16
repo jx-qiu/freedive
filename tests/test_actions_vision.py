@@ -1,6 +1,7 @@
 """Pure command and image tests. All frames are generated in memory."""
 
 import unittest
+import weakref
 from io import BytesIO
 from math import ceil
 
@@ -24,7 +25,7 @@ class CommandTests(unittest.TestCase):
     def setUpClass(cls):
         screen = Screen()
         screen.push(1, jpeg())
-        cls.view = View(screen.frames[-1], 32)  # 256 x 128, 2x backing
+        cls.view = View(screen.current, 32)  # 256 x 128, 2x backing
 
     def test_full_image_coordinates_and_native_scaling(self):
         click = parse("click 85 105", self.view)
@@ -44,20 +45,20 @@ class CommandTests(unittest.TestCase):
         ):
             with self.subTest(line=line):
                 cmd = parse(line, self.view)
-                self.assertTrue(cmd.switches_focus)
+                self.assertTrue(cmd.ends_turn)
                 self.assertIsNone(cmd.point)
                 self.assertEqual(native_line(cmd), line)
         for line in ("click 5 6", "double 5 6"):
-            self.assertTrue(parse(line, self.view).switches_focus)
+            self.assertTrue(parse(line, self.view).ends_turn)
 
     def test_editing_preserves_focus(self):
         for line in ("press cmd+a", "press cmd+c", "press cmd+v", "press up",
                      "press down", "press cmd+z", 'type "hello"'):
             with self.subTest(line=line):
                 cmd = parse(line, self.view)
-                self.assertFalse(cmd.switches_focus)
+                self.assertFalse(cmd.ends_turn)
                 self.assertEqual(native_line(cmd), line)
-        self.assertFalse(parse("move 5 6", self.view).switches_focus)
+        self.assertFalse(parse("move 5 6", self.view).ends_turn)
 
     def test_open_accepts_a_single_app_name_only(self):
         for line in ('open Safari', 'open "  "', 'open "Safari" "other"', 'open "https://example.com"',
@@ -132,7 +133,7 @@ class VisionTests(unittest.TestCase):
     def test_full_and_inspected_views_budget_pixels(self):
         screen = Screen()
         screen.push(1, jpeg((1440, 880), patch=(100, 100, 200, 200)))
-        frame = screen.frames[-1]
+        frame = screen.current
         normal = View(frame, 768)
         hd = View(frame, 2048, (0, 0, 1440, 880))
         crop = View(frame, 2048, (100, 100, 200, 200))
@@ -161,19 +162,20 @@ class VisionTests(unittest.TestCase):
     def test_stale_target_is_distinct_from_an_unrelated_small_update(self):
         screen = Screen()
         screen.push(1, jpeg())
+        before = screen.current
         screen.push(2, jpeg())
+        self.assertFalse(before.changed(screen.current, (160, 80)))
         screen.push(3, jpeg(patch=(148, 68, 172, 92)))
-        before, still, changed = screen.frames
-        self.assertFalse(before.changed(still, (160, 80)))
+        changed = screen.current
         self.assertFalse(before.changed(changed))
         self.assertFalse(before.changed(changed, (450, 200)))
         self.assertTrue(before.changed(changed, (160, 80)))
         screen.push(4, jpeg(patch=(0, 0, 15, 15)))
-        self.assertTrue(before.changed(screen.frames[-1], (0, 0)))
+        self.assertTrue(before.changed(screen.current, (0, 0)))
         screen.push(5, jpeg(patch=(0, 0, 256, 256)))
-        self.assertTrue(before.changed(screen.frames[-1], (450, 200)))
+        self.assertTrue(before.changed(screen.current, (450, 200)))
         screen.push(6, jpeg((511, 256)))
-        self.assertTrue(before.changed(screen.frames[-1]))
+        self.assertTrue(before.changed(screen.current))
 
     def test_non_jpeg_frames_are_refused(self):
         screen = Screen()
@@ -181,13 +183,16 @@ class VisionTests(unittest.TestCase):
         Image.new("L", (16, 16)).save(buf, format="PNG")
         with self.assertRaises(ValueError):
             screen.push(1, buf.getvalue())
-        self.assertFalse(screen.frames)
+        self.assertIsNone(screen.current)
 
-    def test_ring_ignores_out_of_order_frames(self):
+    def test_newest_frame_replaces_old_and_ignores_late_arrivals(self):
         screen = Screen()
         data = jpeg((32, 32))
-        for seq in range(12):
-            screen.push(seq, data)
+        screen.push(10, data)
+        old = weakref.ref(screen.current)
+        screen.push(11, data)
+        self.assertIsNone(old())
+        latest = screen.current
         screen.push(7, data)
         screen.push(11, data)
-        self.assertEqual([f.seq for f in screen.frames], list(range(4, 12)))
+        self.assertIs(screen.current, latest)

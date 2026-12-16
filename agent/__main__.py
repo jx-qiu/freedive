@@ -1,7 +1,6 @@
 """Operate the full Mac display with one or more text instructions."""
 import argparse
 import asyncio
-from contextlib import ExitStack
 import json
 import os
 import secrets
@@ -20,7 +19,7 @@ def options(argv=None):
     parser.add_argument("--model", default=os.environ.get("SKYDIVE_MODEL"))
     parser.add_argument("--api-key-env", default=os.getenv("SKYDIVE_API_KEY_ENV") or "SKYDIVE_API_KEY",
                         help="name of the environment variable holding the key (default SKYDIVE_API_KEY)")
-    parser.add_argument("--reasoning", choices=("none", "adaptive"), default=os.getenv("SKYDIVE_REASONING", "none"),
+    parser.add_argument("--reasoning", choices=("none", "adaptive"), default=os.getenv("SKYDIVE_REASONING") or "none",
                         help="use adaptive only if the endpoint supports native adaptive effort")
     parser.add_argument("--execute", action="store_true", help="act in background apps with a separate cursor")
     parser.add_argument("--task", help="initial instruction (otherwise read from the terminal)")
@@ -76,37 +75,40 @@ async def session(args, model, state, reader=None, log=print):
     log(f"Session {task_id!r}")
     if reader:
         log("Enter instructions at any time. /stop pauses, /resume continues, /quit exits.")
-    text = args.task
+    initial = args.task
+    memory = None
     incoming = asyncio.create_task(read_line(reader)) if reader else None
     try:
-        with ExitStack() as stack:
-            memory = None
-            while text or incoming:
-                if not text:
-                    if not incoming.done():
-                        log("Ready for an instruction")
-                    text = await incoming
-                    if text == "/quit":
-                        return
-                    incoming = asyncio.create_task(read_line(reader))
-                if text == "/stop":
-                    log("Paused")
-                elif text == "/resume" and not memory:
+        while initial or incoming:
+            if initial:
+                text, initial = initial, None
+            else:
+                if not incoming.done():
+                    log("Ready for an instruction")
+                text = await incoming
+                if text == "/quit":
+                    return
+                incoming = asyncio.create_task(read_line(reader))
+            if text == "/stop":
+                log("Paused")
+                continue
+            if text == "/resume":
+                if not memory:
                     log("Enter an instruction first")
-                else:
-                    if not memory:
-                        memory = Memory(state / "tasks.sqlite", task_id, text, budget=args.budget)
-                        stack.callback(memory.close)
-                    elif text != "/resume":
-                        memory.instruct(text)
-                    try:
-                        await run_instruction(args, model, memory, incoming, state, log)
-                    except (RuntimeError, TimeoutError) as error:
-                        if not incoming:
-                            raise
-                        log(f"Stopped · {str(error) or 'Timed out'}")
-                text = None
+                    continue
+            elif memory:
+                memory.instruct(text)
+            else:
+                memory = Memory(state / "tasks.sqlite", task_id, text, budget=args.budget)
+            try:
+                await run_instruction(args, model, memory, incoming, state, log)
+            except (RuntimeError, TimeoutError) as error:
+                if not reader:
+                    raise
+                log(f"Stopped · {str(error) or 'Timed out'}")
     finally:
+        if memory:
+            memory.close()
         if incoming:
             incoming.cancel()
             await asyncio.gather(incoming, return_exceptions=True)
@@ -122,18 +124,18 @@ async def main(args):
     os.umask(0o077)
     state = ROOT / ".state"
     state.mkdir(exist_ok=True)
-    async with Responses(args.base_url, args.model, key, system_curl=True, reasoning=args.reasoning) as model:
-        mode = "Background control" if args.execute else "Preview only"
-        print(f"{mode} · full display sent to {model.url.host} · {args.model!r} · reasoning {args.reasoning}", flush=True)
-        if not interactive:
-            return await session(args, model, state)
-        reader = asyncio.StreamReader()
-        transport, _ = await asyncio.get_running_loop().connect_read_pipe(
-            lambda: asyncio.StreamReaderProtocol(reader), sys.stdin)
-        try:
-            await session(args, model, state, reader)
-        finally:
-            transport.close()
+    model = Responses(args.base_url, args.model, key, reasoning=args.reasoning)
+    mode = "Background control" if args.execute else "Preview only"
+    print(f"{mode} · full display sent to {model.url.hostname} · {args.model!r} · reasoning {args.reasoning}", flush=True)
+    if not interactive:
+        return await session(args, model, state)
+    reader = asyncio.StreamReader()
+    transport, _ = await asyncio.get_running_loop().connect_read_pipe(
+        lambda: asyncio.StreamReaderProtocol(reader), sys.stdin)
+    try:
+        await session(args, model, state, reader)
+    finally:
+        transport.close()
 
 
 if __name__ == "__main__":

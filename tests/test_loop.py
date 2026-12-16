@@ -60,6 +60,11 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
     def agent(self, model, turns=3):
         return Agent(self.screen, model, self.memory, max_turns=turns, log=lambda _: None)
 
+    async def refresh_after_action(self, cmd, frame):
+        if cmd.ends_turn:
+            image = jpeg("black" if frame.seq % 2 else "white")
+            asyncio.get_running_loop().call_soon(self.screen.push, frame.seq + 1, image)
+
     async def test_reject_prose_without_executing_embedded_command_and_recover(self):
         model = Model(["Here is my plan.\n", "click 10 20\n"], ['stop "Window covered"'])
         with self.assertRaisesRegex(RuntimeError, "Window covered"):
@@ -80,11 +85,7 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         ]
         model = Model(*[[batch] for batch in batches], ['done "Hello"'])
 
-        async def act(cmd, frame):
-            if cmd.switches_focus:
-                asyncio.get_running_loop().call_soon(self.screen.push, frame.seq + 1, jpeg())
-
-        self.screen.dispatch.side_effect = act
+        self.screen.dispatch.side_effect = self.refresh_after_action
         self.assertEqual(await self.agent(model, turns=8).run(), "Hello")
         self.assertEqual([args[0].line for args, _ in self.screen.dispatch.await_args_list],
                          [line for batch in batches for line in batch.splitlines()])
@@ -122,8 +123,9 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_small_change_at_target_replans_before_dispatch(self):
         def change():
+            before = self.screen.current
             self.screen.push(2, jpeg(patch=(80, 80, 120, 120)))
-            before, after = self.screen.frames
+            after = self.screen.current
             self.assertFalse(before.changed(after))  # global change threshold not met
             self.assertTrue(before.changed(after, (100, 100)))
 
@@ -135,10 +137,19 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([m["frame"] for m in agent.metrics], [1, 2])
 
     async def test_done_must_be_alone(self):
-        model = Model(['done "First"\n', "click 10 20\n"], ['done "Second"'])
-        self.assertEqual(await self.agent(model).run(), "Second")
+        model = Model(['done "First"\n', "click 10 20\n"], ['note "Progress"\ndone "Second"'],
+                      ['done "Third"'])
+        self.assertEqual(await self.agent(model).run(), "Third")
         self.screen.dispatch.assert_not_awaited()
-        self.assertIn("Use done alone", model.requests[1][1])
+        self.assertEqual(self.memory.history(10).count("Use done alone"), 2)
+
+    async def test_transport_error_after_turn_boundary_is_not_ignored(self):
+        model = Model(["click 10 20\n", "click 30 40\n", ConnectionError("cut off")])
+        with self.assertRaisesRegex(ConnectionError, "cut off"):
+            await self.agent(model).run()
+        self.screen.dispatch.assert_awaited_once()
+        self.assertEqual(self.screen.dispatch.await_args.args[0].line, "click 10 20")
+        self.assertEqual(model.closed, 1)
 
     async def test_changed_screen_invalidates_pending_done(self):
         model = Model(['done "First"\n', lambda: self.screen.push(2, jpeg("black"))],
@@ -164,11 +175,7 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         model = Model(['open "TextEdit"\ntype "wrong"\n'],
                       ['type "correct"\nopen "Safari"\npress enter\n'], ['done "verified"'])
         agent = self.agent(model)
-        async def act(cmd, frame):
-            if cmd.switches_focus:
-                asyncio.get_running_loop().call_later(
-                    .02, self.screen.push, frame.seq + 1, jpeg("black" if frame.seq == 1 else "white"))
-        self.screen.dispatch.side_effect = act
+        self.screen.dispatch.side_effect = self.refresh_after_action
         self.assertEqual(await agent.run(), "verified")
         self.assertEqual([args[0].line for args, _ in self.screen.dispatch.await_args_list],
                          ['open "TextEdit"', 'type "correct"', 'open "Safari"'])
@@ -211,6 +218,7 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("Checked row 0", resumed)
         self.assertIn("retrieved: blue-42", model.requests[3][1])
         self.assertEqual([m["window"] for m in agent.metrics], [0, 1, 1])
+        self.assertEqual([len(m["summaries"]) for m in agent.metrics], [0, 1, 0])
         self.assertEqual(self.memory.window_index, 1)
         self.assertEqual(model.closed, 4)
         self.screen.dispatch.assert_not_awaited()

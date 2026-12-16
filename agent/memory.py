@@ -17,8 +17,6 @@ def _clip(text: str, limit: int) -> str:
     data = text.encode("utf-8")
     if len(data) <= limit:
         return text
-    if limit < 3:
-        return ""
     return data[:limit - 3].decode("utf-8", "ignore") + "…"
 
 
@@ -119,7 +117,7 @@ class Memory:
             raise FileNotFoundError(name)
         return row[0]
 
-    def _events(self, after: int, *, newest_first: bool, through: int = 2**63 - 1) -> Iterator[tuple[int, str]]:
+    def _events(self, after: int, through: int, *, newest_first: bool) -> Iterator[tuple[int, str]]:
         # Limit the amount SQLite materializes even for very long tool results.
         order = "DESC" if newest_first else "ASC"
         cap = self._limit // 4 - 1
@@ -132,11 +130,11 @@ class Memory:
 
     def _tail(self, after: int, limit: int, count: int | None = None, through: int = 2**63 - 1) -> str:
         lines = []
-        for _, line in self._events(after, newest_first=True, through=through):
-            if (count is not None and len(lines) >= count) or _size(line) > limit:
+        for _, line in self._events(after, through, newest_first=True):
+            limit -= _size(line)
+            if limit < 0 or (count is not None and len(lines) >= count):
                 break
             lines.append(line)
-            limit -= _size(line)
         return "".join(reversed(lines))
 
     def history(self, n: int, before: int = 2**63) -> str:
@@ -177,34 +175,37 @@ class Memory:
         newest = self._db.execute("SELECT max(id) FROM events WHERE task=?", (self.task_id,)).fetchone()[0]
         if newest is None:
             return False
+        max_events = max(64, self._recent * 4)
+        max_bytes = self._limit * 3 // 4
         while True:
             window, through, summary, goal = self._state()
             header = self._header(window, through, summary, goal)
             size = _size(header)
             batch = []
-            for event in self._events(through, newest_first=False, through=newest):
+            for event in self._events(through, newest, newest_first=False):
                 batch.append(event)
                 size += _size(event[1])
                 if len(batch) == 1 and self._recent:
                     continue
-                if size >= self._limit * 3 // 4 or len(batch) >= max(64, self._recent * 4):
+                if size >= max_bytes or len(batch) >= max_events:
                     break
             else:
                 return changed
             # Reserve at most a quarter of the next window for the raw tail.
             keep = self._limit // 4
             for _ in range(min(self._recent, len(batch) - 1)):
-                if _size(batch[-1][1]) > keep:
+                keep -= _size(batch[-1][1])
+                if keep < 0:
                     break
-                keep -= _size(batch.pop()[1])
+                batch.pop()
             end = batch[-1][0]
             lines = "".join(line for _, line in batch)
             try:
-                result = (await summarize(_clip(header + lines, self._limit))).strip()
-                if not result:
-                    raise ValueError("empty summary")
-                result = _clip(result, self._limit // 8)
-            except Exception:
+                response = await summarize(_clip(header + lines, self._limit))
+                result = _clip(response.strip(), self._limit // 8)
+            except (RuntimeError, OSError):
+                result = ""
+            if not result:
                 # Keep an extract from both the previous state and the latest
                 # receipts. All raw records remain available through history().
                 tail = lines.encode("utf-8")[-(self._limit // 16):].decode("utf-8", "ignore")

@@ -1,6 +1,5 @@
 """Observe a full display and send input to apps through the local Freefall client."""
 import asyncio
-from contextlib import suppress
 import json
 import os
 from pathlib import Path
@@ -10,13 +9,13 @@ import sys
 from time import monotonic
 
 from websockets.asyncio.server import serve
-from websockets.exceptions import ConnectionClosed
 
 from .actions import Command, native_line
 from .vision import Frame, Screen
 
 ROOT = Path(__file__).resolve().parents[1]
 CLIENT = ROOT / ".build/freefall/app/.build/debug/freefall-client"
+MEDIA_HEADER = struct.Struct(">BdI")  # kind, native timestamp, sequence number
 
 
 async def _launch(binary, *args, **kwargs):
@@ -44,7 +43,7 @@ class Desktop(Screen):
         self.mode = "background" if execute else "dry-run"
         self.session = secrets.token_hex(16)
         self.path = "/v1/session/" + self.session
-        self.proc = self.ws = None
+        self.ws = None
         self.pending = {}
         self.start = monotonic()
 
@@ -75,9 +74,6 @@ class Desktop(Screen):
         self.stop("Mac client exited. Check permissions with make doctor.")
 
     async def __aexit__(self, *args):
-        if self.ws:
-            with suppress(ConnectionClosed):
-                await self._send("computer.label.updated", label="Paused")
         self.server.close()
         await self.server.wait_closed()
         await _reap(self.proc)
@@ -102,25 +98,23 @@ class Desktop(Screen):
                 raise ValueError("Unexpected Mac client configuration")
             await self._send("session.created", session=self.session, brain="skydive-local")
             await self._send("computer.label.updated", label="Working")
-            pending_frames = {}
+            # Freefall sends each JPEG immediately followed by its metadata.
+            pending_frame = None
             async for msg in ws:
                 if isinstance(msg, bytes):
-                    kind, sent, seq = struct.unpack_from(">BdI", msg)
-                    if kind == 1:
-                        pending_frames[seq] = sent, msg[13:]
-                        if len(pending_frames) > 8:
-                            pending_frames.pop(next(iter(pending_frames)))
+                    if msg[0] == 1:
+                        pending_frame = msg
                     continue
                 env = json.loads(msg)
                 data = env["data"]
                 match env["type"]:
-                    case "media.frame.meta":
-                        item = pending_frames.pop(data["seq"], None)
-                        if item:
-                            sent, jpeg = item
+                    case "media.frame.meta" if pending_frame:
+                        _, sent, seq = MEDIA_HEADER.unpack_from(pending_frame)
+                        if seq == data["seq"]:
                             captured = data.get("captured")
-                            self.push(data["seq"], jpeg, captured=captured,
+                            self.push(seq, pending_frame[MEDIA_HEADER.size:], captured=captured,
                                       encoding_s=sent - captured if captured is not None else 0)
+                            pending_frame = None
                     case "computer.input.nack":
                         self.stop("Stopped by the Mac client (" + data["scope"] + ")")
                         break
