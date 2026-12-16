@@ -8,7 +8,7 @@ Run `make cursor-demo` and move your mouse. The agent's colored pointer visits f
 
 In `make live`, the colored pointer shows where the agent is acting. The native client sends actions through macOS Accessibility or to the process owning the window at that point. Your mouse stays under your control. To work side by side, leave the agent's window visible and use a different app. The agent's typing goes to the app it last clicked or opened, even if you switch to another app. Scrolling and hovering do not redirect its typing.
 
-Both of you still share a desktop, clipboard and the state of each app. Editing the same field can interfere with the task. Opening an app in the background can leave it covered. A covered app can receive keystrokes, but the display stream only shows exposed pixels and clicks go to the window on top at that point. Some apps ignore background events.
+Both of you still share a desktop, clipboard and the state of each app. Editing the same field can interfere with the task. Opening an app in the background can leave it covered. The agent can read the targeted window separately and send keystrokes to it. Clicks still go to the window on top at that point. Some apps ignore background events.
 
 The [operator prompt](agent/actions.py) tells the model to handle routine decisions, setup, recovery and verification itself. It can switch apps or use a different approach within your instructions. It should finish independent work before asking for help. The prompt requires clear user authorization for sending messages, purchases and deleting user data. These are instructions to the model. Live mode has no separate confirmation dialog for each action.
 
@@ -16,7 +16,7 @@ The [operator prompt](agent/actions.py) tells the model to handle routine decisi
 
 Run these commands from the project folder in a logged-in macOS desktop session. Setup uses Swift 6 Command Line Tools, Git, Make, and uv with Python 3.13. The first build downloads the pinned native client and Python dependencies.
 
-Export `SKYDIVE_API_KEY` in your shell before starting. If your key already has another variable name, [select it once](#configuration) in `local.mk`. Live and preview sessions never prompt for a key.
+Export `SKYDIVE_API_KEY` only if your endpoint requires authentication. If your key already has another variable name, [select it once](#configuration) in `local.mk`. Live and preview sessions never prompt for a key.
 
 ```sh
 make doctor
@@ -28,7 +28,7 @@ make live
 3. Move the pointer onto the display you want to use. Enter an instruction and press Return. Keep the relevant windows on that display. The native client uses the full display under the pointer when each instruction starts.
 4. To steer the agent, return to the terminal, type the correction and press Return. The agent also waits for follow-ups after finishing. Each instruction gets a fresh set of screen observations and keeps the session's memory.
 
-**Both `make live` and `make preview` send full-display images, app names, visibility and task text to the configured provider.** This includes other windows you use while the agent works. Hide sensitive content, including shell history and notifications. `make live` executes background actions without asking on each action. `make preview` simulates the first nonblank plan for each instruction. `make demo` runs a separate, local AppKit test with a scripted server and no desktop capture.
+**Both `make live` and `make preview` send full-display images, app names, visibility and task text to the configured provider.** When the agent has a keyboard target, the provider can also receive an image of its window, even if it is covered or on another display. Close sensitive windows and hide notifications before starting. `make live` executes background actions without asking on each action. `make preview` simulates the first nonblank plan for each instruction. `make demo` runs a separate, local AppKit test with a scripted server and no desktop capture.
 
 ### Example conversation
 
@@ -58,7 +58,7 @@ By default, both the CLI and Make read the exported variable `SKYDIVE_API_KEY`. 
 SKYDIVE_API_KEY_ENV = TOKENLINK_API_KEY
 ```
 
-Use only the variable name here. Keep the key itself in your environment. When using Python directly, pass `--api-key-env TOKENLINK_API_KEY` or export `SKYDIVE_API_KEY_ENV=TOKENLINK_API_KEY`. An unset or empty key stops startup before capture. The offline demos need no key.
+Use only the variable name here. Keep the key itself in your environment. When using Python directly, pass `--api-key-env TOKENLINK_API_KEY` or export `SKYDIVE_API_KEY_ENV=TOKENLINK_API_KEY`. If the selected variable is unset or empty, the client omits the `Authorization` header. Servers that require credentials can reject the request.
 
 Set the following in your shell to override `local.mk` or to use the Python CLI directly. Use a vision-capable model with a streaming Responses API endpoint. The example values are placeholders.
 
@@ -69,7 +69,7 @@ make setup
 .venv/bin/python -m agent --execute --task 'Open TextEdit and write a haiku in a new document.'
 ```
 
-The endpoint can end in `/v1` or `/responses`. The client requires HTTPS outside loopback. Live requests use macOS curl, TLS verification, no redirects or ambient proxies, a private pipe for the bearer header, and `store: false`. The provider's retention policy still applies.
+The endpoint can end in `/v1` or `/responses`. The client requires HTTPS outside loopback. One HTTPX client reuses connections across visual turns, summaries, and follow-ups. It verifies TLS with the system trust store, ignores proxy settings, declines redirects, and sends `store: false`. The provider's retention policy still applies.
 
 The client defaults to `reasoning.effort=none` on visual turns and memory summaries. The tested TokenLink `hy4-high-tps` deployment accepted `none` and rejected `adaptive` and `auto`. [DeepSeek's Responses API](https://api-docs.deepseek.com/api/create-response/) documents `none`, `low`, `high` and `max` for V4.1 Flash. Leave the default in place for that model. For an endpoint with native adaptive reasoning, set `SKYDIVE_REASONING=adaptive` or pass `--reasoning adaptive`. The client sends that setting directly.
 
@@ -77,23 +77,39 @@ The client defaults to `reasoning.effort=none` on visual turns and memory summar
 - Pass `--task-id ID` with a previously printed session ID to continue with its history and files. Enter a new prompt as usual. A restart preserves text memory and observes the current desktop.
 - Each instruction can take up to 1,000 model turns (`--turns`) or 180 seconds (`--timeout`), whichever comes first. Time waiting for user input is excluded. To allow more time, use the CLI with a longer timeout, for example `.venv/bin/python -m agent --execute --timeout 3600`. `--budget` controls the text memory estimate.
 
-The planner expects plain command lines. If it receives prose, Markdown, an unknown verb or an unsupported key, it reports the problem and discards the rest of that response. The model can use `stop "reason"` to identify a blocker that requires your help. You can still interrupt at any time.
+The model can return **one to six actions per observation**, one per line. It can group predictable steps on the same target, such as selecting a field's contents, typing a query and pressing Return. Opening an app, clicking, scrolling, pressing a focus-changing key, waiting, inspecting or retrieving memory ends the batch so the next decision uses a fresh observation. The model reports completion or a blocker on a separate turn with `done` or `stop`.
+
+The planner checks each command before dispatch and waits for its acknowledgment. If the target becomes stale, a command is invalid or an action fails, the planner discards the remainder of that response. Actions that already ran stay in history. You can interrupt at any time.
 
 Streamed text takes precedence. If the provider sends text only in a final event, the planner uses it once after successful completion. If a completed response is blank, the planner retries up to twice with a newer frame and refreshed app state. Each attempt counts toward the turn and time limits, including in preview. A refusal, an incomplete response or a transport failure ends the instruction without an automatic retry.
 
+### Local vLLM
+
+For an unauthenticated server forwarded to localhost, start a session with the following command. The environment changes apply only to this invocation. A forwarded server still receives your images on the remote machine.
+
+```sh
+env -u SKYDIVE_API_KEY -u SKYDIVE_API_KEY_ENV \
+  SKYDIVE_BASE_URL=http://localhost:8000/v1/responses \
+  SKYDIVE_MODEL=DeepSeek-V4.1-Flash-1214 SKYDIVE_REASONING=none make live
+```
+
+On loopback the CLI checks the adjacent `/models` endpoint once. If the configured model advertises `owned_by: vllm`, the startup line shows `vLLM action grammar`. Visual requests disable tool calls and use constrained decoding at temperature zero to enforce batch size and observation boundaries. The agent still validates arguments locally. Text summaries and other providers use regular Responses requests.
+
 ## Writing and running code
 
-The agent can create Mac files in an editor or shell and run commands through Terminal. It uses ordinary desktop actions such as `type "python3 hello.py"` and `press enter`. The shell prompt must be separate from the prompt running `make live`. The agent's `write`, `append` and `read` actions operate only on virtual files in task memory. The planner labels these files in its history and asks the model to verify actual results in the app or shell.
+The agent can create Mac files in an editor or shell and run code. The model chooses the tools and workflow from the current goal, prior actions and screen. A shell used for commands must be separate from the prompt running `make live`. The agent's `write`, `append` and `read` actions operate only on virtual files in task memory.
 
 Live commands run with the permissions of that shell. Terminal output is visible to the model, and the agent records typed commands in local task history.
 
 ## How the agent sees the desktop
 
-During an instruction, ScreenCaptureKit continuously streams the display to the local agent over a loopback WebSocket, at up to 10 fps. Each visual Responses request automatically includes the newest eligible frame. The model never has to request a screenshot. Only selected images go to the provider. New frames continue to arrive locally while the model generates a response.
+During an instruction, ScreenCaptureKit continuously streams the display to the local agent over a loopback WebSocket, at up to 30 fps. Consecutive byte-identical JPEGs reuse the decoded image, its normal view and the latest inspection. Each capture still has its own sequence number and timestamp. Each visual Responses request automatically includes the newest eligible frame. The model never has to request a screenshot. Only selected images go to the provider. New frames continue to arrive locally while the model generates a response.
 
 Each visual turn, including an `inspect` turn, gets a fresh [desktop snapshot](native/DesktopObservation.swift) alongside the image. The agent's `keyboard_target` starts as `null` and can differ from the user's `frontmost_app`. Its `target_visibility` can be `visible`, `covered`, `hidden`, `no window on display`, or `unknown`. The `visible_apps` list includes apps with at least some exposed normal window area on the captured display.
 
 The client estimates visibility from window bounds and stacking order once per turn. Transparent regions and changes between the frame and the snapshot can affect the estimate. The metadata excludes window titles, field contents and process IDs. It stays out of task history and summaries.
+
+On ordinary turns the second image, when available, shows the keyboard window at up to 1,280 pixels on its long edge. It is for reading only. The client matches the app's Accessibility focus to a window owned by that process. When no focus bounds are available it uses the app's frontmost normal window. If an observed Accessibility window changes before keyboard dispatch, the command fails and the agent observes again. A detail inspection uses the second image slot for the requested crop instead.
 
 After input, the planner compares the frame's capture time with the time macOS posted the action. If a newer frame is already buffered, the planner uses it immediately, even if it arrived before the command acknowledgment. Otherwise it waits for the stream. When capture timestamps are unavailable, it uses the next frame after acknowledgment. The model gets the estimated frame age and a reminder that an app may still be updating. It can issue `wait 200` to check again.
 

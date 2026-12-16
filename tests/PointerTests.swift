@@ -61,6 +61,28 @@ import Testing
         #expect(poster.log.isEmpty)
         #expect(activations == [false, false, false])
         send(key, to: nil)
+
+        // A focus switch during inference must invalidate the observed window.
+        send(.click(x: 120, y: 80, button: .left, count: 1), to: a)
+        executor.observedWindow = AXNode.application(pid: b)
+        send(.type(text: "stale input"), to: nil)
+        send(key, to: nil)
+        send(.click(x: 300, y: 80, button: .left, count: 1), to: b)
+        send(key, to: b)
+    }
+
+    @Test func targetSnapshotPrefersFocusedWindowOverStackingOrder() {
+        let first = CGRect(x: 20, y: 10, width: 400, height: 300)
+        let second = first.offsetBy(dx: -640, dy: 0)
+        func window(_ id: CGWindowID, _ pid: pid_t, _ rect: CGRect) -> [String: Any] {
+            [kCGWindowLayer as String: 0, kCGWindowOwnerPID as String: pid, kCGWindowNumber as String: id,
+             kCGWindowBounds as String: rect.dictionaryRepresentation]
+        }
+        let windows = [window(1, 9, second), window(2, 8, first), window(3, 8, second)]
+        #expect(DesktopObservation.windowID(windows, pid: 8, focus: nil) == 2)
+        #expect(DesktopObservation.windowID(windows, pid: 8, focus: second) == 3)
+        #expect(DesktopObservation.windowID(windows, pid: 8, focus: second.offsetBy(dx: 1, dy: 0)) == 3)
+        #expect(DesktopObservation.windowID(windows, pid: 8, focus: first.offsetBy(dx: 70, dy: 0)) == nil)
     }
 
     @Test func observationsDistinguishExposedAndCoveredApps() throws {

@@ -176,14 +176,18 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(failed["event_types"], {"response.created": 1, "response.output_text.done": 1,
                                                  "response.incomplete": 1})
 
-    async def test_missing_key_stops_before_session_without_prompting(self):
+    async def test_missing_or_empty_key_starts_session_without_authorization(self):
+        self.args.base_url = "https://gateway.invalid/v1"
+        self.args.task = "Read title"
         self.enterContext(patch.object(cli, "ROOT", self.state))
-        self.enterContext(patch.object(cli.sys.stdin, "isatty", return_value=True))
-        self.enterContext(patch.dict(os.environ, SKYDIVE_API_KEY="", OPENAI_API_KEY="unrelated"))
-        with self.assertRaisesRegex(ValueError, "Export SKYDIVE_API_KEY"):
-            await cli.main(self.args)
-        self.assertFalse(self.desktops)
-        self.assertFalse((self.state / ".state").exists())
+        self.enterContext(patch.object(cli.sys.stdin, "isatty", return_value=False))
+        for env in ({}, {"SKYDIVE_API_KEY": ""}):
+            with (self.subTest(env=env), patch.object(cli, "session") as session,
+                  patch.dict(os.environ, env, clear=True, OPENAI_API_KEY="unrelated")):
+                await cli.main(self.args)
+                session.assert_awaited_once()
+                model = session.await_args.args[1]
+                self.assertNotIn("Authorization", model._http.headers)
 
     async def test_select_existing_key_variable_for_noninteractive_preview(self):
         self.enterContext(patch.object(cli, "ROOT", self.state))
@@ -202,7 +206,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         terminal = self.enterContext(os.fdopen(slave))
         self.enterContext(patch.object(cli.sys, "stdin", terminal))
         self.enterContext(patch.object(cli, "ROOT", self.state))
-        self.enterContext(patch.dict(os.environ, SKYDIVE_API_KEY="local-test"))
+        self.enterContext(patch.dict(os.environ, SKYDIVE_API_KEY=""))
         self.enterContext(patch.object(cli.Responses, "stream", self.stream))
         runner = asyncio.create_task(cli.main(self.args))
         try:

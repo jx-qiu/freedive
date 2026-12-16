@@ -1,6 +1,7 @@
 """Exercise the real loopback protocol without starting a Mac process."""
 
 import asyncio
+import base64
 from contextlib import asynccontextmanager, closing
 from io import BytesIO
 import json
@@ -109,6 +110,7 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
                     self.assertNotIn("--drive-consent", args)
                     self.assertEqual("--overlay" in args, execute)
                     self.assertEqual(args[args.index("--capture") + 1], "screen")
+                    self.assertEqual(args[args.index("--fps") + 1], "30")
                     self.assertIn("--full-display", args)
                     self.assertNotIn("--target-app", args)
                     self.assertEqual(args[args.index("--interrupt-on-input") + 1], "no")
@@ -240,7 +242,8 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
                                keyboard_target="TextEdit", target_visibility="covered")
                 visible = covered | dict(visible_apps=["Browser", "TextEdit"], target_visibility="visible")
                 for seq, state in enumerate((initial, covered), start=7):
-                    await observe(ws, **state, window_title="Private title")
+                    window = base64.b64encode(b"target image").decode() if state is covered else None
+                    await observe(ws, **state, window_title="Private title", keyboard_window=window)
                     cmd, = (await receive(ws, "computer.commands"))["cmds"]
                     self.assertEqual((cmd["line"], cmd["frame_seq"]), (OPEN.line, seq))
                     # Identical pixels. The first eligible frame beats the ACK.
@@ -249,9 +252,15 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
                         {"cmd_id": cmd["cmd_id"], "ok": True, "at": seq},
                     ])
                 await observe(ws, **visible)
-                await observe(ws, **covered)
+                await observe(ws, **covered, keyboard_window=base64.b64encode(b"new target image").decode())
                 self.assertEqual(await asyncio.wait_for(run, 2), "checked")
-                self.assertEqual([len(images) for _, _, images in model.requests], [1, 1, 1, 2])
+                self.assertEqual([len(images) for _, _, images in model.requests], [1, 2, 1, 2])
+                self.assertEqual(model.requests[1][2], (model.requests[0][2][0], b"target image"))
+                self.assertIn("Use image 1 for pointer coordinates", model.requests[1][1])
+                self.assertNotIn("keyboard window", model.requests[2][1])
+                self.assertNotEqual(model.requests[3][2][1], b"new target image")
+                self.assertIn("second image (detail)", model.requests[3][1])
+                self.assertNotIn("keyboard_window", memory.history(10))
                 initial.update(keyboard_target=None, target_visibility=None)
                 for (_, prompt, _), expected in zip(model.requests, [initial, covered, visible, covered]):
                     line, = [line for line in prompt.splitlines() if line.startswith("Desktop state ")]

@@ -1,7 +1,7 @@
 """Offline end-to-end exercise of the streaming planner against AppKit."""
 import asyncio
 import base64
-from contextlib import closing
+from contextlib import aclosing, closing
 import json
 from agent.actions import Command, native_line
 from agent.desktop import ROOT, _launch, _reap
@@ -73,8 +73,11 @@ class Fixture(Screen):
 
 async def main():
     print("Offline · scripted Responses endpoint · only the test window")
-    async with demo_server() as url, Fixture() as screen:
-        model = Responses(url, "fixture-script", "local-only")
+    async with (
+        demo_server() as url,
+        Fixture() as screen,
+        aclosing(Responses(url, "fixture-script", "local-only")) as model,
+    ):
         with closing(Memory(":memory:", "demo", GOAL, budget=160)) as memory:
             async with asyncio.timeout(30):
                 await Agent(screen, model, memory).run()

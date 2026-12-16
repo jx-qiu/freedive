@@ -1,5 +1,6 @@
 """Observe a full display and send input to apps through the local Freefall client."""
 import asyncio
+import base64
 import json
 import os
 from pathlib import Path
@@ -52,7 +53,7 @@ class Desktop(Screen):
         self.server = await serve(self._handle, "127.0.0.1", 0, max_size=16 << 20, close_timeout=1)
         port = self.server.sockets[0].getsockname()[1]
         args = ["connect", "--brain", f"ws://127.0.0.1:{port}{self.path}",
-                "--fps", "10", "--mode", self.mode, "--interrupt-on-input", "no",
+                "--fps", "30", "--mode", self.mode, "--interrupt-on-input", "no",
                 "--capture", "screen", "--full-display"]
         if not self.dry_run:
             args.append("--overlay")
@@ -141,6 +142,8 @@ class Desktop(Screen):
         await self.latest(after_seq=after_seq)
         await self._send("desktop.observe")
         state = await asyncio.wait_for(self.observations.get(), 2)
+        window = state.pop("keyboard_window", None)
+        self.keyboard_window = base64.b64decode(window, validate=True) if window else None
         fields = ("keyboard_target", "target_visibility", "frontmost_app", "visible_apps")
         return self.current, {key: state.get(key) for key in fields} if state else None
 

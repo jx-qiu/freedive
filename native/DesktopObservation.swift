@@ -1,24 +1,67 @@
 import AppKit
 import FreefallCore
+import ScreenCaptureKit
 
-/// Only app names and visibility leave the native client. The agent routes keys
-/// to a process independently of the user's frontmost app.
+/// The agent routes keys independently of the user's frontmost app.
 struct DesktopObservation: Encodable {
     let keyboard_target: String?
     let frontmost_app: String?
     let target_visibility: String?
     let visible_apps: [String]?
 
-    static func read(display: DisplayGeometry, keyboardPID: pid_t?) -> Self {
+    var keyboard_window: Data?
+
+    static func read(display: DisplayGeometry, keyboardPID: pid_t?, focus: CGRect?) async -> Self {
         let target = keyboardPID.flatMap { NSRunningApplication(processIdentifier: $0) }
         let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
                                                  kCGNullWindowID) as? [[String: Any]]
-        return Self(display: CGRect(x: display.x, y: display.y, width: display.widthPt, height: display.heightPt),
-                    windows: windows, frontmost: Apps.frontmost?.localizedName,
-                    keyboard: target.flatMap { app in
-                        guard !app.isTerminated, let name = app.localizedName ?? app.bundleIdentifier else { return nil }
-                        return (app.processIdentifier, name, app.isHidden)
-                    })
+        var state = Self(display: CGRect(x: display.x, y: display.y, width: display.widthPt, height: display.heightPt),
+                         windows: windows, frontmost: Apps.frontmost?.localizedName,
+                         keyboard: target.flatMap { app in
+                             guard !app.isTerminated, let name = app.localizedName ?? app.bundleIdentifier else { return nil }
+                             return (app.processIdentifier, name, app.isHidden)
+                         })
+        if let pid = keyboardPID, state.keyboard_target != nil, state.target_visibility != "hidden",
+           let id = windowID(windows ?? [], pid: pid, focus: focus) {
+            state.keyboard_window = try? await snapshot(pid: pid, id: id)
+        }
+        return state
+    }
+
+    /// Match Accessibility focus in global points. Without AX, use WindowServer's
+    /// front-to-back order within the target app, including covered windows.
+    static func windowID(_ windows: [[String: Any]], pid: pid_t, focus: CGRect?) -> CGWindowID? {
+        for window in windows {
+            guard window[kCGWindowLayer as String] as? Int == 0,
+                  window[kCGWindowOwnerPID as String] as? pid_t == pid,
+                  (window[kCGWindowAlpha as String] as? CGFloat ?? 1) > 0,
+                  let id = window[kCGWindowNumber as String] as? CGWindowID else { continue }
+            if let focus {
+                guard let bounds = window[kCGWindowBounds as String] as? NSDictionary,
+                      let rect = CGRect(dictionaryRepresentation: bounds),
+                      focus.insetBy(dx: -2, dy: -2).contains(rect),
+                      rect.insetBy(dx: -2, dy: -2).contains(focus) else { continue }
+            }
+            return id
+        }
+        return nil
+    }
+
+    private static func snapshot(pid: pid_t, id: CGWindowID) async throws -> Data? {
+        let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+        guard let window = content.windows.first(where: {
+            $0.windowID == id && $0.owningApplication?.processID == pid
+        }), !window.frame.isEmpty else { return nil }
+        let filter = SCContentFilter(desktopIndependentWindow: window)
+        let cfg = SCStreamConfiguration()
+        let (width, height) = Mapping.frameSize(widthPt: window.frame.width, heightPt: window.frame.height,
+                                                scale: Double(filter.pointPixelScale), maxEdge: 1280)
+        cfg.width = width
+        cfg.height = height
+        cfg.showsCursor = false
+        cfg.ignoreShadowsSingleWindow = true
+        let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
+        return NSBitmapImageRep(cgImage: image).representation(using: .jpeg, properties: [.compressionFactor: 0.9])
     }
 
     init(display: CGRect, windows: [[String: Any]]?, frontmost: String?,

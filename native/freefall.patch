@@ -8,33 +8,40 @@ index ee8b0be..45d2fd3 100644
 +        cfg.showsCursor = false
          cfg.queueDepth = 3
 diff --git a/app/Sources/FreefallClient/ClientSession.swift b/app/Sources/FreefallClient/ClientSession.swift
-index c7ebd87..f121cff 100644
+index c7ebd87..341617d 100644
 --- a/app/Sources/FreefallClient/ClientSession.swift
 +++ b/app/Sources/FreefallClient/ClientSession.swift
-@@ -659,2 +659,8 @@ public final class ClientSession {
+@@ -659,2 +659,14 @@ public final class ClientSession {
          switch env.type {
 +        case "desktop.observe":
 +            guard config.captureEnabled, config.captureMode == .screen, !busy, let display = latest?.display else {
 +                send("desktop.observation", [String: String]())
 +                return
 +            }
-+            send("desktop.observation", DesktopObservation.read(display: display, keyboardPID: executor.targetPID(at: nil)))
++            let pid = executor.targetPID(at: nil)
++            Task { @MainActor in
++                let focus = pid.flatMap { AXNode.application(pid: $0).node(kAXFocusedWindowAttribute) }
++                self.executor.observedWindow = focus
++                let state = await DesktopObservation.read(display: display, keyboardPID: pid, focus: focus?.frame)
++                self.send("desktop.observation", state)
++            }
          case EventType.sessionCreated:
 diff --git a/app/Sources/FreefallClient/Executor.swift b/app/Sources/FreefallClient/Executor.swift
-index 97aafea..791971f 100644
+index 97aafea..b6f5dee 100644
 --- a/app/Sources/FreefallClient/Executor.swift
 +++ b/app/Sources/FreefallClient/Executor.swift
-@@ -69,4 +69,8 @@ public final class Executor {
+@@ -69,4 +69,9 @@ public final class Executor {
      let ownPID = ProcessInfo.processInfo.processIdentifier
 -    /// Where the last pid-targeted command went (keyboard follows the last click).
 +    /// Used for releasing held events. Hover and scroll do not change keyboard focus.
      public private(set) var lastPID: pid_t?
 +    private var keyboardPID: pid_t?
++    var observedWindow: AXNode?
 +    lazy var windowPID: (CGPoint) -> pid_t? = { [ownPID] point in
 +        Apps.pidAt(point, excluding: [ownPID])
 +    }
      /// Background mode tries AX before events. Off = always CGEventPostToPid.
-@@ -173,6 +177,4 @@ public final class Executor {
+@@ -173,6 +178,4 @@ public final class Executor {
          }
 -        if let p = point, let pid = Apps.pidAt(p, excluding: [ownPID]) { return pid }
 -        if let last = lastPID { return last }
@@ -43,16 +50,17 @@ index 97aafea..791971f 100644
 +        if let p = point { return windowPID(p) }
 +        return keyboardPID
      }
-@@ -191,3 +193,7 @@ public final class Executor {
+@@ -191,3 +194,8 @@ public final class Executor {
          }
 -        if case .open(let name) = cmd { return open(name) }
 +        if case .open(let name) = cmd {
 +            keyboardPID = nil
++            observedWindow = nil
 +            lastFocused = nil
 +            return open(name)
 +        }
          // The picture travels with the wire command; the session calls copyPicture.
-@@ -240,3 +246,11 @@ public final class Executor {
+@@ -240,3 +248,14 @@ public final class Executor {
          case .background:
 -            return background(cmd, planned: planned, planHeld: planHeld, cursor: cursor, selection: selection)
 +            let focuses: Bool
@@ -60,21 +68,40 @@ index 97aafea..791971f 100644
 +            case .click, .double: focuses = true
 +            default: focuses = false
 +            }
-+            if focuses { lastFocused = nil }
++            if focuses {
++                observedWindow = nil
++                lastFocused = nil
++            }
 +            let result = background(cmd, planned: planned, planHeld: planHeld, cursor: cursor, selection: selection)
 +            if focuses { keyboardPID = result.ok ? lastPID : nil }
 +            return result
          }
-@@ -668,3 +682,4 @@ public final class Executor {
+@@ -289,2 +308,6 @@ public final class Executor {
+         guard let pid = targetPID(at: cursor) else { return fail("no_target_app") }
++        if cursor == nil, let observedWindow {
++            guard let current = AXNode.application(pid: pid).node(kAXFocusedWindowAttribute),
++                  CFEqual(current.element, observedWindow.element) else { return fail("stale_keyboard_window") }
++        }
+         if !held.isEmpty && lastPID != pid {
+@@ -658,3 +681,2 @@ public final class Executor {
+         }
+-        let t = clock.now()
+         if let err = performOpen(target, mode == .drive) { return fail(err) }
+@@ -668,3 +690,4 @@ public final class Executor {
              case .app(let path):
 -                if let pid = runningPID(path) { lastPID = pid }
 +                lastPID = runningPID(path)
 +                keyboardPID = lastPID
              case .link(let url, let browser):
-@@ -672,2 +687,3 @@ public final class Executor {
+@@ -672,2 +695,3 @@ public final class Executor {
                  lastPID = (browser ?? defaultHandler(url)).flatMap { runningPID($0.path) }
 +                keyboardPID = lastPID
              case .folder: break
+@@ -680,3 +704,3 @@ public final class Executor {
+         }
+-        return ExecOutcome(ok: true, via: "workspace", postedAt: t, observed: observed)
++        return ExecOutcome(ok: true, via: "workspace", postedAt: clock.now(), observed: observed)
+     }
 diff --git a/app/Sources/freefall-client/Connect.swift b/app/Sources/freefall-client/Connect.swift
 index 1c276d6..4a92cd3 100644
 --- a/app/Sources/freefall-client/Connect.swift

@@ -108,6 +108,10 @@ private final class Directory: NSView {
             } else { return "Click missed both the search field and button" }
             return nil
         }
+        if line == "press enter", field.currentEditor() != nil {
+            field.sendAction(field.action, to: field.target)
+            return nil
+        }
         guard line.hasPrefix("type "),
               let text = try? JSONDecoder().decode(String.self, from: Data(line.dropFirst(5).utf8))
         else { return "Unsupported fixture action" }

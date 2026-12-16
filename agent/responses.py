@@ -8,12 +8,24 @@ from contextlib import aclosing, suppress
 import ipaddress
 import json
 import math
-import os
+import ssl
 from urllib.parse import SplitResult, urlsplit
+
+import httpx
+import truststore
+
+from .actions import BATCH_PATTERN
 
 
 class ResponseError(RuntimeError):
     """A request failed. Messages are safe to display without logging provider data."""
+
+
+def is_loopback(host: str) -> bool:
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return host.rstrip(".").lower() == "localhost"
 
 
 def _endpoint(base: str) -> SplitResult:
@@ -27,13 +39,8 @@ def _endpoint(base: str) -> SplitResult:
         host.encode("idna").decode("idna")  # urlsplit accepts malformed punycode.
     except ValueError:
         raise ResponseError("Invalid Responses URL") from None
-    if url.scheme != "https":
-        try:
-            local = ipaddress.ip_address(host).is_loopback
-        except ValueError:
-            local = host.rstrip(".") == "localhost"
-        if url.scheme != "http" or not local:
-            raise ResponseError("Responses requires HTTPS except on loopback")
+    if url.scheme != "https" and (url.scheme != "http" or not is_loopback(host)):
+        raise ResponseError("Responses requires HTTPS except on loopback")
     if not url.path.endswith("/responses"):
         url = url._replace(path=url.path + "/responses")
     return url
@@ -56,47 +63,12 @@ def _usage(result: dict) -> dict:
     return counts
 
 
-async def _curl_lines(url, key, body):
-    """Use the system TLS stack. Pass the header by pipe, never argv or disk."""
-    read_fd, write_fd = os.pipe()
-    try:
-        with os.fdopen(write_fd, "wb") as pipe:
-            pipe.write(f"Authorization: Bearer {key}\n".encode())
-        proc = await asyncio.create_subprocess_exec(
-            "/usr/bin/curl", "-q", "--silent", "--globoff", "--no-buffer", "--noproxy", "*",
-            "--include", "--header", f"@/dev/fd/{read_fd}",
-            "--header", "Content-Type: application/json", "--header", "Accept: text/event-stream",
-            "--header", "Expect:", "--data-binary", "@-", url,
-            pass_fds=(read_fd,), env={}, stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE, limit=8 << 20,
-        )
-    finally:
-        os.close(read_fd)
-    try:
-        proc.stdin.write(json.dumps(body).encode())
-        await proc.stdin.drain()
-        proc.stdin.close()
-        status = (await proc.stdout.readline()).split()
-        if not status:
-            raise ResponseError(f"System curl failed (exit {await proc.wait()})")
-        if len(status) < 2 or not status[1].isdigit():
-            raise ResponseError("Invalid HTTP status")
-        code = int(status[1])
-        if not 200 <= code < 300:
-            raise ResponseError(f"Responses returned HTTP {code}")
-        while (await proc.stdout.readline()).strip():
-            pass
-        async for line in proc.stdout:
-            yield line.decode("utf-8").rstrip("\r\n")
-    finally:
-        if proc.returncode is None:
-            with suppress(ProcessLookupError):
-                proc.kill()
-        await proc.communicate()
-
-
-async def _events(source) -> AsyncIterator[dict]:
-    async with aclosing(source):
+async def _events(client: httpx.AsyncClient, url: str, body: dict) -> AsyncIterator[dict]:
+    async with client.stream("POST", url, json=body) as response:
+        client.cookies.clear()
+        if not response.is_success:
+            raise ResponseError(f"Responses returned HTTP {response.status_code}")
+        source = response.aiter_lines()
         data = []
         event_type = ""
         async for line in source:
@@ -124,6 +96,13 @@ async def _events(source) -> AsyncIterator[dict]:
             if not isinstance(kind, str) or not kind:
                 raise ResponseError("Missing Responses event type")
             event_type = ""
+            if kind == "response.completed":
+                # Consume the optional [DONE] and HTTP terminator to reuse this connection.
+                # Completion still stands if a gateway leaves the event stream open.
+                with suppress(TimeoutError, httpx.TransportError):
+                    async with asyncio.timeout(0.25):
+                        async for _ in source:
+                            pass
             yield event
         raise ResponseError("Stream ended before response.completed")
 
@@ -168,20 +147,46 @@ def _final_text(value) -> str:
 
 
 class Responses:
-    def __init__(self, base_url: str, model: str, api_key: str, timeout: float = 90.0, *,
+    def __init__(self, base_url: str, model: str, api_key: str | None = None, timeout: float = 90.0, *,
                  reasoning: str = "none"):
         self.url = _endpoint(base_url)
         self.model = model.strip()
         self.reasoning = reasoning
         if not self.model:
             raise ResponseError("Missing Responses model")
-        if not api_key or len(api_key) > 4096 or not all("!" <= c <= "~" for c in api_key):
-            raise ResponseError("Missing or invalid Responses API key")
+        headers = {"Accept": "text/event-stream"}
+        if api_key:
+            if len(api_key) > 4096 or not all("!" <= c <= "~" for c in api_key):
+                raise ResponseError("Invalid Responses API key")
+            headers["Authorization"] = f"Bearer {api_key}"
         if not math.isfinite(timeout) or timeout <= 0:
             raise ResponseError("Timeout must be finite and positive")
         self.timeout = timeout
-        self._key = api_key
+        self._http = httpx.AsyncClient(
+            headers=headers,
+            verify=truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT),
+            trust_env=False, follow_redirects=False, timeout=None,
+            limits=httpx.Limits(max_keepalive_connections=1, keepalive_expiry=60),
+        )
         self.usage: dict = {}
+        self.vllm = False
+
+    async def detect_vllm(self):
+        """Only enable server-specific options for a locally advertised vLLM model."""
+        if not is_loopback(self.url.hostname):
+            return
+        try:
+            result = await self._http.get(self.url.geturl().removesuffix("/responses") + "/models",
+                                          headers={"Accept": "application/json"}, timeout=2)
+            self._http.cookies.clear()
+            if result.is_success:
+                self.vllm = any(isinstance(m, dict) and m.get("id") == self.model and m.get("owned_by") == "vllm"
+                                for m in result.json()["data"])
+        except (httpx.HTTPError, ValueError, KeyError, TypeError):
+            pass
+
+    async def aclose(self):
+        await self._http.aclose()
 
     async def stream(
         self, system: str, prompt: str, images: tuple[bytes, ...] = (), max_output_tokens: int = 512
@@ -192,10 +197,11 @@ class Responses:
         streamed = False
         final_parts = []
         final_items = []
-        content = [{"type": "input_text", "text": prompt}]
+        content = []
         for jpeg in images:
             encoded = base64.b64encode(jpeg).decode("ascii")
             content.append({"type": "input_image", "image_url": f"data:image/jpeg;base64,{encoded}"})
+        content.append({"type": "input_text", "text": prompt})
         body = {
             "model": self.model,
             "reasoning": {"effort": self.reasoning},
@@ -205,10 +211,12 @@ class Responses:
             "store": False,
             "stream": True,
         }
+        if self.vllm and images:
+            # The controller expects text actions. Summaries remain free-form.
+            body.update(tool_choice="none", temperature=0, structured_outputs={"regex": BATCH_PATTERN})
         deadline = asyncio.get_running_loop().time() + self.timeout
         try:
-            source = _curl_lines(self.url.geturl(), self._key, body)
-            async with aclosing(_events(source)) as events:
+            async with aclosing(_events(self._http, self.url.geturl(), body)) as events:
                 while True:
                     # Limit even a stream of keepalives. Never cancel the consumer at yield.
                     async with asyncio.timeout_at(deadline):
@@ -263,5 +271,5 @@ class Responses:
                             raise ResponseError("Responses provider reported an error")
         except TimeoutError:
             raise ResponseError("Responses request timed out") from None
-        except OSError:
+        except (httpx.HTTPError, httpx.InvalidURL, OSError):
             raise ResponseError("Responses transport failed") from None

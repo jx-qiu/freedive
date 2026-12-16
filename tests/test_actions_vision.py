@@ -2,6 +2,7 @@
 
 import unittest
 import weakref
+from unittest.mock import patch
 from io import BytesIO
 from math import ceil
 
@@ -41,14 +42,14 @@ class CommandTests(unittest.TestCase):
             'open "TextEdit"', 'open "Google Chrome"', 'open "微信"',
             "press cmd+l", "press cmd+s", "press cmd+shift+t",
             "press cmd+f", "press cmd+n", "press cmd+t", "press enter", "press escape",
-            "press tab", "press shift+tab",
+            "press tab", "press shift+tab", "press ctrl+o", "press ctrl+x", "press ctrl+c", "press cmd+shift+g",
         ):
             with self.subTest(line=line):
                 cmd = parse(line, self.view)
                 self.assertTrue(cmd.ends_turn)
                 self.assertIsNone(cmd.point)
                 self.assertEqual(native_line(cmd), line)
-        for line in ("click 5 6", "double 5 6"):
+        for line in ("click 5 6", "double 5 6", "scroll 5 6 0 20"):
             self.assertTrue(parse(line, self.view).ends_turn)
 
     def test_editing_preserves_focus(self):
@@ -176,6 +177,38 @@ class VisionTests(unittest.TestCase):
         self.assertTrue(before.changed(screen.current, (450, 200)))
         screen.push(6, jpeg((511, 256)))
         self.assertTrue(before.changed(screen.current))
+
+    def test_identical_heartbeat_keeps_fresh_timing_and_reuses_views(self):
+        screen = Screen()
+        data = jpeg((1440, 880))
+        screen.push(1, data, captured=1.0)
+        first = screen.current
+        normal = View(first, 768)
+        region = (40, 40, 140, 130)
+        detail = View(first, 2048, region)
+        screen.posted_at = 1.5
+        self.assertFalse(screen.after_action(first))
+        with patch.object(Image, "open", side_effect=AssertionError("decoded twice")):
+            screen.push(2, bytes(bytearray(data)), captured=2.0)
+        second = screen.current
+        self.assertIsNot(first, second)
+        self.assertEqual((first.seq, first.captured), (1, 1.0))
+        self.assertEqual((second.seq, second.captured), (2, 2.0))
+        self.assertTrue(screen.after_action(second))
+        self.assertIs(View(second, 768).jpeg, normal.jpeg)
+        self.assertIs(View(second, 2048, region).jpeg, detail.jpeg)
+        self.assertIs(View(second, 2048).jpeg, first.source)
+        self.assertIsNot(View(second, 2048, (0, 0, 100, 90)).jpeg, detail.jpeg)
+        self.assertEqual(len(second.views), 2)
+
+    def test_tiny_change_invalidates_cached_jpeg_even_if_thumbnail_is_similar(self):
+        screen = Screen()
+        screen.push(1, jpeg((1440, 880)))
+        first = screen.current
+        old = View(first, 768)
+        screen.push(2, jpeg((1440, 880), patch=(10, 10, 25, 25)))
+        self.assertFalse(first.changed(screen.current))
+        self.assertNotEqual(old.jpeg, View(screen.current, 768).jpeg)
 
     def test_non_jpeg_frames_are_refused(self):
         screen = Screen()

@@ -1,6 +1,7 @@
 """Operate the full Mac display with one or more text instructions."""
 import argparse
 import asyncio
+from contextlib import aclosing
 import json
 import os
 import secrets
@@ -18,7 +19,7 @@ def options(argv=None):
                         help="Responses API root including /v1, or full endpoint")
     parser.add_argument("--model", default=os.environ.get("SKYDIVE_MODEL"))
     parser.add_argument("--api-key-env", default=os.getenv("SKYDIVE_API_KEY_ENV") or "SKYDIVE_API_KEY",
-                        help="name of the environment variable holding the key (default SKYDIVE_API_KEY)")
+                        help="environment variable for the optional API key (default SKYDIVE_API_KEY)")
     parser.add_argument("--reasoning", choices=("none", "adaptive"), default=os.getenv("SKYDIVE_REASONING") or "none",
                         help="use adaptive only if the endpoint supports native adaptive effort")
     parser.add_argument("--execute", action="store_true", help="act in background apps with a separate cursor")
@@ -116,26 +117,27 @@ async def session(args, model, state, reader=None, log=print):
 
 async def main(args):
     key = os.environ.get(args.api_key_env)
-    if not key:
-        raise ValueError(f"Export {args.api_key_env} before starting the agent")
     interactive = sys.stdin.isatty()
     if not interactive and not args.task:
         raise ValueError("Supply --task when running without a terminal")
     os.umask(0o077)
     state = ROOT / ".state"
     state.mkdir(exist_ok=True)
-    model = Responses(args.base_url, args.model, key, reasoning=args.reasoning)
-    mode = "Background control" if args.execute else "Preview only"
-    print(f"{mode} · full display sent to {model.url.hostname} · {args.model!r} · reasoning {args.reasoning}", flush=True)
-    if not interactive:
-        return await session(args, model, state)
-    reader = asyncio.StreamReader()
-    transport, _ = await asyncio.get_running_loop().connect_read_pipe(
-        lambda: asyncio.StreamReaderProtocol(reader), sys.stdin)
-    try:
-        await session(args, model, state, reader)
-    finally:
-        transport.close()
+    async with aclosing(Responses(args.base_url, args.model, key, reasoning=args.reasoning)) as model:
+        await model.detect_vllm()
+        mode = "Background control" if args.execute else "Preview only"
+        print(f"{mode} · full display and targeted window (even if covered) sent to {model.url.hostname}"
+              f" · {args.model!r} · reasoning {args.reasoning}"
+              + (" · vLLM action grammar" if model.vllm else ""), flush=True)
+        if not interactive:
+            return await session(args, model, state)
+        reader = asyncio.StreamReader()
+        transport, _ = await asyncio.get_running_loop().connect_read_pipe(
+            lambda: asyncio.StreamReaderProtocol(reader), sys.stdin)
+        try:
+            await session(args, model, state, reader)
+        finally:
+            transport.close()
 
 
 if __name__ == "__main__":

@@ -1,7 +1,7 @@
 """Keep the latest display frame and map model coordinates to desktop pixels."""
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from io import BytesIO
 from math import ceil
 from time import monotonic
@@ -32,13 +32,16 @@ class Frame:
     thumbnail: Image.Image
     captured: float | None  # Native session clock shared with command results.
     local_time: float  # Local receipt time minus native encoding time.
+    source: bytes = field(repr=False)
+    # Keep only the normal view and the most recent inspection for this image.
+    views: dict[str, tuple[tuple[int, ...], bytes]] = field(default_factory=dict, repr=False)
 
     @property
     def age_ms(self) -> int:
         return round((monotonic() - self.local_time) * 1000)
 
     def changed(self, newer: "Frame", point: tuple[int, int] | None = None) -> bool:
-        if self.seq == newer.seq:
+        if self.seq == newer.seq or self.pixels is newer.pixels:
             return False
         if self.pixels.size != newer.pixels.size:
             return True
@@ -58,6 +61,7 @@ class Frame:
 class Screen:
     def __init__(self):
         self.current: Frame | None = None
+        self.keyboard_window: bytes | None = None
         self.updated = asyncio.Event()
         self.stopped = asyncio.Event()
         self.reason = "User interrupted"
@@ -74,12 +78,17 @@ class Screen:
         if self.current and seq <= self.current.seq:
             return
         local_time = monotonic() - encoding_s
+        if self.current and jpeg == self.current.source:
+            # An identical heartbeat still satisfies a post-action capture barrier.
+            self.current = replace(self.current, seq=seq, captured=captured, local_time=local_time)
+            self.updated.set()
+            return
         with Image.open(BytesIO(jpeg)) as image:
             if image.format != "JPEG" or image.width * image.height > 16_000_000:
                 raise ValueError("Bad source frame")
             rgb = image.convert("RGB")
         thumb = rgb.resize((128, 80), Image.Resampling.BILINEAR).convert("L")
-        self.current = Frame(seq, rgb, thumb, captured, local_time)
+        self.current = Frame(seq, rgb, thumb, captured, local_time, jpeg)
         self.updated.set()
 
     async def act(self, command, observed: Frame):
@@ -118,13 +127,26 @@ class View:
         self.frame = frame
         self.box = box or (0, 0, *frame.pixels.size)
         self.is_crop = self.box != (0, 0, *frame.pixels.size)
-        src = frame.pixels.crop(box) if box else frame.pixels
-        self.size = fit(*src.size, budget)
+        l, t, r, b = self.box
+        self.size = fit(r - l, b - t, budget)
+        if not self.is_crop and self.size == frame.pixels.size:
+            self.jpeg = frame.source
+            return
+        slot = "inspection" if box else "full"
+        key = (*self.box, *self.size)
+        cached = frame.views.get(slot)
+        if cached and cached[0] == key:
+            self.jpeg = cached[1]
+            return
+        src = frame.pixels
+        if self.is_crop:
+            src = src.crop(self.box)
         if self.size != src.size:
             src = src.resize(self.size, Image.Resampling.LANCZOS)
         buf = BytesIO()
         src.save(buf, format="JPEG", quality=90)
         self.jpeg = buf.getvalue()
+        frame.views[slot] = key, self.jpeg
 
     def point(self, x: int, y: int):
         w, h = self.size

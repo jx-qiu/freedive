@@ -1,9 +1,12 @@
-"""Exercise the production curl transport with a local streaming endpoint."""
+"""Exercise the pooled HTTP transport with a local streaming endpoint."""
 import asyncio
 from contextlib import aclosing
 import json
+import re
 import unittest
 from unittest.mock import patch
+
+import httpx
 
 from agent.responses import ResponseError, Responses
 
@@ -27,24 +30,40 @@ async def read(client, *args, **kwargs):
 
 
 class ResponsesTests(unittest.IsolatedAsyncioTestCase):
-    async def endpoint(self, *, stall=False, **options):
+    async def endpoint(self, *, stall=False, keep_alive=False, key=KEY, **options):
+        self.connections = 0
         self.requests = []
         self.payload = DELTA + DONE
         self.status = 200
         self.disconnected = asyncio.Event()
 
         async def respond(reader, writer):
+            self.connections += 1
             try:
-                headers = (await reader.readuntil(b"\r\n\r\n")).decode().splitlines()
-                size = next(int(h.split(":")[1]) for h in headers if h.lower().startswith("content-length:"))
-                self.requests.append((headers, json.loads(await reader.readexactly(size))))
-                writer.write(f"HTTP/1.1 {self.status} Test\r\nContent-Type: text/event-stream\r\n".encode())
-                if self.status == 307:
-                    writer.write(b"Location: /unexpected\r\n")
-                writer.write(b"\r\n" + (DELTA if stall else self.payload).encode())
-                await writer.drain()
-                if stall:
-                    await reader.read()
+                while True:
+                    try:
+                        headers = (await reader.readuntil(b"\r\n\r\n")).decode().splitlines()
+                    except asyncio.IncompleteReadError:
+                        return
+                    size = next(int(h.split(":")[1]) for h in headers if h.lower().startswith("content-length:"))
+                    self.requests.append((headers, json.loads(await reader.readexactly(size))))
+                    writer.write(f"HTTP/1.1 {self.status} Test\r\nContent-Type: text/event-stream\r\n".encode())
+                    if self.status == 307:
+                        writer.write(b"Location: /unexpected\r\n")
+                    if keep_alive:
+                        writer.write(b"Transfer-Encoding: chunked\r\nSet-Cookie: id=abc; Path=/\r\n\r\n")
+                        for chunk in (self.payload.encode(), b"data: [DONE]\n\n"):
+                            writer.write(f"{len(chunk):x}\r\n".encode() + chunk + b"\r\n")
+                            await writer.drain()
+                            await asyncio.sleep(0)
+                        writer.write(b"0\r\n\r\n")
+                        await writer.drain()
+                    else:
+                        writer.write(b"\r\n" + (DELTA if stall else self.payload).encode())
+                        await writer.drain()
+                        if stall:
+                            await reader.read()
+                        return
             finally:
                 writer.close()
                 await writer.wait_closed()
@@ -52,7 +71,57 @@ class ResponsesTests(unittest.IsolatedAsyncioTestCase):
 
         server = await self.enterAsyncContext(await asyncio.start_server(respond, "127.0.0.1", 0))
         port = server.sockets[0].getsockname()[1]
-        return Responses(f"http://127.0.0.1:{port}/v1", "test-model", KEY, **options)
+        client = Responses(f"http://127.0.0.1:{port}/v1", "test-model", key, **options)
+        self.addAsyncCleanup(client.aclose)
+        return client
+
+    async def test_keyless_local_vllm_constrains_visual_batches_only(self):
+        client = await self.endpoint(key=None)
+        models = httpx.Response(200, json={"data": [{"id": "test-model", "owned_by": "vllm"}]})
+        with patch.object(client._http, "get", return_value=models) as get:
+            await client.detect_vllm()
+            self.assertTrue(get.await_args.args[0].endswith("/v1/models"))
+        await read(client, (b"screen", b"window"))
+        await read(client)
+        (headers, action), (_, summary) = self.requests
+        self.assertFalse(any(h.lower().startswith("authorization:") for h in headers))
+        self.assertEqual(action["tool_choice"], "none")
+        grammar = re.compile(action["structured_outputs"]["regex"])
+        for batch in ('open "Calendar"', 'press cmd+n', 'press cmd+a\ntype "Maya"\npress enter',
+                      'type "A"\nclick 10 25', 'move 3 4\n' * 5 + 'scroll 3 4 0 20',
+                      r'type "A \"quote\""', 'done "verified"', 'stop "need input"'):
+            self.assertIsNotNone(grammar.fullmatch(batch), batch)
+        for batch in ('open "Calendar"\npress cmd+n', 'click 4 5\ntype "x"', 'press enter\npress cmd+a',
+                      'scroll 4 5 0 20\nclick 4 5', 'read "x"\npress enter', 'type "x"\ndone "ok"',
+                      'note "x"\nstop "blocked"', 'move 3 4\n' * 6 + 'press enter',
+                      'wait 20\ntype "x"', 'done "ok"\npress escape', "press cmd+q",
+                      "Here's my plan", 'type "x" press enter'):
+            self.assertIsNone(grammar.fullmatch(batch), batch)
+        self.assertNotIn("structured_outputs", summary)
+        self.assertNotIn("tool_choice", summary)
+
+    async def test_no_vendor_extensions_without_matching_vllm_model(self):
+        client = await self.endpoint()
+        for result in (httpx.Response(404), httpx.Response(200, json={"data": [
+                {"id": "other", "owned_by": "vllm"}, {"id": "test-model", "owned_by": "gateway"}]})):
+            with patch.object(client._http, "get", return_value=result):
+                await client.detect_vllm()
+            await read(client, (b"image",))
+            self.assertNotIn("structured_outputs", self.requests[-1][1])
+        async with aclosing(Responses(BASE, "model", KEY)) as remote:
+            with patch.object(remote._http, "get") as get:
+                await remote.detect_vllm()
+                get.assert_not_awaited()
+
+    async def test_reuses_connection_across_turns_and_releases_it(self):
+        client = await self.endpoint(keep_alive=True)
+        for images in ((b"screen",), (), (b"next screen",)):
+            self.assertEqual(await read(client, images), ["ok"])
+        self.assertEqual(self.connections, 1)
+        self.assertEqual(len(self.requests), 3)
+        self.assertFalse(any(h.lower().startswith("cookie:") for headers, _ in self.requests for h in headers))
+        await client.aclose()
+        await asyncio.wait_for(self.disconnected.wait(), 2)
 
     async def test_multimodal_request_and_stream(self):
         client = await self.endpoint()
@@ -75,9 +144,9 @@ class ResponsesTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(body["instructions"], "rules")
         self.assertEqual(body["max_output_tokens"], 64)
         self.assertEqual(body["input"], [{"role": "user", "content": [
-            {"type": "input_text", "text": "input"},
             {"type": "input_image", "image_url": "data:image/jpeg;base64,/9j/"},
             {"type": "input_image", "image_url": "data:image/jpeg;base64,Y3JvcA=="},
+            {"type": "input_text", "text": "input"},
         ]}])
 
     async def test_native_adaptive_effort_for_images_and_text(self):
@@ -115,7 +184,7 @@ class ResponsesTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(url=url), self.assertRaises(ResponseError) as caught:
                 Responses(url, "model", KEY)
             self.assertNotIn(KEY, str(caught.exception))
-        for key in ("", KEY + "\r\nHeader: bad"):
+        for key in (" ", KEY + "\r\nHeader: bad"):
             with self.assertRaises(ResponseError):
                 Responses(BASE, "model", key)
         for timeout in (0, -1, float("inf"), float("nan")):
@@ -224,13 +293,12 @@ class ResponsesTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(KEY, str(caught.exception))
 
     async def test_transport_errors_are_sanitized(self):
-        with patch("asyncio.create_subprocess_exec", side_effect=OSError(KEY)) as launch:
-            with self.assertRaisesRegex(ResponseError, "transport failed") as caught:
-                await read(Responses(BASE, "model", KEY))
+        async with aclosing(Responses(BASE, "model", KEY)) as client:
+            self.assertFalse(client._http.trust_env)
+            with patch("httpx.AsyncClient.send", side_effect=httpx.ConnectError(KEY)):
+                with self.assertRaisesRegex(ResponseError, "transport failed") as caught:
+                    await read(client)
         self.assertNotIn(KEY, str(caught.exception))
-        self.assertNotIn(KEY, repr(launch.call_args))
-        self.assertEqual(launch.call_args.kwargs["env"], {})
-        self.assertIn("--noproxy", launch.call_args.args)
 
     async def test_timeout_closes_stream(self):
         client = await self.endpoint(stall=True, timeout=0.5)

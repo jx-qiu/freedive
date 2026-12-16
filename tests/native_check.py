@@ -33,7 +33,9 @@ async def main():
                      'open "Safari"', "press cmd+l", "click 40 70", "double 40 70",
                      'type "Test"', "press enter", "scroll 50 50 0 -100",
                      'open "TextEdit"', "press cmd+shift+t", 'type "print(\'Hello\')"', "press cmd+s",
-                     'open "Terminal"', 'type "python3 hello.py"', "press enter")
+                     "press cmd+shift+g", 'open "Terminal"', "press cmd+n", 'type "nano hello.py"', "press enter",
+                     'type "print(\'Hello\')"', "press ctrl+o", "press enter", "press ctrl+x", "press ctrl+c",
+                     'type "python3 -m py_compile hello.py && python3 hello.py"', "press enter")
             if demo:
                 print("Move your mouse while the agent cursor visits four points. No clicks are posted.",
                       flush=True)

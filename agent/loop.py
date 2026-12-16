@@ -4,7 +4,7 @@ from contextlib import aclosing, contextmanager
 import json
 from time import monotonic
 
-from .actions import OUTPUT_RULES, PHYSICAL, SYSTEM, parse
+from .actions import MAX_ACTIONS, OUTPUT_RULES, PHYSICAL, SYSTEM, parse
 from .vision import View
 
 DEFAULT_TURNS = 1000
@@ -132,14 +132,19 @@ class Agent:
         zone = "second image (detail)" if view.is_crop else "full screen"
         age_ms = frame.age_ms
         state = json.dumps(desktop, ensure_ascii=False, separators=(",", ":"))
+        images = (View(frame, 768).jpeg, view.jpeg) if view.is_crop else (view.jpeg,)
+        extra = ""
+        if not box and self.screen.keyboard_window:
+            images += (self.screen.keyboard_window,)
+            extra = ("Image 2 shows the active keyboard window. It receives type and press directly "
+                     "regardless of visibility in image 1. Use image 1 for pointer coordinates.\n")
         prompt = (f"{self.memory.context()}\nDesktop state {state}\nTurn {turn}/{self.max_turns}. "
                   f"Frame age at request ~{age_ms} ms. "
                   f"Current {zone} is {width}x{height}. Use pixel coordinates "
-                  f"x=0..{width - 1}, y=0..{height - 1} in THIS image.\n{OUTPUT_RULES}")
+                  f"x=0..{width - 1}, y=0..{height - 1} in THIS image.\n{extra}{OUTPUT_RULES}")
         self.log(f"Turn {turn} · frame {frame.seq} · {width}×{height} {zone} · "
                  f"waited {wait_ms} ms · ~{age_ms} ms old")
 
-        images = (View(frame, 768).jpeg, view.jpeg) if view.is_crop else (view.jpeg,)
         with self._measure(self.metrics, turn=turn, frame=frame.seq, width=width, height=height,
                            text_bytes=len(prompt.encode()), jpeg_bytes=sum(map(len, images)),
                            images=len(images), frame_age_ms=age_ms, frame_wait_ms=wait_ms,
@@ -176,7 +181,7 @@ class Agent:
             if self.screen.stopped.is_set():
                 raise RuntimeError(self.screen.reason)
             count += 1
-            if count > 6:
+            if count > MAX_ACTIONS:
                 self._replan("Command limit reached. Observe again.")
                 break
             try:
@@ -196,6 +201,9 @@ class Agent:
                 elif verb == "done":
                     done = args[0]
                 elif verb == "stop":
+                    if count != 1:
+                        self._replan("Use stop alone on its own turn")
+                        break
                     self.memory.record("blocked", args[0])
                     raise RuntimeError(f"Model requested assistance: {args[0]!r}")
                 elif verb == "inspect":

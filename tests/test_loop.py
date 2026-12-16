@@ -86,6 +86,38 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         self.screen.dispatch.assert_not_awaited()
         self.assertEqual(len(model.requests), 1)
 
+    async def test_search_batch_uses_generic_instructions_and_checks_the_result(self):
+        self.memory.instruct("Find Maya in the directory.")
+        model = Model(["press cmd+a\nty", 'pe "Maya"\npress enter'], ['done "Maya Reed"'])
+        self.screen.dispatch.side_effect = self.refresh_after_action
+        self.assertEqual(await self.agent(model).run(), "Maya Reed")
+        self.assertEqual([call.args[0].line for call in self.screen.dispatch.await_args_list],
+                         ["press cmd+a", 'type "Maya"', "press enter"])
+        system, prompt, _ = model.requests[0]
+        for hint in ("nano", "pico", "terminal", "compile", "python", "hello world", "exactly one"):
+            self.assertNotIn(hint, (system + prompt).lower())
+        self.assertIn("acked: press enter", model.requests[1][1])
+
+    async def test_screen_change_mid_batch_skips_remaining_actions(self):
+        model = Model(['type "Maya"\n', lambda: self.screen.push(2, jpeg("black")),
+                       'press enter\n'], ['done "Rechecked"'])
+        self.assertEqual(await self.agent(model).run(), "Rechecked")
+        self.screen.dispatch.assert_awaited_once()
+        self.assertEqual(self.screen.dispatch.await_args.args[0].line, 'type "Maya"')
+        self.assertIn("Stale target", model.requests[1][1])
+        self.assertNotIn("acked: press enter", self.memory.history(5))
+
+    async def test_unconstrained_stream_respects_batch_limit_and_stop_boundary(self):
+        model = Model(['note "ok"\n' * 6 + 'click 10 20'], ['note "checking"\nstop "premature"'],
+                      ['done "finished"'])
+        self.assertEqual(await self.agent(model).run(), "finished")
+        self.screen.dispatch.assert_not_awaited()
+        history = self.memory.history(10)
+        self.assertEqual(history.count("note: ok"), 6)
+        self.assertIn("Command limit reached", history)
+        self.assertIn("Use stop alone", history)
+        self.assertNotIn("blocked:", history)
+
     async def test_editor_and_terminal_use_desktop_actions(self):
         self.memory.instruct("Write hello.py and run it in Terminal.")
         batches = [

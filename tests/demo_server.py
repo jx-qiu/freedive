@@ -17,7 +17,7 @@ class _Search:
 
     def commands(self, request):
         message, = request["input"]
-        text, *images = message["content"]
+        *images, text = message["content"]
         prompt = text["text"]
         if not images:
             return ["Query saved. Check the heading after submitting."]
