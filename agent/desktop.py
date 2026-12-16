@@ -1,4 +1,4 @@
-"""Drive the current display through the local Freefall client."""
+"""Observe a full display and send input to apps through the local Freefall client."""
 import asyncio
 from contextlib import suppress
 import json
@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import secrets
 import struct
+import sys
 from time import monotonic
 
 from websockets.asyncio.server import serve
@@ -36,12 +37,11 @@ async def _reap(proc):
 
 
 class Desktop(Screen):
-    """Single local client, command/ACK sequencing, and takeover cancellation."""
+    """Single local client with process-directed input and a separate cursor."""
     def __init__(self, execute: bool):
         super().__init__()
         self.dry_run = not execute
-        self.mode = "drive" if execute else "dry-run"
-        self.takeover = None
+        self.mode = "background" if execute else "dry-run"
         self.session = secrets.token_hex(16)
         self.path = "/v1/session/" + self.session
         self.proc = self.ws = None
@@ -52,10 +52,10 @@ class Desktop(Screen):
         self.server = await serve(self._handle, "127.0.0.1", 0, max_size=16 << 20, close_timeout=1)
         port = self.server.sockets[0].getsockname()[1]
         args = ["connect", "--brain", f"ws://127.0.0.1:{port}{self.path}",
-                "--fps", "10", "--mode", self.mode, "--interrupt-on-input", "yes",
+                "--fps", "10", "--mode", self.mode, "--interrupt-on-input", "no",
                 "--capture", "screen", "--full-display"]
         if not self.dry_run:
-            args.append("--drive-consent")
+            args.append("--overlay")
         try:
             self.proc = await _launch(CLIENT, *args, stdout=asyncio.subprocess.PIPE)
             self.logs = asyncio.create_task(self._monitor())
@@ -67,8 +67,9 @@ class Desktop(Screen):
 
     async def _monitor(self):
         async for line in self.proc.stdout:
-            if b"Drive requires Input Monitoring" in line:
-                self.stop("Drive requires Input Monitoring. Run make doctor.")
+            if b"input tap unavailable" in line and not self.dry_run:
+                print("Double Escape unavailable without Input Monitoring. Use /stop in the terminal.",
+                      file=sys.stderr)
             if b"error capture_start" in line:
                 self.stop("Screen capture failed. Check Screen Recording in make doctor.")
         self.stop("Mac client exited. Check permissions with make doctor.")
@@ -97,10 +98,10 @@ class Desktop(Screen):
             data = hello["data"]
             if (hello["type"] != "session.create" or data["mode"] != self.mode or
                     data["capture"] != "screen" or data.get("target_app") or
-                    data.get("drive_consent") != (not self.dry_run)):
+                    data.get("drive_consent")):
                 raise ValueError("Unexpected Mac client configuration")
             await self._send("session.created", session=self.session, brain="skydive-local")
-            await self._send("computer.label.updated", label="Thinking")
+            await self._send("computer.label.updated", label="Working")
             pending_frames = {}
             async for msg in ws:
                 if isinstance(msg, bytes):
@@ -118,8 +119,7 @@ class Desktop(Screen):
                         if jpeg:
                             self.push(data["seq"], jpeg)
                     case "computer.input.nack":
-                        self.takeover = data["scope"]
-                        self.stop(f"Stopped by the Mac client ({self.takeover})")
+                        self.stop("Stopped by the Mac client (" + data["scope"] + ")")
                         break
                     case "computer.command.results":
                         for ack in data["results"]:

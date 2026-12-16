@@ -1,20 +1,85 @@
+diff --git a/app/Sources/FreefallClient/Capture.swift b/app/Sources/FreefallClient/Capture.swift
+index ee8b0be..45d2fd3 100644
+--- a/app/Sources/FreefallClient/Capture.swift
++++ b/app/Sources/FreefallClient/Capture.swift
+@@ -205,3 +205,3 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
+         cfg.pixelFormat = kCVPixelFormatType_32BGRA
+-        cfg.showsCursor = true
++        cfg.showsCursor = false
+         cfg.queueDepth = 3
+diff --git a/app/Sources/FreefallClient/Executor.swift b/app/Sources/FreefallClient/Executor.swift
+index 97aafea..791971f 100644
+--- a/app/Sources/FreefallClient/Executor.swift
++++ b/app/Sources/FreefallClient/Executor.swift
+@@ -69,4 +69,8 @@ public final class Executor {
+     let ownPID = ProcessInfo.processInfo.processIdentifier
+-    /// Where the last pid-targeted command went (keyboard follows the last click).
++    /// Used for releasing held events. Hover and scroll do not change keyboard focus.
+     public private(set) var lastPID: pid_t?
++    private var keyboardPID: pid_t?
++    lazy var windowPID: (CGPoint) -> pid_t? = { [ownPID] point in
++        Apps.pidAt(point, excluding: [ownPID])
++    }
+     /// Background mode tries AX before events. Off = always CGEventPostToPid.
+@@ -173,6 +177,4 @@ public final class Executor {
+         }
+-        if let p = point, let pid = Apps.pidAt(p, excluding: [ownPID]) { return pid }
+-        if let last = lastPID { return last }
+-        if let f = Apps.frontmost?.processIdentifier, f != ownPID { return f }
+-        return nil
++        if let p = point { return windowPID(p) }
++        return keyboardPID
+     }
+@@ -191,3 +193,7 @@ public final class Executor {
+         }
+-        if case .open(let name) = cmd { return open(name) }
++        if case .open(let name) = cmd {
++            keyboardPID = nil
++            lastFocused = nil
++            return open(name)
++        }
+         // The picture travels with the wire command; the session calls copyPicture.
+@@ -240,3 +246,11 @@ public final class Executor {
+         case .background:
+-            return background(cmd, planned: planned, planHeld: planHeld, cursor: cursor, selection: selection)
++            let focuses: Bool
++            switch cmd {
++            case .click, .double: focuses = true
++            default: focuses = false
++            }
++            if focuses { lastFocused = nil }
++            let result = background(cmd, planned: planned, planHeld: planHeld, cursor: cursor, selection: selection)
++            if focuses { keyboardPID = result.ok ? lastPID : nil }
++            return result
+         }
+@@ -668,3 +682,4 @@ public final class Executor {
+             case .app(let path):
+-                if let pid = runningPID(path) { lastPID = pid }
++                lastPID = runningPID(path)
++                keyboardPID = lastPID
+             case .link(let url, let browser):
+@@ -672,2 +687,3 @@ public final class Executor {
+                 lastPID = (browser ?? defaultHandler(url)).flatMap { runningPID($0.path) }
++                keyboardPID = lastPID
+             case .folder: break
 diff --git a/app/Sources/freefall-client/Connect.swift b/app/Sources/freefall-client/Connect.swift
-index 1c276d6..96e070b 100644
+index 1c276d6..5a84cec 100644
 --- a/app/Sources/freefall-client/Connect.swift
 +++ b/app/Sources/freefall-client/Connect.swift
-@@ -30,6 +30,15 @@ enum Connect {
-         cfg.capture.maxFPS = Double(args.options["fps"] ?? "4") ?? 4
-         cfg.capture.cropToTarget = !args.flags.contains("full-display")
+@@ -32,2 +32,11 @@ enum Connect {
          cfg.captureEnabled = !args.flags.contains("no-capture")
 +        cfg.capture.maxEdge = 2560
 +        cfg.capture.jpegQuality = 0.88
-+        if cfg.mode == .drive && !CGPreflightPostEventAccess() {
-+            fail("Drive requires permission to post events. Check Accessibility with make doctor.")
++        if cfg.mode == .background && !CGPreflightPostEventAccess() {
++            fail("Background input requires Accessibility. Check permissions with make doctor.")
 +        }
 +        if cfg.mode == .dryRun && !cfg.captureEnabled {
 +            cfg.inputTap = false
 +            cfg.blankFrames = true
 +        }
          if let c = args.options["confirm"] { cfg.autoConfirm = (c == "yes") }
-         cfg.flyToTargets = args.flags.contains("overlay")
-         if let i = args.options["interrupt-on-input"] { cfg.interruptOnUserInput = (i == "yes") }
+@@ -51,2 +60,4 @@ enum Connect {
+             let o = OverlayController()
++            o.model.followPointer = false
++            o.drawing.setVisibleToModel(false)
+             o.show()

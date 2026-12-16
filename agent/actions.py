@@ -6,8 +6,7 @@ import re
 
 from .vision import View
 
-_FOCUS_KEYS = ("cmd+tab", "cmd+space", "cmd+backtick", "cmd+n", "cmd+t", "cmd+l",
-               "cmd+f", "tab", "shift+tab", "enter", "escape")
+_FOCUS_KEYS = ("cmd+n", "cmd+t", "cmd+l", "cmd+f", "tab", "shift+tab", "enter", "escape")
 _EDIT_KEYS = ("cmd+a", "cmd+c", "cmd+v", "cmd+z", "backspace", "left", "right", "up", "down")
 
 SYSTEM = f"""Use the full macOS desktop and choose which apps to operate.
@@ -35,8 +34,13 @@ history N [BEFORE_ID]
 done "result observed"
 stop "why blocked"
 
-Use open to launch or activate an app by name, cmd+tab for the previous app,
-or cmd+space for Spotlight. Use at most 6 commands, one per line. End the
+You have an independent cursor. The user may be working in another window.
+At the start of each instruction, click a visible control or open an app by
+name before typing or pressing keys. Keyboard input follows your last click
+or open. Moving and scrolling do not change that destination. Open launches
+in the background and may leave a window covered. Work in visible windows,
+avoid global shortcuts, the Dock and menu bar. If blocked, ask the user to
+uncover the window with stop. Use at most 6 commands, one per line. End the
 turn after open, click, double, a change of screen, wait, inspect, read,
 history, or a focus key. Check focus in the next image before typing.
 Focus keys are {" ".join(_FOCUS_KEYS)}.

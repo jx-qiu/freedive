@@ -1,5 +1,6 @@
 """Real Swift client, real WebSocket, gray frames, simulated input, no model."""
 
+import argparse
 import asyncio
 from unittest.mock import patch
 
@@ -9,9 +10,15 @@ from agent.vision import View
 
 
 async def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--cursor", action="store_true", help="show the agent cursor on the main display")
+    demo = parser.parse_args().cursor
+
     async def offline(binary, *args, **kwargs):
         if args[args.index("--mode") + 1] != "dry-run":
             raise AssertionError("This check requires a dry run")
+        if demo:
+            args += ("--overlay",)
         return await _launch(binary, *args, "--no-capture", **kwargs)
 
     with patch("agent.desktop._launch", offline):
@@ -20,13 +27,21 @@ async def main():
             if any(low != high for low, high in frame.pixels.getextrema()):
                 raise AssertionError("Expected a plain synthetic image")
             view = View(frame, 768)
-            lines = ('open "TextEdit"', "press cmd+tab", "press cmd+space", "press cmd+backtick",
+            lines = ('open "TextEdit"', "press cmd+n", "press cmd+a", "press cmd+f",
                      'open "Safari"', "press cmd+l", "click 40 70", "double 40 70",
                      'type "Test"', "press enter", "scroll 50 50 0 -100")
+            if demo:
+                print("Move your mouse while the agent cursor visits four points. No clicks are posted.",
+                      flush=True)
+                w, h = view.size
+                lines = [f"move {int(w*x)} {int(h*y)}" for x, y in
+                         ((.25, .35), (.75, .35), (.75, .65), (.25, .65))]
             for line in lines:
                 error = await screen.act(parse(line, view), frame)
                 if error:
                     raise AssertionError(f"{line} rejected by client: {error}")
+                if demo:
+                    await asyncio.sleep(1.7)
             print(f"Native check passed · synthetic frame and {len(lines)} dry-run acknowledgments")
 
 

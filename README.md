@@ -2,6 +2,14 @@
 
 A single visual agent for Apple silicon Macs. Describe a task in the terminal and the model chooses which applications to open, where to click, and what to type. You can change the instruction during a run or follow up after it finishes.
 
+## Try the second pointer
+
+Run `make cursor-demo` and move your mouse. The agent's colored pointer visits four positions on the main display independently. The demo uses generated gray frames and simulated movement. It needs no API key, takes no screenshots and posts no clicks.
+
+In `make live`, the colored pointer shows where the agent is acting. The native client sends actions through macOS Accessibility or to the process owning the window at that point. Your mouse stays under your control. To work side by side, leave the agent's window visible and use a different app. The agent's typing goes to the app it last clicked or opened, even if you switch to another app. Scrolling and hovering do not redirect its typing.
+
+Both of you still share a desktop, clipboard and the state of each app. Editing the same field can interfere with the task. Opening an app in the background can leave it covered. Some apps ignore background events, and system shortcuts, the Dock and menu bar are outside this mode's scope. The agent can request help if it needs you to uncover a window.
+
 ## Start a session
 
 Run these commands from the project folder in a logged-in macOS desktop session. Setup uses Swift 6 Command Line Tools, Git, Make, and uv with Python 3.13. The first build downloads the pinned native client and Python dependencies.
@@ -11,12 +19,12 @@ make doctor
 make live
 ```
 
-1. Check the output of `make doctor`. For local control, enable Screen Recording, Accessibility and Input Monitoring for your terminal or the client listed by macOS in System Settings → Privacy & Security. Reopen the terminal if macOS asks. Confirm that the Screen Recording, Post events and Listen to input checks pass. A microphone is unnecessary.
+1. Check the output of `make doctor`. Enable Screen Recording and Accessibility for your terminal or the client listed by macOS in System Settings → Privacy & Security. Confirm that Screen Recording and Post events pass. Enable Input Monitoring for the global double-Escape stop shortcut. Reopen the terminal if macOS asks.
 2. Enter the API key at the hidden prompt. The ignored `local.mk` on this Mac supplies the endpoint and model. Configuration for other checkouts is below.
 3. Move the pointer onto the display you want to use. Enter an instruction and press Return. Keep the relevant windows on that display. The native client uses the full display under the pointer when each instruction starts.
 4. To steer the agent, return to the terminal, type the correction and press Return. The agent also waits for follow-ups after finishing. Each instruction gets a fresh set of screen observations and keeps the session's memory.
 
-**Both `make live` and `make preview` send full-display images and task text to the configured provider.** Hide sensitive content, including shell history and notifications. `make live` grants the agent control of your real pointer and keyboard for the session. It executes without asking on each action. `make preview` runs one planning turn per instruction with simulated input. `make demo` runs a separate, local AppKit test with a scripted server and no desktop capture.
+**Both `make live` and `make preview` send full-display images and task text to the configured provider.** This includes other windows you use while the agent works. Hide sensitive content, including shell history and notifications. `make live` executes background actions without asking on each action. `make preview` runs one planning turn per instruction with simulated input. `make demo` runs a separate, local AppKit test with a scripted server and no desktop capture.
 
 ### Example conversation
 
@@ -31,8 +39,8 @@ Include the original expression on the same line.
 | Input | Behavior |
 | --- | --- |
 | New instruction | Cancels the active response and starts from a new full-screen observation. Earlier instructions remain in history. |
-| Physical keyboard or mouse takeover | Pauses the active work when the native input monitor detects intervention. Return to the terminal to continue. |
-| `/stop` or double Escape during execution | Stops current work. The terminal remains available. |
+| Ordinary mouse movement, clicks, scrolling and typing | Work continues. If a target changes on screen, the agent can replan. |
+| `/stop`, the cursor's Stop button, or double Escape with Input Monitoring | Stops current work. The terminal remains available. |
 | `/resume` | Retries the current instruction with the latest state. |
 | `/quit`, Control-D or Control-C | Ends the terminal session. |
 
@@ -58,7 +66,7 @@ The endpoint can end in `/v1` or `/responses`. The client requires HTTPS outside
 ## Agent design
 
 - [Session](agent/__main__.py) listens to terminal input while the model streams. A correction cancels the request, closes the native connection and starts the new instruction with the same SQLite memory. A local interruption closes the current connection and drops pending commands.
-- [Desktop](agent/desktop.py) connects to a [pinned Freefall client](https://github.com/walidboulanouar/freefall/tree/e369e3ecf6733df6e6de389d2050f487c8f361cf/app) over a private loopback WebSocket. The [patch](native/freefall.patch) increases local capture resolution, checks permission to post input and enables a synthetic test mode. See the [Freefall license](docs/FREEFALL-LICENSE.txt).
+- [Desktop](agent/desktop.py) connects to a [pinned Freefall client](https://github.com/walidboulanouar/freefall/tree/e369e3ecf6733df6e6de389d2050f487c8f361cf/app) over a private loopback WebSocket. The [patch](native/freefall.patch) keeps the visual pointer independent, excludes both cursors from screen capture and routes keyboard actions to the agent's selected process. See the [Freefall license](docs/FREEFALL-LICENSE.txt).
 - [Vision](agent/vision.py) samples up to 10 frames per second and keeps the latest eight in memory. Every visual request includes the current full screen. The normal image fits within 768 tiles of 32 × 32 pixels. An `inspect` command can request a higher-resolution full screen or add a detail crop of up to 2,048 tiles for one turn. Action coordinates map back through the crop. Provider token counts may differ from tile counts.
 - [Planner](agent/loop.py) parses complete [action lines](agent/actions.py) as they arrive. It checks the latest image before dispatch and waits for a native acknowledgment. App switches, clicks and focus changes end the action batch. The next turn uses a fresh observation before typing continues. A final fragment is usable only after successful response completion.
 - [Memory](agent/memory.py) pins the latest user goal. At 75% estimated text occupancy or 64 active events, the same model summarizes older events in a text-only call. Up to 16 recent events survive within a quarter of the budget. Virtual files, notes and paged history remain available across windows. The default estimate is 12,000 text tokens at three UTF-8 bytes each, excluding instructions, turn metadata, images and output.
@@ -66,6 +74,6 @@ The endpoint can end in `/v1` or `/responses`. The client requires HTTPS outside
 
 ## Tests and local state
 
-`make test` covers steering during a partial response, takeover, native command boundaries, interruption, compaction, and a 100-step memory test. `make check` also exercises the [AppKit directory](tests/demo.py) and sends dry-run commands to the compiled Swift client using synthetic gray frames. These checks do not drive other apps or transmit desktop screenshots.
+`make test` covers steering during a partial response, native command boundaries, interruption, compaction, and a 100-step memory test. `make pointer-test` exercises Swift event routing, independent pointer movement and double Escape using a recording backend. `make check` includes both suites, the [AppKit directory](tests/demo.py) and native dry-run commands using synthetic gray frames. These checks do not drive other apps or transmit desktop screenshots.
 
 `.state/tasks.sqlite` stores unencrypted task text, including typed strings, previous requests and virtual files. `.state/metrics.jsonl` records image dimensions, timing, window index and available provider token counts. Disk history can grow over time. Screenshots stay in memory locally. The state directory, dependencies and machine-specific settings are ignored by Git.

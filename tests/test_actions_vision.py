@@ -38,7 +38,7 @@ class CommandTests(unittest.TestCase):
     def test_cross_app_commands_require_a_new_observation(self):
         for line in (
             'open "TextEdit"', 'open "Google Chrome"', 'open "微信"',
-            "press cmd+space", "press cmd+tab", "press cmd+backtick", "press cmd+l",
+            "press cmd+l",
             "press cmd+f", "press cmd+n", "press cmd+t", "press enter", "press escape",
             "press tab", "press shift+tab",
         ):
@@ -105,6 +105,7 @@ class CommandTests(unittest.TestCase):
             "move 256 0", "double 256 0", "inspect 1 1 0 4", "inspect 0 0 2 -1",
             "inspect 255 127 2 1", "inspect 0 -1 1 1", "history 0", "history 31",
             "history 1 0", "history 1 1 1", "history -1 10",
+            "press cmd+space", "press cmd+tab", "press cmd+backtick",
             "wait -1", "wait 2001", "press cmd+q", "shell whoami", 'write "missing"',
             'type ""', 'type "unclosed', 'type "x" press enter', r'type "a\nb"',
             r'note "\u0000"', 'type "' + "x" * 2001 + '"', "click 0 0\npress enter",

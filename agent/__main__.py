@@ -19,7 +19,7 @@ def options(argv=None):
     parser.add_argument("--base-url", default=os.environ.get("SKYDIVE_BASE_URL"),
                         help="Responses API root including /v1, or full endpoint")
     parser.add_argument("--model", default=os.environ.get("SKYDIVE_MODEL"))
-    parser.add_argument("--execute", action="store_true", help="control the keyboard and pointer autonomously")
+    parser.add_argument("--execute", action="store_true", help="act in background apps with a separate cursor")
     parser.add_argument("--task", help="initial instruction (otherwise read from the terminal)")
     parser.add_argument("--task-id", help="continue a previous session with its saved memory")
     parser.add_argument("--turns", type=int, default=20, help="maximum turns per instruction")
@@ -55,11 +55,6 @@ async def run_instruction(args, model, memory, incoming, state, log):
                         return
                 result = await work
                 log(f"Finished · {result!r}")
-        except RuntimeError:
-            if screen.takeover != "user-input" or not incoming:
-                raise
-            memory.record("interrupted", "User took control. Recheck the screen before continuing.")
-            log("Paused · enter a new instruction or /resume")
         finally:
             work.cancel()
             await asyncio.gather(work, return_exceptions=True)
@@ -69,7 +64,7 @@ async def run_instruction(args, model, memory, incoming, state, log):
 
 
 async def session(args, model, state, reader=None, log=print):
-    """Keep one memory across completions, mid-stream corrections and takeovers."""
+    """Keep one memory across completions, corrections and explicit stops."""
     task_id = args.task_id or secrets.token_hex(6)
     log(f"Session {task_id!r}")
     if reader:
@@ -123,7 +118,7 @@ async def main(args):
             raise ValueError("Set SKYDIVE_API_KEY in this shell")
         key = getpass.getpass("Responses API key (hidden): ")
     async with Responses(args.base_url, args.model, key, system_curl=True) as model:
-        mode = "Autonomous control" if args.execute else "Preview only"
+        mode = "Background control" if args.execute else "Preview only"
         print(f"{mode} · full display sent to {model.url.host} · {args.model!r}", flush=True)
         if not interactive:
             return await session(args, model, state)

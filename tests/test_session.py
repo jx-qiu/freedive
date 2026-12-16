@@ -17,7 +17,6 @@ from tests.test_loop import jpeg
 
 class VirtualDesktop(Screen):
     dry_run = False
-    takeover = None
 
     def __init__(self, number):
         super().__init__()
@@ -120,20 +119,18 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         metrics = (self.state / "metrics.jsonl").read_text().splitlines()
         self.assertEqual([json.loads(line)["turn"] for line in metrics], [1, 2])
 
-    async def test_native_takeover_and_stop_require_explicit_new_input(self):
+    async def test_native_escape_and_stop_require_explicit_new_input(self):
         self.args.task = "Review the window"
         await self.start()
         _, _, closed = await self.request()
         screen = self.desktops[-1]
-        screen.takeover = "user-input"
-        screen.stop("User took over")
+        screen.stop("Stopped by the Mac client (escape)")
         await asyncio.wait_for(screen.closed.wait(), 2)
         self.assertTrue(closed.is_set())
         self.assertEqual(len(self.desktops), 1)
         self.enter("/resume")
         prompt, _, _ = await self.request()
         self.assertIn("Goal: Review the window", prompt)
-        self.assertIn("User took control", prompt)
         self.enter("/stop")
         await asyncio.wait_for(self.desktops[-1].closed.wait(), 2)
         self.enter("/resume")

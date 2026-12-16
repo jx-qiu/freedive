@@ -7,7 +7,7 @@ CLIENT = $(FREEFALL)/app/.build/debug/freefall-client
 -include local.mk
 export SKYDIVE_BASE_URL SKYDIVE_MODEL
 
-.PHONY: live preview setup test demo client doctor check
+.PHONY: live preview setup test demo cursor-demo client doctor check pointer-test
 .DEFAULT_GOAL := demo
 demo: .venv/.installed .build/fixture
 	$(PY) -m tests.demo
@@ -17,6 +17,9 @@ live: setup
 
 preview: setup
 	$(PY) -m agent
+
+cursor-demo: setup
+	$(PY) -m tests.native_check --cursor
 
 setup: .venv/.installed client
 
@@ -49,5 +52,9 @@ $(CLIENT): native/freefall.patch Makefile
 doctor: client
 	$(CLIENT) doctor
 
-check: setup test demo
+pointer-test: client
+	cp tests/PointerTests.swift $(FREEFALL)/app/Tests/FreefallClientTests/
+	sh $(FREEFALL)/app/scripts/test.sh --build-system native --filter PointerTests
+
+check: setup test demo pointer-test
 	$(PY) -m tests.native_check

@@ -122,7 +122,7 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_switch_apps_requires_new_pixels_before_typing(self):
         model = Model(['open "TextEdit"\ntype "wrong"\n'],
-                      ['type "correct"\npress cmd+tab\npress enter\n'], ['done "verified"'])
+                      ['type "correct"\nopen "Safari"\npress enter\n'], ['done "verified"'])
         agent = self.agent(model)
         async def act(cmd, frame):
             if cmd.switches_focus:
@@ -131,7 +131,7 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         self.screen.dispatch.side_effect = act
         self.assertEqual(await agent.run(), "verified")
         self.assertEqual([args[0].line for args, _ in self.screen.dispatch.await_args_list],
-                         ['open "TextEdit"', 'type "correct"', 'press cmd+tab'])
+                         ['open "TextEdit"', 'type "correct"', 'open "Safari"'])
         self.assertEqual([m["frame"] for m in agent.metrics], [1, 2, 3])
 
     async def test_continue_after_compaction_with_notes_file_and_summary(self):
