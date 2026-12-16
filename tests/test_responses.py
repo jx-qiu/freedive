@@ -14,6 +14,14 @@ DONE = 'data: {"type":"response.completed","response":{"usage":{"input_tokens":8
 DELTA = 'data: {"type":"response.output_text.delta","delta":"ok"}\n\n'
 
 
+def sse(kind, **fields):
+    return "data: " + json.dumps({"type": kind, **fields}) + "\n\n"
+
+
+def message(text):
+    return {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}]}
+
+
 async def read(client, *args, **kwargs):
     return [t async for t in client.stream("rules", "input", *args, **kwargs)]
 
@@ -114,7 +122,61 @@ class ResponsesTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ResponseError):
                 Responses(BASE, "model", KEY, timeout)
 
-    async def test_usage_only_includes_last_completed_counts(self):
+    async def test_fallback_uses_one_final_source_after_success(self):
+        client = await self.endpoint()
+        text = 'click 12 20'
+        part = sse("response.output_text.done", text=text)
+        item = sse("response.output_item.done", item=message(text))
+        final = sse("response.completed", response={"output": [
+            {"type": "reasoning", "content": [{"type": "output_text", "text": KEY}]},
+            message(KEY) | {"role": "user"}, message(text),
+        ]})
+        for source, events in (
+            ("completed", final),
+            ("completed", sse("response.output_text.done") + final),
+            ("completed", part + item + final),
+            ("completed", sse("response.completed", response={"output_text": text})),
+            ("output_item.done", part + item + DONE),
+            ("output_text.done", sse("response.output_text.delta", delta=" \n") + part + DONE),
+            ("delta", sse("response.output_text.delta", delta=text) + part + item + final),
+        ):
+            with self.subTest(source=source):
+                self.payload = events
+                self.assertEqual(await read(client), [text])
+                self.assertEqual(client.diagnostics["text_source"], source)
+        self.payload = DELTA + part + final
+        self.assertEqual(await read(client), ["ok"])
+
+    async def test_fallback_never_flushes_on_failure_or_refusal(self):
+        client = await self.endpoint()
+        refusal = message("click 1 2")
+        refusal["content"].append({"type": "refusal", "refusal": KEY})
+        for suffix in ("", "data: [DONE]\n\n", sse("response.failed"),
+                       sse("response.incomplete"), sse("response.cancelled"),
+                       sse("response.completed", response={"output": [message("click 1 2") | {"status": "incomplete"}]}),
+                       sse("response.completed", response={"output": [refusal]})):
+            self.payload = sse("response.output_text.done", text="click 1 2") + suffix
+            with self.subTest(suffix=suffix), self.assertRaises(ResponseError):
+                async for _ in client.stream("rules", "input"):
+                    self.fail("An unconfirmed action was emitted")
+
+    async def test_diagnostics_for_empty_and_failed_responses(self):
+        client = await self.endpoint()
+        self.payload = sse("response.created") + sse(KEY) + sse("response.completed", response={
+            "usage": {"output_tokens": 0, "extra": KEY}, "output": []})
+        self.assertEqual(await read(client), [])
+        first = client.diagnostics
+        self.assertEqual(first["event_types"], {"response.created": 1, "response.completed": 1, "other": 1})
+        self.assertEqual(first["text_source"], "none")
+        self.assertEqual(client.usage, {"output_tokens": 0})
+        self.payload = DELTA * 2 + sse("response.incomplete", response={"usage": {"output_tokens": 2}})
+        with self.assertRaises(ResponseError):
+            await read(client)
+        self.assertEqual(client.usage, {"output_tokens": 2})
+        self.assertEqual(client.diagnostics["event_types"], {"response.output_text.delta": 2, "response.incomplete": 1})
+        self.assertEqual(first["text_source"], "none")
+
+    async def test_usage_only_includes_current_request_counts(self):
         client = await self.endpoint()
         event = {"type": "response.completed", "response": {"usage": {
             "input_tokens": 20, "input_tokens_details": {"cached_tokens": 10, "extra": KEY},
@@ -122,12 +184,13 @@ class ResponsesTests(unittest.IsolatedAsyncioTestCase):
         }}}
         self.payload = DELTA + "data: " + json.dumps(event) + "\n\n"
         await read(client)
-        self.payload = DELTA
-        with self.assertRaises(ResponseError):
-            await read(client)
         self.assertEqual(client.usage, {
             "input_tokens": 20, "input_tokens_details": {"cached_tokens": 10},
         })
+        self.payload = DELTA
+        with self.assertRaises(ResponseError):
+            await read(client)
+        self.assertEqual(client.usage, {})
         self.payload = DELTA + DONE
         await read(client)
         self.assertEqual(client.usage, {"input_tokens": 8})

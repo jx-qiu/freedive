@@ -28,7 +28,7 @@ make live
 3. Move the pointer onto the display you want to use. Enter an instruction and press Return. Keep the relevant windows on that display. The native client uses the full display under the pointer when each instruction starts.
 4. To steer the agent, return to the terminal, type the correction and press Return. The agent also waits for follow-ups after finishing. Each instruction gets a fresh set of screen observations and keeps the session's memory.
 
-**Both `make live` and `make preview` send full-display images, app names, visibility and task text to the configured provider.** This includes other windows you use while the agent works. Hide sensitive content, including shell history and notifications. `make live` executes background actions without asking on each action. `make preview` runs one planning turn per instruction with simulated input. `make demo` runs a separate, local AppKit test with a scripted server and no desktop capture.
+**Both `make live` and `make preview` send full-display images, app names, visibility and task text to the configured provider.** This includes other windows you use while the agent works. Hide sensitive content, including shell history and notifications. `make live` executes background actions without asking on each action. `make preview` simulates the first nonblank plan for each instruction. `make demo` runs a separate, local AppKit test with a scripted server and no desktop capture.
 
 ### Example conversation
 
@@ -79,6 +79,8 @@ The client defaults to `reasoning.effort=none` on visual turns and memory summar
 
 The planner expects plain command lines. If it receives prose, Markdown, an unknown verb or an unsupported key, it reports the problem and discards the rest of that response. The model can use `stop "reason"` to identify a blocker that requires your help. You can still interrupt at any time.
 
+Streamed text takes precedence. If the provider sends text only in a final event, the planner uses it once after successful completion. If a completed response is blank, the planner retries up to twice with a newer frame and refreshed app state. Each attempt counts toward the turn and time limits, including in preview. A refusal, an incomplete response or a transport failure ends the instruction without an automatic retry.
+
 ## Writing and running code
 
 The agent can create Mac files in an editor or shell and run commands through Terminal. It uses ordinary desktop actions such as `type "python3 hello.py"` and `press enter`. The shell prompt must be separate from the prompt running `make live`. The agent's `write`, `append` and `read` actions operate only on virtual files in task memory. The planner labels these files in its history and asks the model to verify actual results in the app or shell.
@@ -105,6 +107,8 @@ After input, the planner compares the frame's capture time with the time macOS p
 - [Responses](agent/responses.py) starts a fresh request at each observation. The [independent research notes](https://github.com/leezhuuuuu/skydive-research/blob/main/docs/02-architecture/model-and-inference.md) inspired the visual budgets and memory design. The client implements its own scheduling and compaction. It has no access to the server's KV cache or mid-generation image injection.
 
 ## Tests and local state
+
+Each completed, empty or failed model turn in `.state/metrics.jsonl` includes its status, the source of any text, counts of recognized response event types and any reported token usage. Unknown event types are grouped under `other`. Failed attempts include the exception class. Diagnostics omit raw event bodies, exception messages, prompts and images.
 
 `make test` covers steering during a partial response, desktop observations, native command boundaries, interruption, compaction, and a 100-step memory test. `make pointer-test` exercises window visibility, Swift event routing, independent pointer movement and double Escape using synthetic windows and a recording backend. `make check` includes both suites, the [AppKit directory](tests/demo.py) and native dry-run commands using synthetic gray frames. These checks do not drive other apps or transmit desktop screenshots.
 

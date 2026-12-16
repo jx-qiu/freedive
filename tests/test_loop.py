@@ -111,12 +111,62 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(RuntimeError, r"Turn limit \(1\)"):
             await self.agent(Model(["wait 1"]), turns=1).run()
 
+    async def test_empty_preview_waits_for_new_observation_before_retry(self):
+        self.screen.dry_run = True
+        self.screen.observe = AsyncMock(wraps=self.screen.observe)
+        model = Model([" \t\n"], ["click 12 20"])
+        agent = self.agent(model)
+        run = asyncio.create_task(agent.run())
+        try:
+            async with asyncio.timeout(1):
+                while self.screen.observe.await_count < 2:
+                    await asyncio.sleep(0)
+            self.assertEqual(len(model.requests), 1)
+            self.screen.push(2, jpeg("black"))
+            self.assertIn("Dry run", await asyncio.wait_for(run, 1))
+        finally:
+            run.cancel()
+            await asyncio.gather(run, return_exceptions=True)
+        self.assertEqual([m["frame"] for m in agent.metrics], [1, 2])
+        self.assertEqual([m["status"] for m in agent.metrics], ["empty", "ok"])
+        self.assertNotEqual(model.requests[0][2], model.requests[1][2])
+        self.screen.dispatch.assert_awaited_once()
+
+    async def test_empty_retries_are_bounded_by_streak_and_turn_limit(self):
+        for limit, expected in ((8, 3), (1, 1)):
+            with self.subTest(limit=limit):
+                def heartbeat():
+                    self.screen.push(self.screen.current.seq + 1, jpeg())
+                model = Model(*([[heartbeat]] * 4))
+                agent = self.agent(model, turns=limit)
+                with self.assertRaisesRegex(RuntimeError, "No action text"):
+                    await asyncio.wait_for(agent.run(), 1)
+                self.assertEqual(len(model.requests), expected)
+                self.assertEqual([m["status"] for m in agent.metrics], ["empty"] * expected)
+        self.screen.dispatch.assert_not_awaited()
+        self.assertEqual(self.memory.history(10), "")
+
+    async def test_nonempty_turn_resets_retries_and_inspection_survives_blank(self):
+        def heartbeat():
+            self.screen.push(self.screen.current.seq + 1, jpeg())
+        model = Model([heartbeat], [heartbeat], ["inspect 10 20 80 50"], [heartbeat], ['done "ok"'])
+        agent = self.agent(model, turns=5)
+        self.assertEqual(await asyncio.wait_for(agent.run(), 1), "ok")
+        self.assertEqual([m["images"] for m in agent.metrics], [1, 1, 1, 2, 2])
+        self.assertEqual([m["frame"] for m in agent.metrics], [1, 2, 3, 3, 4])
+
     async def test_failed_stream_does_not_flush_an_unterminated_action(self):
         # The unfinished line parses as a valid click, but the next chunk
         # might have continued the coordinate. Only the complete line can run.
         model = Model(["mo", "ve 5 6\ncli", "ck 100 1", ConnectionError("cut off")])
+        agent = self.agent(model)
         with self.assertRaisesRegex(ConnectionError, "cut off"):
-            await self.agent(model).run()
+            await agent.run()
+        failed, = agent.metrics
+        self.assertEqual(failed["status"], "failed")
+        self.assertEqual(failed["error"], "ConnectionError")
+        self.assertIsNotNone(failed["first_action_ms"])
+        self.assertNotIn("cut off", str(failed))
         self.screen.dispatch.assert_awaited_once()
         self.assertEqual(self.screen.dispatch.await_args.args[0].line, "move 5 6")
         self.assertIn("acked: move 5 6", self.memory.history(10))

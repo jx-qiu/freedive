@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+from collections import Counter
 from collections.abc import AsyncIterator
 from contextlib import aclosing, suppress
 import ipaddress
@@ -127,6 +128,45 @@ async def _events(source) -> AsyncIterator[dict]:
         raise ResponseError("Stream ended before response.completed")
 
 
+# Bound the diagnostic keys and keep arbitrary provider strings out of metrics.
+_EVENT_TYPES = {
+    "error", "response.error", "response.created", "response.queued", "response.in_progress",
+    "response.completed", "response.failed", "response.incomplete", "response.cancelled",
+    *(f"response.{part}.{suffix}" for part in ("output_item", "content_part")
+      for suffix in ("added", "done")),
+    *(f"response.{part}.{suffix}" for part in ("output_text", "refusal", "reasoning_text",
+                                               "reasoning_summary_text", "function_call_arguments")
+      for suffix in ("delta", "done")),
+}
+
+
+def _message_text(items) -> str:
+    """Only assistant output text is eligible for the command parser."""
+    if not isinstance(items, list):
+        raise ResponseError("Invalid response output")
+    texts = []
+    for item in items:
+        if not isinstance(item, dict):
+            raise ResponseError("Invalid response output item")
+        if item.get("type", "message") != "message" or item.get("role", "assistant") != "assistant":
+            continue
+        if item.get("status", "completed") != "completed" or not isinstance(item.get("content"), list):
+            raise ResponseError("Invalid or incomplete assistant message")
+        for part in item["content"]:
+            match part:
+                case {"type": "refusal"}:
+                    raise ResponseError("The model refused the request")
+                case {"type": "output_text"}:
+                    texts.append(_final_text(part.get("text")))
+    return "\n".join(texts)
+
+
+def _final_text(value) -> str:
+    if not isinstance(value, str):
+        raise ResponseError("Invalid final response text")
+    return value
+
+
 class Responses:
     def __init__(self, base_url: str, model: str, api_key: str, timeout: float = 90.0, *,
                  reasoning: str = "none"):
@@ -146,6 +186,12 @@ class Responses:
     async def stream(
         self, system: str, prompt: str, images: tuple[bytes, ...] = (), max_output_tokens: int = 512
     ) -> AsyncIterator[str]:
+        self.usage = {}
+        counts = Counter()
+        self.diagnostics = {"event_types": counts, "text_source": "none"}
+        streamed = False
+        final_parts = []
+        final_items = []
         content = [{"type": "input_text", "text": prompt}]
         for jpeg in images:
             encoded = base64.b64encode(jpeg).decode("ascii")
@@ -167,27 +213,48 @@ class Responses:
                     # Limit even a stream of keepalives. Never cancel the consumer at yield.
                     async with asyncio.timeout_at(deadline):
                         event = await anext(events)
-                    match event["type"]:
+                    kind = event["type"]
+                    counts[kind if kind in _EVENT_TYPES else "other"] += 1
+                    result = event.get("response")
+                    if isinstance(result, dict) and result.get("usage"):
+                        self.usage = _usage(result)
+                    match kind:
                         case "response.output_text.delta":
                             delta = event.get("delta")
                             if not isinstance(delta, str):
                                 raise ResponseError("Invalid text delta")
-                            if delta:
+                            if delta and (streamed or delta.strip()):
+                                streamed = True
+                                self.diagnostics["text_source"] = "delta"
                                 yield delta
+                        case "response.output_text.done" if not streamed:
+                            final_parts.append(_final_text(event.get("text", "")))
+                        case "response.output_item.done" if not streamed:
+                            final_items.append(_message_text([event.get("item")]))
                         case "response.completed":
-                            result = event.get("response")
                             if (
                                 not isinstance(result, dict)
                                 or result.get("status", "completed") != "completed"
                                 or result.get("error")
                             ):
                                 raise ResponseError("Invalid Responses completion")
-                            self.usage = _usage(result)
+                            # These events describe the same output. Commit one source
+                            # only after success, never replay even a partial stream.
+                            if not streamed:
+                                for source, text in (
+                                    ("completed", _message_text(result.get("output", []))),
+                                    ("completed", _final_text(result.get("output_text") or "")),
+                                    ("output_item.done", "\n".join(final_items)),
+                                    ("output_text.done", "\n".join(final_parts)),
+                                ):
+                                    if text.strip():
+                                        self.diagnostics["text_source"] = source
+                                        yield text
+                                        break
                             return
                         case "response.refusal.delta" | "response.refusal.done":
                             raise ResponseError("The model refused the request")
                         case "response.incomplete" | "response.cancelled":
-                            result = event.get("response")
                             reason = result.get("incomplete_details") if isinstance(result, dict) else None
                             if isinstance(reason, dict) and reason.get("reason") == "max_output_tokens":
                                 raise ResponseError("Incomplete model response (output token limit)")

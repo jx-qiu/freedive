@@ -135,10 +135,10 @@ class Desktop(Screen):
         finally:
             self.stop("Mac client disconnected")
 
-    async def observe(self):
+    async def observe(self, *, after_seq: int = -1):
         # One request per planning turn, after any input ACK, even if the
         # first post-action frame arrived before that ACK.
-        await self.latest()
+        await self.latest(after_seq=after_seq)
         await self._send("desktop.observe")
         state = await asyncio.wait_for(self.observations.get(), 2)
         fields = ("keyboard_target", "target_visibility", "frontmost_app", "visible_apps")

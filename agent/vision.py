@@ -99,18 +99,18 @@ class Screen:
             return frame.captured > self.posted_at
         return frame.seq > self.ack_seq
 
-    async def latest(self, timeout: float = 8) -> Frame:
+    async def latest(self, timeout: float = 8, *, after_seq: int = -1) -> Frame:
         async with asyncio.timeout(timeout):
             while not self.stopped.is_set():
-                if self.current and self.after_action(self.current):
+                if self.current and self.current.seq > after_seq and self.after_action(self.current):
                     return self.current
                 self.updated.clear()
                 await self.updated.wait()
         raise RuntimeError(self.reason)
 
-    async def observe(self) -> tuple[Frame, dict | None]:
+    async def observe(self, *, after_seq: int = -1) -> tuple[Frame, dict | None]:
         """Synthetic screens have no macOS app state."""
-        return await self.latest(), None
+        return await self.latest(after_seq=after_seq), None
 
 
 class View:

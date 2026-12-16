@@ -146,6 +146,36 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(self.task, 2)
         self.assertTrue(closed.is_set())
 
+    async def test_failed_turn_diagnostics_are_persisted_without_response_content(self):
+        self.enterContext(patch.object(cli, "ROOT", self.state))
+        self.enterContext(patch.object(cli.sys.stdin, "isatty", return_value=False))
+        self.enterContext(patch.dict(os.environ, SKYDIVE_API_KEY="test-key"))
+        self.args.task = "private goal"
+
+        async def events(*_):
+            screen = self.desktops[-1]
+            yield {"type": "response.created"}
+            if screen.current.seq == 1:
+                screen.push(2, jpeg("black"))
+                yield {"type": "response.completed", "response": {"usage": {"output_tokens": 0}}}
+            else:
+                yield {"type": "response.output_text.done", "text": 'type "private text"'}
+                yield {"type": "response.incomplete", "response": {
+                    "usage": {"output_tokens": 7}, "incomplete_details": {"reason": "max_output_tokens"}}}
+
+        with patch("agent.responses._events", events), self.assertRaisesRegex(RuntimeError, "output token limit"):
+            await cli.main(self.args)
+        self.assertEqual(self.desktops[0].actions, [])
+        raw = (self.state / ".state" / "metrics.jsonl").read_text()
+        self.assertNotIn("private", raw)
+        self.assertNotIn("test-key", raw)
+        empty, failed = map(json.loads, raw.splitlines())
+        self.assertEqual((empty["frame"], empty["status"], empty["usage"]["output_tokens"]), (1, "empty", 0))
+        self.assertEqual(empty["event_types"], {"response.created": 1, "response.completed": 1})
+        self.assertEqual((failed["frame"], failed["status"], failed["usage"]["output_tokens"]), (2, "failed", 7))
+        self.assertEqual(failed["event_types"], {"response.created": 1, "response.output_text.done": 1,
+                                                 "response.incomplete": 1})
+
     async def test_missing_key_stops_before_session_without_prompting(self):
         self.enterContext(patch.object(cli, "ROOT", self.state))
         self.enterContext(patch.object(cli.sys.stdin, "isatty", return_value=True))

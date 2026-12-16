@@ -1,6 +1,6 @@
 """One planning agent. The latest screen stays in memory and task state lives in SQLite."""
 import asyncio
-from contextlib import aclosing
+from contextlib import aclosing, contextmanager
 import json
 from time import monotonic
 
@@ -8,6 +8,7 @@ from .actions import OUTPUT_RULES, PHYSICAL, SYSTEM, parse
 from .vision import View
 
 DEFAULT_TURNS = 1000
+EMPTY_RETRIES = 2
 
 SUMMARY = """Summarize earlier events for the same desktop task in at most 120 words.
 Preserve progress, important observations, filenames, errors and open steps.
@@ -28,6 +29,13 @@ async def lines(stream):
                 raise RuntimeError("Model sent an excessively long command")
     if stripped := buf.strip():
         yield stripped
+
+
+class EmptyResponse(RuntimeError):
+    """A successful stream ended without a single nonblank line."""
+
+    def __init__(self, frame_seq):
+        self.frame_seq = frame_seq
 
 
 class Agent:
@@ -55,8 +63,21 @@ class Agent:
             await asyncio.gather(plan, stop, return_exceptions=True)
 
     async def _plan(self):
+        empty = 0
+        after_seq = -1
         for turn in range(1, self.max_turns + 1):
-            result = await self._turn(turn)
+            try:
+                result = await self._turn(turn, after_seq)
+            except EmptyResponse as error:
+                empty += 1
+                if empty > EMPTY_RETRIES or turn == self.max_turns:
+                    raise RuntimeError(f"No action text returned in {empty} consecutive "
+                                       f"{'attempts' if empty > 1 else 'attempt'}. See .state/metrics.jsonl") from None
+                after_seq = error.frame_seq
+                self.log(f"  Empty response · retry {empty}/{EMPTY_RETRIES} with a newer frame")
+                continue
+            empty = 0
+            after_seq = -1
             if result:
                 return result
             if self.screen.dry_run:
@@ -67,20 +88,37 @@ class Agent:
         self.log(f"  Replanning · {reason}")
         self.memory.record("feedback", reason)
 
-    async def _turn(self, turn):
+    @contextmanager
+    def _measure(self, records, **entry):
+        start = monotonic()
+
+        def record(status):
+            entry.update(status=status, elapsed_ms=round((monotonic() - start) * 1000),
+                         usage=self.model.usage, **getattr(self.model, "diagnostics", {}))
+            records.append(entry)
+
+        try:
+            yield start, entry
+        except Exception as error:
+            # Exception messages may include user or model text.
+            entry["error"] = type(error).__name__
+            record("empty" if isinstance(error, EmptyResponse) else "failed")
+            raise
+        else:
+            record("ok")
+
+    async def _turn(self, turn, after_seq):
         summaries = []
 
         async def summarize(history):
-            start = monotonic()
-            chunks = [s async for s in self.model.stream(SUMMARY, history, max_output_tokens=2048)]
-            summaries.append(dict(elapsed_ms=round((monotonic() - start) * 1000), usage=self.model.usage))
-            return "".join(chunks)
+            with self._measure(summaries):
+                return "".join([s async for s in self.model.stream(SUMMARY, history, max_output_tokens=2048)])
 
         if await self.memory.compact_if_needed(summarize):
             self.log(f"  Compacted history into window {self.memory.window_index}")
 
         requested = monotonic()
-        frame, desktop = await self.screen.observe()
+        frame, desktop = await self.screen.observe(after_seq=after_seq)
         wait_ms = round((monotonic() - requested) * 1000)
         box = None
         if self.crop:
@@ -101,18 +139,21 @@ class Agent:
         self.log(f"Turn {turn} · frame {frame.seq} · {width}×{height} {zone} · "
                  f"waited {wait_ms} ms · ~{age_ms} ms old")
 
-        start = monotonic()
         images = (View(frame, 768).jpeg, view.jpeg) if view.is_crop else (view.jpeg,)
-        stream = self.model.stream(SYSTEM, prompt, images, max_output_tokens=4096)
-        async with aclosing(lines(stream)) as commands:
-            done, first_action = await self._dispatch(commands, view, start)
-        duration = round((monotonic() - start) * 1000)
-        usage = self.model.usage
-        self.metrics.append(dict(turn=turn, frame=frame.seq, width=width, height=height,
-                                 text_bytes=len(prompt.encode()), jpeg_bytes=sum(map(len, images)),
-                                 images=len(images), frame_age_ms=age_ms, frame_wait_ms=wait_ms,
-                                 window=self.memory.window_index, first_action_ms=first_action,
-                                 elapsed_ms=duration, usage=usage, summaries=summaries))
+        with self._measure(self.metrics, turn=turn, frame=frame.seq, width=width, height=height,
+                           text_bytes=len(prompt.encode()), jpeg_bytes=sum(map(len, images)),
+                           images=len(images), frame_age_ms=age_ms, frame_wait_ms=wait_ms,
+                           window=self.memory.window_index, first_action_ms=None,
+                           summaries=summaries) as (start, metric):
+            stream = self.model.stream(SYSTEM, prompt, images, max_output_tokens=4096)
+            async with aclosing(lines(stream)) as commands:
+                done, count = await self._dispatch(commands, view, start, metric)
+            if not count:
+                if box:
+                    self.crop = (frame, box)
+                raise EmptyResponse(frame.seq)
+        usage = metric["usage"]
+        first_action = metric["first_action_ms"]
         tokens = f" · {usage['input_tokens']} input tokens" if "input_tokens" in usage else ""
         if "output_tokens" in usage:
             tokens += f" · {usage['output_tokens']} output tokens"
@@ -120,7 +161,7 @@ class Agent:
         if reasoning is not None:
             tokens += f" ({reasoning} reasoning)"
         latency = f" · first action {first_action} ms" if first_action is not None else ""
-        self.log(f"  {duration} ms{latency}{tokens}")
+        self.log(f"  {metric['elapsed_ms']} ms{latency}{tokens}")
         if done:
             if frame.changed(self.screen.current):
                 self._replan("Screen changed during final check")
@@ -128,8 +169,8 @@ class Agent:
             self.memory.record("reported", done)
         return done
 
-    async def _dispatch(self, commands, view, start):
-        first_action = done = None
+    async def _dispatch(self, commands, view, start, metric):
+        done = None
         count = 0
         async for line in commands:
             if self.screen.stopped.is_set():
@@ -146,8 +187,8 @@ class Agent:
                         self.log(f"  → dry run {line!r}")
                     else:
                         self.log(f"  → {verb}" + (f" {args[:2]}" if cmd.point else ""))
-                    if first_action is None:
-                        first_action = round((monotonic() - start) * 1000)
+                    if metric["first_action_ms"] is None:
+                        metric["first_action_ms"] = round((monotonic() - start) * 1000)
                     error = await self.screen.act(cmd, view.frame)
                     if error:
                         raise ValueError(error)
@@ -183,9 +224,7 @@ class Agent:
         # Drain the response for usage and transport errors without dispatching more actions.
         async for _ in commands:
             count += 1
-        if not count:
-            raise RuntimeError("No action text returned. Check model output limits and streaming support")
         if done and count != 1:
             self._replan("Use done alone on its own turn")
             done = None
-        return done, first_action
+        return done, count
