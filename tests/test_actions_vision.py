@@ -74,7 +74,7 @@ class CommandTests(unittest.TestCase):
             ("hold 1 3 5 left 1", "hold mouse 7 11 left 1"),
             ("right 2 3 5", "window 27 click 135 75 right"),
             ("hold 2 3 5 right 5000", "window 27 hold mouse 135 75 right 5000"),
-            ("drag 2 3 5 to 127 63", "window 27 drag 135 75 383 191"),
+            ("drag 2 3 5 to 2 127 63", "window 27 drag 135 75 383 191"),
             ("delta 2 3 5 -4 5", "window 27 delta 135 75 -8 10"),
             ("scroll 2 down", "window 27 scroll 257 129 0 42"),
             ("scroll 2 left", "window 27 scroll 257 129 -85 0"),
@@ -83,19 +83,20 @@ class CommandTests(unittest.TestCase):
                 action = parse(line, self.view, window)
                 self.assertTrue(action.ends_turn)
                 self.assertEqual(native_line(action), wire)
-        drag = parse("drag 1 3 5 to 10 21", self.view)
+        drag = parse("drag 1 3 5 to 1 10 21", self.view)
         self.assertEqual((drag.point, drag.destination), ((7, 11), (21, 43)))
         self.assertEqual(native_line(drag, .5, .5), "drag 3 5 10 21")
         motion = parse("delta 1 3 5 -2048 2048", self.view)
         self.assertEqual(native_line(motion, .5, .5), "delta 3 5 -2048 2048")
-        for line in ("drag 2 1 1 to 128 0", "drag 2 1 1 to 0 64", "delta 2 5 5 -2049 0",
+        for line in ("drag 2 1 1 to 2 128 0", "drag 2 1 1 to 2 0 64", "drag 2 1 1 to 1 3 4",
+                     "drag 2 1 1 to 2 32", "delta 2 5 5 -2049 0",
                      "hold 2 128 0 left 1", "hold 2 1 2 middle 1", "hold 2 1 2 left 5001"):
             with self.subTest(line=line), self.assertRaises(ValueError):
                 parse(line, self.view, window)
 
     def test_missing_or_invalid_image_never_falls_back_to_the_display(self):
         for action, args in (("click", "5 6"), ("double", "5 6"), ("move", "5 6"),
-                             ("right", "5 6"), ("drag", "5 6 to 2 3"), ("hold", "5 6 right 100"),
+                             ("right", "5 6"), ("drag", "5 6 to 2 2 3"), ("hold", "5 6 right 100"),
                              ("delta", "5 6 2 3"),
                              ("scroll", "right 5 6 3"), ("inspect", "5 6 2 3")):
             for selector in ("", "0 ", "2 ", "3 ", "-1 "):

@@ -32,7 +32,7 @@ click IMAGE "visible text"
 click IMAGE X Y
 double IMAGE X Y
 right IMAGE X Y
-drag IMAGE X Y to X2 Y2
+drag IMAGE X Y to IMAGE X2 Y2
 hold IMAGE X Y left|right MS
 move IMAGE X Y
 delta IMAGE X Y DX DY
@@ -62,7 +62,7 @@ Only move, type, note, write, append and these presses can precede another comma
 IMAGE selects any supplied image by number. Each image has its own pixel
 coordinates measured from its top left. Choose points in the selected image.
 A text click requires a unique control name or a unique text fragment on one line.
-drag runs from X Y to X2 Y2 in the same image. delta sends relative movement from X Y.
+Repeat the same image number at both ends of a drag. delta sends relative movement from X Y.
 Scroll up, down, left or right at image center, or supply X Y and a positive distance.
 Positive DX is right and positive DY is down.
 Observations can lag. Use wait for a pending change (1 to 2000 ms). Use inspect for detail.
@@ -87,7 +87,7 @@ _DELTA = r'-?([0-9]{1,3}|[1-3][0-9]{3}|40[0-8][0-9]|409[0-6])'
 _IMAGE_ARGS = {
     "move": _XY, "click": _XY, "double": _XY, "right": _XY,
     "hold": rf'{_XY} (left|right) {_HOLD_MS}',
-    "drag": rf'{_XY} to {_XY}', "inspect": rf'{_XY} {_XY}',
+    "drag": rf'{_XY} to IMAGE {_XY}', "inspect": rf'{_XY} {_XY}',
     "scroll": rf'(up|down|left|right)( {_XY} [1-9][0-9]{{0,3}})?',
     "delta": rf'{_XY} {_DELTA} {_DELTA}',
 }
@@ -109,7 +109,11 @@ _HELD_KEYS = rf'({_PRESS}|{_MODS}{_KEY}(\+{_KEY}){{1,2}}) {_HOLD_MS}'
 _STRING = r'"([^"\\\x00-\x1f]|\\(["\\/bfnrt]|u[0-9a-fA-F]{4}))+"'
 _CONTINUE = (rf'(type|note) {_STRING}|(write|append) {_STRING} {_STRING}'
              rf'|move [12] {_XY}|press ({"|".join(map(re.escape, _EDIT_KEYS))})')
-_IMAGE_FINAL = '|'.join(f'{verb} [12] {args}' for verb, args in _IMAGE_ARGS.items() if verb != "move")
+_IMAGE_FINAL = '|'.join(
+    f'{verb} {image} {args.replace("IMAGE", image)}'
+    for verb, args in _IMAGE_ARGS.items() if verb != "move"
+    for image in (("1", "2") if "IMAGE" in args else ("[12]",))
+)
 _FINAL = (rf'(open|read) {_STRING}|click [12] {_STRING}|press {_PRESS}|hold {_HELD_KEYS}|{_IMAGE_FINAL}'
           rf'|wait {_WAIT_MS}|history {_HISTORY}')
 BATCH_PATTERN = rf'(done|stop) {_STRING}|(({_CONTINUE})\n){{0,{MAX_ACTIONS - 1}}}({_CONTINUE}|{_FINAL})'
@@ -173,7 +177,7 @@ def parse(line: str, view: View, second: View | None = None) -> Command | TextCl
             if not label.strip() or not label.isprintable():
                 raise ValueError("Use visible text on one line")
             return TextClick(line, label, view)
-        if not re.fullmatch(_IMAGE_ARGS[verb], rest):
+        if not re.fullmatch(_IMAGE_ARGS[verb].replace("IMAGE", image), rest):
             raise ValueError(f"Invalid arguments for {verb}")
         if verb == "scroll":
             direction, *point = rest.split()
@@ -187,7 +191,7 @@ def parse(line: str, view: View, second: View | None = None) -> Command | TextCl
         else:
             args = view.point(int(x), int(y))
             if verb == "drag":
-                args += view.point(*map(int, tail[1:]))
+                args += view.point(*map(int, tail[2:]))
             elif verb == "hold":
                 args += (tail[0], int(tail[1]))
             elif verb == "delta":

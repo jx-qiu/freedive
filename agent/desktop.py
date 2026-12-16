@@ -52,8 +52,13 @@ async def _recognize(jpeg, label=""):
 
 async def locate_text(click: TextClick) -> Command:
     # Accessible names can describe controls whose labels are drawn beside them.
-    matches = [(x, y) for x, y, control in click.view.controls()
-               if control["role"] != "OCR" and control["name"].casefold() == click.label.casefold()]
+    controls, captions = [], []
+    label = click.label.casefold()
+    for x, y, item in click.view.controls():
+        if item["role"] != "OCR" and item["name"].casefold() == label:
+            target = captions if item["role"] == "StaticText" else controls
+            target.append((x, y))
+    matches = controls or captions
     if len(matches) == 1:
         return Command("click", click.view.point(*matches[0]), click.line, click.view.frame.window_id)
     if matches:

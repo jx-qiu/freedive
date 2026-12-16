@@ -99,7 +99,7 @@ class ResponsesTests(unittest.IsolatedAsyncioTestCase):
         for batch in ('open "Calendar"', 'press cmd+n', 'press cmd+a\ntype "Maya"\npress enter',
                       'type "A"\nclick 1 10 25', 'move 2 3 4\n' * 5 + 'scroll 2 down 3 4 20',
                       'press cmd+shift+z', 'press 9', 'press f12', 'press option+left',
-                      'hold shift+a+space 5000', 'hold ctrl 1', 'hold 1 15', 'right 1 4 5', 'drag 2 1 2 to 3 4',
+                      'hold shift+a+space 5000', 'hold ctrl 1', 'hold 1 15', 'right 1 4 5', 'drag 2 1 2 to 2 3 4',
                       'delta 2 1 2 -4096 4096', 'hold 1 3 4 right 5000',
                       'click 2 4 5', 'click 2 "Settings"', 'double 2 4 5', 'inspect 2 3 4 5 6',
                       r'type "A \"quote\""', 'done "verified"', 'stop "need input"'):
@@ -110,7 +110,8 @@ class ResponsesTests(unittest.IsolatedAsyncioTestCase):
                       'wait 20\ntype "x"', 'done "ok"\npress escape', "press cmd+q",
                       'press a\npress b', 'hold left 5\npress left', 'hold a 5001', 'press a+b', 'press cmd+l 3000',
                       'press f13', 'hold 2 1 2 left 0', 'hold 1 3 4 right 5001', 'delta 1 2 3 -4097 4',
-                      'drag 2 1 2 3', 'drag 2 1 2 3 4', 'right 2 1 2\npress tab', 'drag 2 1 2 to 3 4\npress tab',
+                      'drag 2 1 2 to 2 3', 'drag 2 1 2 to 1 3 4', 'drag 2 1 2 3 4',
+                      'right 2 1 2\npress tab', 'drag 2 1 2 to 2 3 4\npress tab',
                       'wait 3000', 'click 4 5', 'move 0 2 3', 'inspect 3 1 2 3 4', 'double 2 4 5\npress tab',
                       "Here's my plan", 'type "x" press enter', 'search "Maya"', 'follow 1'):
             self.assertIsNone(grammar.fullmatch(batch), batch)

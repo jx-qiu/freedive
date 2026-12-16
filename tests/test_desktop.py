@@ -342,6 +342,7 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
             state = dict(keyboard_target="Editor", window_id=27, keyboard_window=base64.b64encode(jpeg()).decode(),
                          controls=[dict(center=[50, 65], role="CheckBox", name="Grid", checked=True),
                                    dict(center=[70, 80], role="CheckBox", name="Grid lines", checked=False),
+                                   dict(center=[85, 65], role="StaticText", name="Grid"),
                                    dict(center=[90, 65], role="OCR", name="Grid"),
                                    dict(center=[200, 90], role="Button", name="Grid")])
             model = Model(['click 2 "grid"'], ["inspect 2 40 50 80 60"], ['click 2 "grid"'], ['done "Selected"'])
@@ -359,8 +360,19 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
                 crop = model.requests[2][1]
                 self.assertIn('10 15 CheckBox checked "Grid"', crop)
                 self.assertIn('30 30 CheckBox unchecked "Grid lines"', crop)
+                self.assertIn('45 15 StaticText "Grid"', crop)
                 self.assertIn('50 15 OCR "Grid"', crop)
                 self.assertNotIn('Button "Grid"', crop)
+
+    async def test_unique_caption_is_usable_when_no_control_matches(self):
+        view = View(Frame.decode(1, jpeg(), window_id=12), 768)
+        caption = dict(center=[90, 65], role="StaticText", name="Topic")
+        view.frame.controls = (caption,)
+        click = parse('click 2 "topic"', view, view)
+        self.assertEqual((await locate_text(click)).point, (90, 65))
+        view.frame.controls += (caption | dict(center=[90, 100]),)
+        with self.assertRaisesRegex(ValueError, "Multiple controls"):
+            await locate_text(click)
 
     async def test_visible_text_resolves_on_the_selected_image_and_rejects_ambiguity(self):
         view = View(Frame.decode(1, jpeg()), 768)
@@ -387,7 +399,7 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
             await observe(ws, **state)
             frame_seen, _ = await task
             click = Command("click", (60, 70), "click 2 60 70", window_id=55)
-            drag = Command("drag", (230, 110, 60, 70), "drag 2 230 110 to 60 70", window_id=55)
+            drag = Command("drag", (230, 110, 60, 70), "drag 2 230 110 to 2 60 70", window_id=55)
             changed = state | dict(keyboard_window=base64.b64encode(jpeg(patch=(46, 55, 75, 84))).decode())
             for cmd, fresh in ((click, {}), (click, state | dict(window_id=56)), (click, changed), (drag, changed)):
                 task = asyncio.create_task(screen.act(cmd, frame_seen))

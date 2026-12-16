@@ -121,6 +121,7 @@ class Agent:
         self.crop = None
         self.metrics = []
         self.guidance = ""
+        self.previous_view = None
         self.last_input = None
         self.last_seen = None
 
@@ -207,6 +208,12 @@ class Agent:
         frame, desktop = await self.screen.observe(after_seq=after_seq)
         wait_ms = round((monotonic() - requested) * 1000)
         window = self.screen.keyboard_window
+        # Keep one distinct source view for verification through minor edits.
+        # Never carry an image across targets or instructions.
+        if not window or not prior_window or prior_window.window_id != window.window_id:
+            self.previous_view = None
+        elif prior_window.changed(window):
+            self.previous_view = prior_window
         view = View(frame, 768)
         second = View(window, 2048) if window else None
         inspection = self.crop
@@ -272,12 +279,13 @@ class Agent:
                         self._replan("Keyboard window changed during final check")
                         return None
                     context, extra, images = observation(View(latest, 768), View(current, 2048), desktop, window)
-                    earlier = past_labels(prior_window, current)
-                    # Reuse the preceding observation only for a substantial change
-                    # in this window, regardless of how the transition happened.
-                    if prior_window and prior_window.window_id == current.window_id and prior_window.changed(current):
-                        images += (View(prior_window, 2048).jpeg,)
+                    source = self.previous_view
+                    if source and source.changed(current):
+                        earlier = past_labels(source, current)
+                        images += (View(source, 2048).jpeg,)
                         extra += "Image 3: earlier view of the same window. Image 2 is current.\n"
+                    else:
+                        earlier = past_labels(prior_window, current)
                 # Neither the plan nor the previous review is evidence.
                 evidence = f"{self.memory.context()}\n{earlier}{context}{extra}Proposed completion: {done}"
                 metric["review"] = []

@@ -415,7 +415,7 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
             return self.screen.current, {"keyboard_target": "Editor"}
 
         self.screen.observe = observe
-        for action in ("scroll 2 down", "press pagedown", "drag 1 10 10 to 10 90", "click 2 90 60", "wait 1"):
+        for action in ("scroll 2 down", "press pagedown", "drag 1 10 10 to 1 10 90", "click 2 90 60", "wait 1"):
             with self.subTest(action=action):
                 windows = iter([first, last, last])
                 model = Model([action], ['done "Read"'])
@@ -435,10 +435,15 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(images[1:], (target.source,))
             self.assertNotIn("Image 3", prompt)
 
-        windows = iter([first, last, last, last])
-        model = Model(["scroll 2 down"], ["press down"], ['done "Read"'])
-        await self.agent(model).run()
-        self.assertEqual(len(model.checks[-1][2]), 2)
+        # Minor edits leave the source view useful. Replace it on the next
+        # substantial transition and clear it when changing windows.
+        for third, expected in ((last, (last.source, first.source)),
+                                (minor, (minor.source, last.source)), (other, (other.source,))):
+            windows = iter([first, last, third, third])
+            model = Model(["scroll 2 down"], ["press down"], ['done "Read"'])
+            await self.agent(model).run()
+            self.assertEqual(model.checks[-1][2][1:], expected)
+            self.assertTrue(all(len(request[2]) == 2 for request in model.requests))
 
         # A shared desktop can already have a window from a different instruction.
         windows = iter([first, first])
