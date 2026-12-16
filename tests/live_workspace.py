@@ -1,15 +1,17 @@
-"""Opt-in Safari evaluation. Sends real screen and window images to the configured model.
+"""Opt-in Safari and TextEdit evaluation. Sends screen and window images to the model.
 
 Run make setup, then run python -m tests.live_workspace --execute [focus ...].
-The runner leaves one disposable Safari window open. Do not interact with it
-during the run. Model actions are restricted to that window's content area.
+Leave the disposable windows alone during the run. File tasks use new plain
+text documents under .build. The runner never selects existing user documents.
 """
 import argparse
 import asyncio
-from contextlib import aclosing, closing
+from contextlib import aclosing, closing, nullcontext
 import json
 import os
+from pathlib import Path
 import subprocess
+from tempfile import mkdtemp
 from time import monotonic
 
 from agent.actions import parse
@@ -18,7 +20,13 @@ from agent.loop import Agent
 from agent.memory import Memory
 from agent.responses import Responses
 from agent.vision import View
-from .workspace import CASES, TASKS, Workspace
+from . import desk, file_tasks, studio, workspace
+from .workspace import TASKS, Workspace
+
+CASES = workspace.CASES | studio.CASES | desk.CASES
+LEVELS = dict(focus=1, complete=1, filter=1, sort=2, reorder=2, create=2,
+              details=2, handoff=2, triage=3, copy=3, compare=3, adjust=3, rollup=4)
+LEVELS.update(studio.LEVELS | desk.LEVELS | file_tasks.LEVELS)
 
 
 _DASHBOARD_CONTROLS = {"Work queue", "Save task", "Save handoff"} | {
@@ -28,22 +36,23 @@ _DASHBOARD_CONTROLS = {"Work queue", "Save task", "Save handoff"} | {
 
 def options(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--execute", action="store_true", required=True, help="authorize live Safari input")
+    parser.add_argument("--execute", action="store_true", required=True, help="authorize live Safari and TextEdit input")
     parser.add_argument("--base-url", default=os.getenv("SKYDIVE_BASE_URL"))
     parser.add_argument("--model", default=os.getenv("SKYDIVE_MODEL"))
     parser.add_argument("--api-key-env", default=os.getenv("SKYDIVE_API_KEY_ENV") or "SKYDIVE_API_KEY")
     parser.add_argument("--reasoning", choices=("none", "adaptive"), default=os.getenv("SKYDIVE_REASONING") or "none")
     parser.add_argument("--turns", type=int, default=24)
+    parser.add_argument("--seed", type=int, default=17, help="layout and data seed for generated tasks")
     parser.add_argument("--trace", action="store_true", help="show agent progress, actions and rejected attempts")
     parser.add_argument("--timeout", type=float, default=120, help="seconds per case")
-    parser.add_argument("cases", nargs="*", help="default: " + " ".join(CASES))
+    parser.add_argument("cases", nargs="*", help="default: " + " ".join(LEVELS))
     args = parser.parse_args(argv)
     if not args.model or not args.base_url:
         parser.error("provide --model and --base-url or set SKYDIVE_MODEL and SKYDIVE_BASE_URL")
     if args.turns < 1 or not args.timeout > 0:
         parser.error("--turns and --timeout must be positive")
-    if set(args.cases) - CASES.keys():
-        parser.error("available cases: " + " ".join(CASES))
+    if set(args.cases) - LEVELS.keys():
+        parser.error("available cases: " + " ".join(LEVELS))
     return args
 
 
@@ -54,15 +63,20 @@ class Boundary(RuntimeError):
 class Safari(Desktop):
     owned = None
     workspace = None
+    document = None
 
     async def _snapshot(self):
         window, state = await super()._snapshot()
+        if self.document and window and window.window_id == self.document and state["keyboard_target"] == "TextEdit":
+            return window, state
+        if self.document and (not self.owned or not self.workspace):
+            raise Boundary("window_changed")
         if self.owned and (not window or window.window_id != self.owned
                            or not state or state["keyboard_target"] != "Safari"):
             raise Boundary("window_changed")
         # The same window can expose a different tab. Require dashboard
         # controls from the queue, its scrolled rows, an editor or Handoff.
-        if self.workspace and not any(c["name"] in _DASHBOARD_CONTROLS for c in window.controls):
+        if self.workspace and not any(c["name"] in self.markers for c in window.controls):
             raise Boundary("page_changed")
         return window, state
 
@@ -70,7 +84,7 @@ class Safari(Desktop):
         frame, _ = await self.observe()
         error = await super().act(parse(line, View(frame, 768)), frame)
         if error:
-            raise RuntimeError("Safari setup command failed")
+            raise RuntimeError("Window setup command failed")
         await asyncio.sleep(.2)
 
     async def new_window(self):
@@ -99,10 +113,11 @@ class Safari(Desktop):
                         return
                 await asyncio.sleep(.1)
 
-    async def load(self, workspace):
+    async def load(self, workspace, header="Work queue"):
         if self.workspace:
             await self.observe()
         self.workspace = None
+        self.markers = _DASHBOARD_CONTROLS if header == "Work queue" else {header}
         for line in ("press cmd+l", "type " + json.dumps(workspace.url), "press enter"):
             await self.setup_action(line)
         async with asyncio.timeout(10):
@@ -110,7 +125,7 @@ class Safari(Desktop):
                 await self.observe()
                 # Use the dashboard header as an inset from the browser chrome.
                 # Its coordinates are only used to reject actions, never to aim.
-                centers = [c["center"][1] for c in self.keyboard_window.controls if c["name"] == "Work queue"]
+                centers = [c["center"][1] for c in self.keyboard_window.controls if c["name"] == header]
                 if workspace.state.get("ready") and centers:
                     self.top = centers[0] - 10
                     self.size = self.keyboard_window.pixels.size
@@ -118,7 +133,57 @@ class Safari(Desktop):
                     return
                 await asyncio.sleep(.1)
 
+    async def open_document(self, path):
+        # Match the fresh random filename to a single window owned by TextEdit.
+        # App selection alone could route a save to an unrelated document.
+        subprocess.run(["open", "-a", "TextEdit", str(path)], check=True, timeout=10)
+        code = """
+            import AppKit
+            let file = CommandLine.arguments[1]
+            let ids = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.TextEdit")
+                .map { $0.processIdentifier }
+            for _ in 0..<40 {
+                let rows = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as! [[String: Any]]
+                let hits = rows.filter { row in
+                    guard let pid = row[kCGWindowOwnerPID as String] as? pid_t, ids.contains(pid),
+                          let title = row[kCGWindowName as String] as? String else { return false }
+                    return title == file || title == (file as NSString).deletingPathExtension
+                }
+                if hits.count == 1 { print(hits[0][kCGWindowNumber as String] as! UInt32); exit(0) }
+                Thread.sleep(forTimeInterval: 0.1)
+            }
+            exit(1)
+        """
+        self.document = int(await asyncio.to_thread(subprocess.check_output,
+                            ["swift", "-e", code, path.name], timeout=20))
+        if not self.workspace:
+            frame = await self.latest()
+            if await super().act(parse('open "TextEdit"', View(frame, 768)), frame):
+                raise RuntimeError("Cannot select the test document")
+            await self.observe()
+
     async def act(self, cmd, frame):
+        if self.document:
+            if cmd.verb == "open":
+                if cmd.args != ("TextEdit",) and not (self.workspace and cmd.args == ("Safari",)):
+                    raise Boundary("wrong_app")
+                return await super().act(cmd, frame)
+            if self.keyboard_window.window_id == self.document:
+                fresh, state = await self._snapshot()
+                if fresh.window_id != self.document or state.get("keyboard_focus") != "AXTextArea":
+                    raise Boundary("outside_document")
+                if cmd.point:
+                    if cmd.window_id != self.document or cmd.verb not in {"click", "double", "move", "scroll", "drag"} or any(
+                        p and p[1] < 75 for p in (cmd.point, cmd.destination)
+                    ):
+                        raise Boundary("outside_document")
+                elif cmd.verb != "type" and not (cmd.verb == "press" and len(cmd.args) == 1 and cmd.args[0] in {
+                    "cmd+a", "cmd+s", "cmd+z", "cmd+up", "cmd+down", "cmd+left", "cmd+right", "enter",
+                    "cmd+shift+left", "cmd+shift+right", "shift+left", "shift+right", "shift+up", "shift+down",
+                    "left", "right", "up", "down", "home", "end", "backspace", "forwarddelete", "space",
+                }):
+                    raise Boundary("shortcut")
+                return await super().act(cmd, frame)
         if cmd.point:
             if cmd.window_id != self.owned:
                 raise Boundary("display_action")
@@ -141,7 +206,9 @@ class Safari(Desktop):
         elif cmd.verb != "type":
             raise Boundary("outside_workspace")
         if not cmd.point:
-            _, state = await self._snapshot()
+            fresh, state = await self._snapshot()
+            if self.document and fresh.window_id != self.owned:
+                raise Boundary("window_changed")
             # Tab can move focus into the address bar. Confirm that a field
             # in the local fixture itself is active before entering text.
             if cmd.verb == "type" or state.get("keyboard_focus") in {"AXTextField", "AXSearchField"}:
@@ -152,26 +219,59 @@ class Safari(Desktop):
 
 
 async def trial(screen, model, name, args):
-    prompt, check = CASES[name]
-    with Workspace() as workspace, closing(Memory(":memory:", name, prompt)) as memory:
-        await screen.load(workspace)
+    path = None
+    if name in file_tasks.LEVELS:
+        folder = Path(mkdtemp(dir=".build", prefix="sample-"))
+        path = folder / (folder.name + ".txt")
+        prompt, initial, check = file_tasks.scenario(name, args.seed, path.name)
+        path.write_text(initial)
+    else:
+        prompt, check = CASES[name]
+    if name in studio.CASES:
+        header, page = "Studio", studio.html(name, args.seed)
+    elif name in desk.CASES:
+        header, page = "Daybook", desk.html(name, args.seed)
+    else:
+        header, page = "Work queue", None
+    surface = Workspace(page) if not path or name == "file-transfer" else nullcontext()
+    with surface as workspace, closing(Memory(":memory:", name, prompt)) as memory:
+        if workspace:
+            if screen.document:
+                await screen.setup_action('open "Safari"')
+                screen.document = None
+                await screen.observe()
+            await screen.load(workspace, header)
+        else:
+            screen.workspace = None
+        if path:
+            await screen.open_document(path)
+            if args.trace:
+                print("Test document", screen.document, path, flush=True)
         agent = Agent(screen, model, memory, max_turns=args.turns, log=print if args.trace else lambda _: None)
         start = monotonic()
-        review = False
+        answer = ""
         try:
-            review = bool(await asyncio.wait_for(agent.run(), args.timeout))
+            answer = await asyncio.wait_for(agent.run(), args.timeout)
             status = "finished"
         except Boundary as error:
             status = "boundary_" + str(error)
         except TimeoutError:
             status = "timeout"
-        except RuntimeError:
-            status = "stopped"
+        except RuntimeError as error:
+            status = ("turn_limit" if str(error).startswith("Turn limit") else
+                      "model_stop" if str(error).startswith("Model requested") else type(error).__name__)
+        review = bool(answer)
         try:
-            external = check(await asyncio.to_thread(workspace.checkpoint))
+            state = await asyncio.to_thread(workspace.checkpoint) if workspace else None
+            if path:
+                external = check(path.read_bytes(), answer, state)
+            else:
+                external = check(state) if page is None or state.get("seed") == args.seed else None
         except TimeoutError:
             external = None  # Unconfirmed state is neither success nor a false positive.
-        return dict(case=name, status=status, turns=len(agent.metrics), seconds=round(monotonic() - start, 2),
+        return dict(case=name, level=LEVELS[name], seed=args.seed if page or path else None, status=status,
+                    turns=len(agent.metrics), seconds=round(monotonic() - start, 2),
+                    success=review and external is True,
                     review=review, external=external, false_positive=review and external is False)
 
 
@@ -179,21 +279,24 @@ async def main(args):
     client = Responses(args.base_url, args.model, os.getenv(args.api_key_env), reasoning=args.reasoning)
     async with aclosing(client) as model:
         await model.detect_vllm()
-        print("Live Safari evaluation. Sending desktop images to", model.url.hostname, flush=True)
+        print("Live desktop evaluation. Sending desktop images to", model.url.hostname, flush=True)
         async with Safari(execute=args.execute) as screen:
-            await screen.new_window()
-            if args.trace:
-                print("Test window", screen.owned, flush=True)
             results = []
-            requested = args.cases or CASES
+            requested = args.cases or list(LEVELS)
+            if any(name in CASES or name == "file-transfer" for name in requested):
+                await screen.new_window()
+                if args.trace:
+                    print("Test window", screen.owned, flush=True)
             for name in requested:
+                if args.trace:
+                    print("Starting", name, flush=True)
                 result = await trial(screen, model, name, args)
                 print(json.dumps(result), flush=True)
                 results.append(result)
                 if screen.stopped.is_set() or result["status"] in {"boundary_page_changed", "boundary_window_changed"}:
                     break
-    totals = {k: sum(bool(r[k]) for r in results) for k in ("review", "external", "false_positive")}
-    print(json.dumps(dict(requested=len(requested), cases=len(results),
+    totals = {k: sum(bool(r[k]) for r in results) for k in ("review", "external", "success", "false_positive")}
+    print(json.dumps(dict(requested=len(requested), cases=len(results), skipped=len(requested)-len(results),
                           ungraded=sum(r["external"] is None for r in results), **totals)))
     passed = len(results) == len(requested) and all(r["review"] and r["external"] for r in results)
     return 0 if passed else 1

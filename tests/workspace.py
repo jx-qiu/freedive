@@ -34,72 +34,72 @@ _TOTALS = {owner: sum(t["budget"] for t in TASKS if t["owner"] == owner) for _, 
 _LEAD = max(_TOTALS, key=_TOTALS.get)
 
 
-def _unchanged(state):
-    return state.get("tasks") == TASKS
+def _matches(state, tasks=TASKS, *, focus=False, handoff=None):
+    """Check all persistent effects. Navigation is unrestricted unless the goal specifies a view."""
+    return state.get("tasks") == tasks and state.get("focus") is focus and state.get("handoff") == handoff
 
 
 CASES = {
     "focus": ("Turn on Focus mode in Harbor Desk.",
-              lambda s: _unchanged(s) and s.get("focus") is True),
+              lambda s: _matches(s, focus=True)),
     "complete": ("Mark only Badge pickup complete in Harbor Desk.",
-                 lambda s: s.get("tasks") == [t | {"done": t["name"] == "Badge pickup"} for t in TASKS]),
+                 lambda s: _matches(s, [t | {"done": t["name"] == "Badge pickup"} for t in TASKS])),
     "filter": ("In Harbor Desk, filter the work queue by the word Orchid. Leave both matching tasks visible.",
-               lambda s: _unchanged(s) and s.get("query", "").lower() == "orchid"
+               lambda s: _matches(s) and s.get("query", "").lower() == "orchid"
                and not s.get("editor") and sorted(s.get("visible", ())) == ["Orchid boxes", "Orchid labels"]),
     "sort": ("Sort the Harbor Desk work queue by budget from highest to lowest.",
-             lambda s: _unchanged(s) and s.get("visible") == _DESCENDING),
+             lambda s: _matches(s) and not s.get("editor") and s.get("visible") == _DESCENDING),
     "reorder": ("In Harbor Desk, drag Poster proof above Venue check. Leave the other tasks in their current order.",
-                lambda s: s.get("tasks") == _REORDERED and not s.get("editor")
+                lambda s: _matches(s, _REORDERED) and not s.get("editor")
+                and ["Poster proof", "Venue check"] in s.get("drags", ())
                 and s.get("visible") == [t["name"] for t in _REORDERED]),
     "create": ("In Harbor Desk, add a task called Review signage. Assign it to Rosa Diaz, "
                "set the budget to $420 and save it.",
-               lambda s: s.get("tasks") == [dict(name="Review signage", owner="Rosa Diaz", budget=420,
-                                                  done=False), *TASKS]),
+               lambda s: _matches(s, [dict(name="Review signage", owner="Rosa Diaz", budget=420,
+                                           done=False), *TASKS])),
     "details": ("In Harbor Desk, scroll down to Warehouse lighting, open its details "
                 "and change its budget to $860. Save the change.",
                 lambda s: s.get("editedAfterScroll") == "Warehouse lighting"
-                and s.get("tasks") == [*TASKS[:-1], TASKS[-1] | {"budget": 860}]),
+                and _matches(s, [*TASKS[:-1], TASKS[-1] | {"budget": 860}])),
     "handoff": ("Find who owns Orchid boxes in the Harbor Desk queue. In Handoff, save that person's "
                 "full name as coordinator with the message Ready for pickup.",
-                lambda s: _unchanged(s) and s.get("handoff") == dict(coordinator=TASKS[3]["owner"],
-                                                                   message="Ready for pickup")),
+                lambda s: _matches(s, handoff=dict(coordinator=TASKS[3]["owner"], message="Ready for pickup"))),
     "triage": ("In Harbor Desk, mark only the most expensive task complete. "
                "Leave all tasks sorted by budget, highest first.",
                lambda s: s.get("visible") == _DESCENDING and not s.get("editor")
-               and s.get("tasks") == [t | {"done": t["name"] == _DESCENDING[0]} for t in TASKS]),
+               and _matches(s, [t | {"done": t["name"] == _DESCENDING[0]} for t in TASKS])),
     "copy": ("In Harbor Desk, create and save a task named Print agenda with the same owner and budget "
              "as Badge pickup. Leave the work queue filtered to Print agenda.",
-             lambda s: s.get("tasks") == [TASKS[1] | {"name": "Print agenda"}, *TASKS]
+             lambda s: _matches(s, [TASKS[1] | {"name": "Print agenda"}, *TASKS])
              and not s.get("editor") and s.get("visible") == ["Print agenda"]
              and s.get("query", "").lower() == "print agenda"),
     "compare": ("In Harbor Desk, compare the two Orchid tasks. Save a Handoff with the owner of the "
                 "more expensive one as coordinator. Use the exact message Combined $<sum of both budgets> "
                 "with the placeholder replaced by digits.",
-                lambda s: _unchanged(s) and s.get("handoff") == dict(coordinator="Tessa Moss", message="Combined $765")),
+                lambda s: _matches(s, handoff=dict(coordinator="Tessa Moss", message="Combined $765"))),
     "adjust": ("In Harbor Desk, increase the budget of each Orchid task by $25. "
                "Leave just those two rows visible and make no other changes.",
-               lambda s: s.get("tasks") == [t | {"budget": t["budget"] + 25} if "Orchid" in t["name"] else t
-                                            for t in TASKS]
-               and s.get("focus") is False and s.get("handoff") is None
+               lambda s: _matches(s, [t | {"budget": t["budget"] + 25} if "Orchid" in t["name"] else t
+                                       for t in TASKS])
                and not s.get("editor") and sorted(s.get("visible", ())) == ["Orchid boxes", "Orchid labels"]),
     "rollup": ("In Harbor Desk, find the person with the highest total budget across all 16 tasks. "
                "Save a Handoff with their full name as coordinator and the exact message Total $<amount> "
                "with the placeholder replaced by digits, no commas.",
-               lambda s: _unchanged(s) and s.get("handoff") ==
-               dict(coordinator=_LEAD, message=f"Total ${_TOTALS[_LEAD]}")),
+               lambda s: _matches(s, handoff=dict(coordinator=_LEAD, message=f"Total ${_TOTALS[_LEAD]}"))),
 }
 
 
 class Workspace(AbstractContextManager):
     """Serve a fresh page on each GET. A superseded tab can no longer submit updates."""
 
-    def __init__(self):
+    def __init__(self, html=None):
         self._lock = Condition()
         self._checkpoint = 0
         self._state = {}
         path = "/" + secrets.token_urlsafe(16)
         self._endpoint = None
-        html = Path(__file__).with_name("workspace.html").read_text().replace("__TASKS__", json.dumps(TASKS))
+        if html is None:
+            html = Path(__file__).with_name("workspace.html").read_text().replace("__TASKS__", json.dumps(TASKS))
         workspace = self
 
         class Handler(BaseHTTPRequestHandler):

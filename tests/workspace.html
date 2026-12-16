@@ -107,11 +107,14 @@ output {color:#075e54; font-weight:600; margin-right:auto}
 <script>
 const $ = id => document.getElementById(id);
 const tasks = __TASKS__;
-const state = {ready:true, revision:0, tasks, focus:false, scrolled:false, handoff:null};
+const state = {ready:true, revision:0, tasks, drags:[], focus:false, scrolled:false, handoff:null};
 let sorting = 0, selected, drag, openedAfterScroll;
 function report() {
   state.revision++;
   state.editor = $("editor").open;
+  state.query = $("filter").value.trim();
+  state.visible = $("queue").hidden || state.editor ? [] :
+    [...$("rows").querySelectorAll(".name")].map(el => el.textContent);
   state.pageFocus = document.hasFocus();
   state.textFocus = document.activeElement?.matches("input:not([type=checkbox])") ?? false;
   fetch("__ENDPOINT__", {method:"POST", body:JSON.stringify(state)});
@@ -119,10 +122,9 @@ function report() {
 const checkpoints = new EventSource("__ENDPOINT__");
 checkpoints.onmessage = e => {state.checkpoint = Number(e.data); report()};
 function render() {
-  state.query = $("filter").value.trim();
-  const rows = tasks.filter(t => (t.name+" "+t.owner).toLowerCase().includes(state.query.toLowerCase()));
+  const query = $("filter").value.trim().toLowerCase();
+  const rows = tasks.filter(t => (t.name+" "+t.owner).toLowerCase().includes(query));
   if (sorting) rows.sort((a,b) => sorting*(a.budget-b.budget));
-  state.visible = rows.map(t => t.name);
   $("count").textContent = rows.length + (rows.length===1 ? " task" : " tasks");
   $("sort").textContent = "Budget " + (sorting===1 ? "↑" : sorting===-1 ? "↓" : "↕");
   $("rows").replaceChildren();
@@ -164,6 +166,7 @@ document.onpointerup = e => {
   const target = rowAt(e);
   const before = target && tasks[target.dataset.index];
   if (before && drag!==before) {
+    state.drags.push([drag.name, before.name]);
     tasks.splice(tasks.indexOf(drag),1);
     tasks.splice(tasks.indexOf(before),0,drag);
     sorting = 0;
@@ -214,7 +217,6 @@ function switchTab(queue) {
   $("handoffTab").setAttribute("aria-pressed",!queue);
   $("queue").hidden = !queue;
   $("handoff").hidden = queue;
-  state.visible = queue ? [...$("rows").querySelectorAll(".name")].map(el => el.textContent) : [];
   report();
 }
 $("queueTab").onclick = () => switchTab(true);

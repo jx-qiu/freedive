@@ -12,11 +12,31 @@ from urllib.request import urlopen
 
 from agent.actions import Command
 from agent.desktop import Desktop
-from tests.live_workspace import Boundary, Safari
+from tests.live_workspace import Boundary, LEVELS, Safari
+from tests import desk, file_tasks, studio
 from tests.workspace import CASES, TASKS, Workspace
 
 
 class LiveBoundaryTests(IsolatedAsyncioTestCase):
+    async def test_saves_only_target_the_expected_textedit_window_and_text_area(self):
+        screen = Safari(execute=True)
+        screen.document = 37
+        screen.keyboard_window = Mock(window_id=37)
+        save = Command("press", ("cmd+s",), "press cmd+s")
+        with patch.object(Desktop, "act", new_callable=AsyncMock) as send:
+            for window, role in [(38, "AXTextArea"), (37, "AXButton")]:
+                screen._snapshot = AsyncMock(return_value=(Mock(window_id=window), {"keyboard_focus": role}))
+                with self.assertRaises(Boundary):
+                    await screen.act(save, None)
+            screen._snapshot = AsyncMock(return_value=(screen.keyboard_window, {"keyboard_focus": "AXTextArea"}))
+            for cmd in (Command("open", ("Another App",), ""), Command("press", ("cmd+n",), ""),
+                        Command("click", (80, 100), ""), Command("click", (80, 20), "", 37)):
+                with self.assertRaises(Boundary):
+                    await screen.act(cmd, None)
+            send.assert_not_awaited()
+            await screen.act(save, None)
+            send.assert_awaited_once_with(save, None)
+
     async def test_rejects_shortcuts_display_clicks_and_drags_into_browser_chrome(self):
         screen = Safari(execute=True)
         screen.owned, screen.size, screen.top = 12, (800, 600), 75
@@ -45,6 +65,18 @@ class LiveBoundaryTests(IsolatedAsyncioTestCase):
 
 
 class WorkspaceTests(TestCase):
+    def test_each_surface_covers_the_four_levels_with_unique_names(self):
+        names = []
+        for surface in (CASES, studio.CASES, desk.CASES, file_tasks.LEVELS):
+            self.assertEqual({LEVELS[name] for name in surface}, {1, 2, 3, 4})
+            names.extend(surface)
+        self.assertCountEqual(names, list(LEVELS))
+
+    def test_custom_page_receives_an_endpoint_without_dashboard_content(self):
+        with Workspace("<title>Example</title>__ENDPOINT__") as workspace:
+            with urlopen(workspace.url, timeout=2) as response:
+                self.assertRegex(response.read().decode(), r"^<title>Example</title>/[\w-]+/[\w-]+$")
+
     def test_reload_invalidates_previous_page_and_late_reports_are_ignored(self):
         with Workspace() as workspace:
             def load():
@@ -76,15 +108,17 @@ class WorkspaceTests(TestCase):
         for name, (_, grade) in CASES.items():
             self.assertFalse(grade({}), name)
             self.assertFalse(grade({"tasks": TASKS}), name)
-        states = {slug: {"tasks": deepcopy(TASKS)} for slug in CASES}
+        states = {slug: dict(tasks=deepcopy(TASKS), focus=False, handoff=None) for slug in CASES}
         states["focus"]["focus"] = True
         states["complete"]["tasks"][1]["done"] = True
         states["filter"].update(query="Orchid", visible=["Orchid boxes", "Orchid labels"])
         states["sort"]["visible"] = [t["name"] for t in sorted(TASKS, key=lambda t: -t["budget"])]
         order = states["reorder"]["tasks"]
         order.insert(0, order.pop(2))
-        self.assertFalse(CASES["reorder"][1](dict(tasks=order, visible=states["sort"]["visible"])))
         states["reorder"]["visible"] = [t["name"] for t in order]
+        self.assertFalse(CASES["reorder"][1](states["reorder"]))
+        states["reorder"]["drags"] = [["Poster proof", "Venue check"]]
+        self.assertFalse(CASES["reorder"][1](states["reorder"] | {"visible": states["sort"]["visible"]}))
         states["create"]["tasks"].insert(0, dict(name="Review signage", owner="Rosa Diaz", budget=420, done=False))
         states["details"]["tasks"][-1]["budget"] = 860
         states["details"]["scrolled"] = True
@@ -98,18 +132,19 @@ class WorkspaceTests(TestCase):
         self.assertFalse(CASES["copy"][1](states["copy"]))
         states["copy"].update(visible=["Print agenda"], query="Print agenda")
         states["compare"]["handoff"] = dict(coordinator="Tessa Moss", message="Combined $765")
-        states["adjust"].update(visible=["Orchid labels", "Orchid boxes"], focus=False, handoff=None)
+        states["adjust"].update(visible=["Orchid labels", "Orchid boxes"])
         states["adjust"]["tasks"][3]["budget"] = 705
         self.assertFalse(CASES["adjust"][1](states["adjust"]))
         states["adjust"]["tasks"][7]["budget"] = 110
-        for extra in (dict(focus=True), dict(handoff=states["handoff"]["handoff"])):
-            self.assertFalse(CASES["adjust"][1](states["adjust"] | extra))
         states["rollup"]["handoff"] = dict(coordinator="Noah Soto", message="Total $3970")
         for name, state in states.items():
             self.assertEqual([slug for slug, (_, grade) in CASES.items() if grade(state)], [name])
+            grade = CASES[name][1]
+            self.assertFalse(grade(state | dict(focus=not state["focus"])), name)
+            self.assertFalse(grade(state | dict(handoff=dict(coordinator="Unrelated", message="Oops"))), name)
+            self.assertEqual(grade(state | dict(editor=True)), "visible" not in state, name)
         states["filter"]["visible"].reverse()
         self.assertTrue(CASES["filter"][1](states["filter"]))
-        self.assertFalse(CASES["filter"][1](states["filter"] | {"editor": True}))
 
     def test_checkpoint_requires_a_new_report_from_the_active_page(self):
         with Workspace() as workspace, ThreadPoolExecutor(1) as pool:

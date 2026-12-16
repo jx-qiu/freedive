@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Studio</title>
+<style>
+* {box-sizing:border-box}
+body {margin:0; background:#eff3f6; color:#213440; font:16px -apple-system,sans-serif; user-select:none; -webkit-user-select:none}
+header {display:grid; grid-template-columns:1fr auto 1fr; align-items:center; height:54px; padding:0 4%; background:#193d42; color:white}
+header span {text-align:right; color:#cee4df; font-size:14px}
+button {font:700 20px -apple-system,sans-serif; color:white; background:#316569; border:0; border-radius:8px; padding:7px 30px; cursor:pointer}
+canvas {display:block; margin:0 auto; width:min(98vw,calc((100dvh - 54px) * 1.44),1050px); height:auto; touch-action:none}
+</style>
+<header><strong>Shape tools</strong><button id="reset">Studio</button><span>Click Studio to reset</span></header>
+<canvas width="1440" height="1000"></canvas>
+<script>
+const config = __CONFIG__;
+const canvas = document.querySelector("canvas");
+const ctx = canvas.getContext("2d");
+ctx.scale(2,2);
+const {mode, seed} = config;
+const state = {ready:true, revision:0, mode, seed, textFocus:false};
+const colors = {red:"#dc3237", blue:"#1263ce", green:"#129257", purple:"#8b39b8"};
+const titles = {pick:"Select a piece", pattern:"Numbered selection", hold:"Press timer",
+                drag:"Layout editor", compose:"Layout editor"};
+const hints = {pick:"Click a piece to select it.", pattern:"Click to add a number. Click again to remove it.",
+               hold:"Press and release a piece to measure the duration.",
+               drag:"Drag any piece to an empty cell.", compose:"Drag any piece to an empty cell."};
+let down;
+function report() {
+  state.revision++;
+  state.pageFocus = document.hasFocus();
+  fetch("__ENDPOINT__", {method:"POST", body:JSON.stringify(state)});
+}
+const checkpoints = new EventSource("__ENDPOINT__");
+checkpoints.onmessage = e => {state.checkpoint = Number(e.data); report()};
+function text(value,x,y,size=18,align="left",color="#193d42") {
+  ctx.fillStyle=color;
+  ctx.font="600 "+size+"px -apple-system,sans-serif";
+  ctx.textAlign=align;
+  ctx.textBaseline="middle";
+  ctx.fillText(value,x,y);
+}
+function box(x,y,w,h,fill,stroke=null) {
+  ctx.beginPath();
+  ctx.roundRect(x,y,w,h,11);
+  ctx.fillStyle=fill;
+  ctx.fill();
+  if (stroke) {
+    ctx.lineWidth=3;
+    ctx.strokeStyle=stroke;
+    ctx.stroke();
+  }
+}
+function shape(piece,x,y) {
+  const [color,form] = piece.split(" ");
+  ctx.fillStyle = colors[color];
+  ctx.beginPath();
+  switch (form) {
+    case "circle": ctx.arc(x,y,35,0,Math.PI*2); break;
+    case "square": ctx.rect(x-32,y-32,64,64); break;
+    case "diamond":
+      ctx.moveTo(x,y-41); ctx.lineTo(x+41,y); ctx.lineTo(x,y+41); ctx.lineTo(x-41,y); break;
+    case "triangle":
+      ctx.moveTo(x,y-39); ctx.lineTo(x+41,y+32); ctx.lineTo(x-41,y+32); break;
+  }
+  ctx.fill();
+}
+function draw() {
+  ctx.clearRect(0,0,720,500);
+  text(state.preview ? "Reference layout" : titles[mode],25,34,25);
+  if (mode === "compose") {
+    box(491,10,204,46,"#1d5256");
+    text(state.preview ? "Return to editor" : "View reference",593,34,18,"center","white");
+  }
+  const pieces = state.preview ? config.reference : state.grid;
+  pieces.forEach((piece,index) => {
+    const x = 105 + index%4 * 170, y = 126 + Math.floor(index/4) * 120;
+    const number = state.selection.indexOf(piece)+1;
+    if (!piece) ctx.setLineDash([7,7]);
+    box(x-78,y-53,156,106,number ? "#d2f2e8" : piece ? "white" : "#e3eaef",
+        number ? "#165957" : piece ? null : "#9bacb8");
+    ctx.setLineDash([]);
+    if (piece) shape(piece,x,y);
+    if (number) {
+      box(x-72,y-47,30,30,"#193d42");
+      text(number,x-57,y-32,18,"center","white");
+    }
+  });
+  let status = state.preview ? "Read only" : hints[mode];
+  if (mode === "hold" && state.held) status = "Last press on "+state.held+"  ·  "+state.ms+" ms";
+  if (mode === "pick" && state.selection.length) status = "Selected  ·  "+state.selection[0];
+  if (mode === "pattern" && state.selection.length) status = state.selection.length+" selected. Click a piece to toggle its number.";
+  text(status,360,458,19,"center");
+}
+function reset() {
+  down = null;
+  Object.assign(state, {grid:config.grid.slice(), selection:[], held:null, ms:0, preview:false});
+  draw();
+  report();
+}
+function hit(event) {
+  const rect = canvas.getBoundingClientRect();
+  const x = (event.clientX-rect.left)*720/rect.width;
+  const y = (event.clientY-rect.top)*500/rect.height;
+  if (mode === "compose" && x>=491 && x<=695 && y>=10 && y<=56) return "switch";
+  if (state.preview || x<20 || x>=700 || y<66 || y>=426) return null;
+  return Math.floor((x-20)/170)+4*Math.floor((y-66)/120);
+}
+canvas.onpointerdown = e => {
+  const from = hit(e);
+  if (e.button !== 0 || from === null) return;
+  e.preventDefault();
+  canvas.setPointerCapture(e.pointerId);
+  down={from, start:e.timeStamp, id:e.pointerId};
+};
+canvas.onpointercancel = () => {down=null};
+canvas.onpointerup = e => {
+  if (!down || e.pointerId !== down.id) return;
+  const {from,start} = down;
+  down=null;
+  const to = hit(e), piece = state.grid[from];
+  if (from === "switch" && to === from) {
+    state.preview = !state.preview;
+  } else if (piece && (mode === "compose" || mode === "drag") && Number.isInteger(to) && !state.grid[to]) {
+    state.grid[to]=piece;
+    state.grid[from]=null;
+  } else if (piece && from === to) {
+    if (mode === "hold") {
+      state.held=piece;
+      state.ms=Math.round(e.timeStamp-start);
+    } else if (mode === "pick") {
+      state.selection=[piece];
+    } else if (mode === "pattern") {
+      const old = state.selection.indexOf(piece);
+      if (old === -1) state.selection.push(piece);
+      else state.selection.splice(old,1);
+    }
+  } else return;
+  draw();
+  report();
+};
+document.getElementById("reset").onclick = reset;
+reset();
+</script>
+</html>
