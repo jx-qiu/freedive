@@ -12,12 +12,23 @@ from urllib.request import urlopen
 
 from agent.actions import Command
 from agent.desktop import Desktop
-from tests.live_workspace import Boundary, LEVELS, Safari
+from tests.live_workspace import Boundary, LEVELS, Safari, run_cases
 from tests import desk, file_tasks, studio
 from tests.workspace import CASES, TASKS, Workspace
 
 
 class LiveBoundaryTests(IsolatedAsyncioTestCase):
+    async def test_setup_failure_is_ungraded_and_skips_remaining_cases(self):
+        screen = Safari(execute=True)
+        screen.new_window = AsyncMock(side_effect=TimeoutError)
+        args = Mock(cases=["studio-drag", "complete"], seed=42, trace=False)
+        with patch("builtins.print") as output:
+            self.assertEqual(await run_cases(screen, None, args), 1)
+        row, totals = [json.loads(call.args[0]) for call in output.call_args_list]
+        self.assertEqual((row["case"], row["status"], row["external"]), ("studio-drag", "fixture_error", None))
+        self.assertEqual(totals, dict(requested=2, cases=1, skipped=1, ungraded=1, success=0, review=0,
+                                      external=0, false_positive=0))
+
     async def test_saves_only_target_the_expected_textedit_window_and_text_area(self):
         screen = Safari(execute=True)
         screen.document = 37

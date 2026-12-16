@@ -263,7 +263,6 @@ async def trial(screen, model, name, args):
         except RuntimeError as error:
             status = ("turn_limit" if str(error).startswith("Turn limit") else
                       "model_stop" if str(error).startswith("Model requested") else type(error).__name__)
-        review = bool(answer)
         try:
             state = await asyncio.to_thread(workspace.checkpoint) if workspace else None
             if path:
@@ -272,10 +271,42 @@ async def trial(screen, model, name, args):
                 external = check(state) if page is None or state.get("seed") == args.seed else None
         except TimeoutError:
             external = None  # Unconfirmed state is neither success nor a false positive.
-        return dict(case=name, level=LEVELS[name], seed=args.seed if page or path else None, status=status,
-                    turns=len(agent.metrics), seconds=round(monotonic() - start, 2),
-                    success=review and external is True,
-                    review=review, external=external, false_positive=review and external is False)
+        return result_row(name, args.seed, status, len(agent.metrics), monotonic() - start, bool(answer), external)
+
+
+def result_row(name, seed, status, turns=0, seconds=0, review=False, external=None):
+    return dict(case=name, level=LEVELS[name], seed=None if name in workspace.CASES else seed,
+                status=status, turns=turns, seconds=round(seconds, 2), success=review and external is True,
+                review=review, external=external, false_positive=review and external is False)
+
+
+async def run_cases(screen, model, args):
+    requested = args.cases or list(LEVELS)
+    results = []
+    for name in requested:
+        if args.trace:
+            print("Starting", name, flush=True)
+        try:
+            if not results and any(case in CASES or case == "file-transfer" for case in requested):
+                await screen.new_window()
+                if args.trace:
+                    print("Test window", screen.owned, flush=True)
+            result = await trial(screen, model, name, args)
+        except (OSError, subprocess.SubprocessError, RuntimeError) as error:
+            # The runner could not establish a valid trial. Never continue
+            # posting input when window ownership or setup is uncertain.
+            result = result_row(name, args.seed, "fixture_error")
+            result["error"] = type(error).__name__
+        print(json.dumps(result), flush=True)
+        results.append(result)
+        if screen.stopped.is_set() or result["status"] in {
+            "fixture_error", "boundary_page_changed", "boundary_window_changed"
+        }:
+            break
+    totals = {k: sum(bool(r[k]) for r in results) for k in ("review", "external", "success", "false_positive")}
+    print(json.dumps(dict(requested=len(requested), cases=len(results), skipped=len(requested)-len(results),
+                          ungraded=sum(r["external"] is None for r in results), **totals)))
+    return 0 if totals["success"] == len(requested) else 1
 
 
 async def main(args):
@@ -284,25 +315,7 @@ async def main(args):
         await model.detect_vllm()
         print("Live desktop evaluation. Sending desktop images to", model.url.hostname, flush=True)
         async with Safari(execute=args.execute) as screen:
-            results = []
-            requested = args.cases or list(LEVELS)
-            if any(name in CASES or name == "file-transfer" for name in requested):
-                await screen.new_window()
-                if args.trace:
-                    print("Test window", screen.owned, flush=True)
-            for name in requested:
-                if args.trace:
-                    print("Starting", name, flush=True)
-                result = await trial(screen, model, name, args)
-                print(json.dumps(result), flush=True)
-                results.append(result)
-                if screen.stopped.is_set() or result["status"] in {"boundary_page_changed", "boundary_window_changed"}:
-                    break
-    totals = {k: sum(bool(r[k]) for r in results) for k in ("review", "external", "success", "false_positive")}
-    print(json.dumps(dict(requested=len(requested), cases=len(results), skipped=len(requested)-len(results),
-                          ungraded=sum(r["external"] is None for r in results), **totals)))
-    passed = len(results) == len(requested) and all(r["review"] and r["external"] for r in results)
-    return 0 if passed else 1
+            return await run_cases(screen, model, args)
 
 
 if __name__ == "__main__":
