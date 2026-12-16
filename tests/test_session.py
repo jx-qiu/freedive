@@ -47,6 +47,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.desktops = []
         self.pending = asyncio.Queue()
         self.logs = asyncio.Queue()
+        self.enterContext(patch.dict(os.environ, SKYDIVE_API_KEY_ENV=""))
         self.args = cli.options(["--base-url", "http://127.0.0.1:1/v1", "--model", "test",
                                  "--execute", "--task-id", "job"])
         self.enterContext(patch.object(cli, "Desktop", self.desktop))
@@ -139,6 +140,27 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.reader.feed_eof()
         await asyncio.wait_for(self.task, 2)
         self.assertTrue(closed.is_set())
+
+    async def test_missing_key_stops_before_session_without_prompting(self):
+        self.enterContext(patch.object(cli, "ROOT", self.state))
+        self.enterContext(patch.object(cli.sys.stdin, "isatty", return_value=True))
+        self.enterContext(patch.dict(os.environ, SKYDIVE_API_KEY="", OPENAI_API_KEY="unrelated"))
+        with self.assertRaisesRegex(ValueError, "Export SKYDIVE_API_KEY"):
+            await cli.main(self.args)
+        self.assertFalse(self.desktops)
+        self.assertFalse((self.state / ".state").exists())
+
+    async def test_select_existing_key_variable_for_noninteractive_preview(self):
+        self.enterContext(patch.object(cli, "ROOT", self.state))
+        self.enterContext(patch.object(cli.sys.stdin, "isatty", return_value=False))
+        self.enterContext(patch.dict(os.environ, SKYDIVE_API_KEY="unused",
+                                     SKYDIVE_API_KEY_ENV="TOKENLINK_API_KEY", TOKENLINK_API_KEY="local-test"))
+        options = ["--base-url", "https://gateway.invalid/v1", "--model", "test", "--task", "Read title"]
+        with patch.object(cli, "session") as run:
+            await cli.main(cli.options(options))
+            model = run.await_args.args[1]
+            self.assertEqual(model._client.headers["authorization"], "Bearer local-test")
+        self.assertEqual(cli.options(options + ["--api-key-env", "OTHER_KEY"]).api_key_env, "OTHER_KEY")
 
     async def test_terminal_from_start_to_quit_with_no_real_capture_or_network(self):
         master, slave = pty.openpty()

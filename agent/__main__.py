@@ -2,7 +2,6 @@
 import argparse
 import asyncio
 from contextlib import ExitStack
-import getpass
 import json
 import os
 import secrets
@@ -19,6 +18,8 @@ def options(argv=None):
     parser.add_argument("--base-url", default=os.environ.get("SKYDIVE_BASE_URL"),
                         help="Responses API root including /v1, or full endpoint")
     parser.add_argument("--model", default=os.environ.get("SKYDIVE_MODEL"))
+    parser.add_argument("--api-key-env", default=os.getenv("SKYDIVE_API_KEY_ENV") or "SKYDIVE_API_KEY",
+                        help="name of the environment variable holding the key (default SKYDIVE_API_KEY)")
     parser.add_argument("--reasoning", choices=("none", "adaptive"), default=os.getenv("SKYDIVE_REASONING", "none"),
                         help="use adaptive only if the endpoint supports native adaptive effort")
     parser.add_argument("--execute", action="store_true", help="act in background apps with a separate cursor")
@@ -30,6 +31,8 @@ def options(argv=None):
     args = parser.parse_args(argv)
     if not args.base_url or not args.model:
         parser.error("provide --base-url and --model or set SKYDIVE_BASE_URL and SKYDIVE_MODEL")
+    if not args.api_key_env.isidentifier():
+        parser.error("--api-key-env must be an environment variable name")
     if args.turns < 1 or not args.timeout > 0:
         parser.error("--turns and --timeout must be positive")
     return args
@@ -109,17 +112,15 @@ async def session(args, model, state, reader=None, log=print):
 
 
 async def main(args):
-    os.umask(0o077)
-    state = ROOT / ".state"
-    state.mkdir(exist_ok=True)
+    key = os.environ.get(args.api_key_env)
+    if not key:
+        raise ValueError(f"Export {args.api_key_env} before starting the agent")
     interactive = sys.stdin.isatty()
     if not interactive and not args.task:
         raise ValueError("Supply --task when running without a terminal")
-    key = os.environ.get("SKYDIVE_API_KEY")
-    if not key:
-        if not interactive:
-            raise ValueError("Set SKYDIVE_API_KEY in this shell")
-        key = getpass.getpass("Responses API key (hidden): ")
+    os.umask(0o077)
+    state = ROOT / ".state"
+    state.mkdir(exist_ok=True)
     async with Responses(args.base_url, args.model, key, system_curl=True, reasoning=args.reasoning) as model:
         mode = "Background control" if args.execute else "Preview only"
         print(f"{mode} · full display sent to {model.url.host} · {args.model!r} · reasoning {args.reasoning}", flush=True)
@@ -141,5 +142,5 @@ if __name__ == "__main__":
         sys.exit("Stopped")
     except TimeoutError:
         sys.exit("Timed out waiting for the desktop or the model.")
-    except (ValueError, RuntimeError, OSError, EOFError) as error:
+    except (ValueError, RuntimeError, OSError) as error:
         sys.exit(f"Stopped · {error}")

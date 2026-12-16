@@ -14,13 +14,15 @@ Both of you still share a desktop, clipboard and the state of each app. Editing 
 
 Run these commands from the project folder in a logged-in macOS desktop session. Setup uses Swift 6 Command Line Tools, Git, Make, and uv with Python 3.13. The first build downloads the pinned native client and Python dependencies.
 
+Export `SKYDIVE_API_KEY` in your shell before starting. If your key already has another variable name, [select it once](#configuration) in `local.mk`. Live and preview sessions never prompt for a key.
+
 ```sh
 make doctor
 make live
 ```
 
 1. Check the output of `make doctor`. Enable Screen Recording and Accessibility for your terminal or the client listed by macOS in System Settings → Privacy & Security. Confirm that Screen Recording and Post events pass. Enable Input Monitoring for the global double-Escape stop shortcut. Reopen the terminal if macOS asks.
-2. Enter the API key at the hidden prompt. The ignored `local.mk` on this Mac supplies the endpoint and model. Configuration for other checkouts is below.
+2. Run `make live`. The ignored `local.mk` on this Mac supplies the endpoint and model. The terminal shows the destination host and waits for your instruction.
 3. Move the pointer onto the display you want to use. Enter an instruction and press Return. Keep the relevant windows on that display. The native client uses the full display under the pointer when each instruction starts.
 4. To steer the agent, return to the terminal, type the correction and press Return. The agent also waits for follow-ups after finishing. Each instruction gets a fresh set of screen observations and keeps the session's memory.
 
@@ -48,6 +50,14 @@ Actions already posted to macOS cannot be recalled. The agent shuts down capture
 
 ## Configuration
 
+By default, both the CLI and Make read the exported variable `SKYDIVE_API_KEY`. For a key already exported as `TOKENLINK_API_KEY`, add this line to the project's Git-ignored `local.mk` so every `make live` and `make preview` uses it.
+
+```make
+SKYDIVE_API_KEY_ENV = TOKENLINK_API_KEY
+```
+
+Use only the variable name here. Keep the key itself in your environment. When using Python directly, pass `--api-key-env TOKENLINK_API_KEY` or export `SKYDIVE_API_KEY_ENV=TOKENLINK_API_KEY`. An unset or empty key stops startup before capture. The offline demos need no key.
+
 Set the following in your shell to override `local.mk` or to use the Python CLI directly. Use a vision-capable model with a streaming Responses API endpoint. The example values are placeholders.
 
 ```sh
@@ -61,7 +71,7 @@ The endpoint can end in `/v1` or `/responses`. The client requires HTTPS outside
 
 The client sends `reasoning.effort=none` on visual turns and memory summaries. The tested TokenLink `hy4-high-tps` deployment accepted `none` and rejected `adaptive` and `auto`. When switching to an endpoint that supports native `reasoning.effort=adaptive`, set `SKYDIVE_REASONING=adaptive` or pass `--reasoning adaptive`. The client sends that setting directly. It does not run a separate model to decide how much reasoning to use.
 
-- Omit `--execute` for preview. Omit `--task` to wait for the first terminal prompt. A noninteractive invocation runs one instruction and needs `--task` and `SKYDIVE_API_KEY`. Keep credentials out of files and command arguments.
+- Omit `--execute` for preview. Omit `--task` to wait for the first terminal prompt. A noninteractive invocation runs one instruction and needs `--task`.
 - Pass `--task-id ID` with a previously printed session ID to continue with its history and files. Enter a new prompt as usual. A restart preserves text memory and observes the current desktop.
 - `--turns` and `--timeout` default to 20 model turns and 180 seconds per instruction. Time waiting for user input is excluded. `--budget` controls the text memory estimate. Run `.venv/bin/python -m agent --help` for details.
 
