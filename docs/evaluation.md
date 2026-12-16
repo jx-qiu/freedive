@@ -1,4 +1,6 @@
-# Live desktop evaluation
+# Historical dashboard evaluation
+
+See the [current benchmark](benchmarks.md) for the 28-task suite and latest results. This page records earlier evaluations on the original 13 dashboard tasks. The command below selects that subset under today's stricter checks.
 
 The [task definitions and scoring rules](../tests/workspace.py) run against a [local dashboard](../tests/workspace.html) in a new Safari window. The browser reports its state to a temporary server on loopback. Only the test runner receives that state. The agent sees its normal desktop and keyboard window, with the same instructions it uses for other tasks.
 
@@ -11,10 +13,11 @@ make setup
 env -u SKYDIVE_API_KEY -u SKYDIVE_API_KEY_ENV \
   SKYDIVE_BASE_URL=http://localhost:8000/v1/responses \
   SKYDIVE_MODEL=DeepSeek-V4.1-Flash-1214 SKYDIVE_REASONING=none \
-  SKYDIVE_FOREGROUND=1 .venv/bin/python -m tests.live_workspace --execute --turns 24 --trace
+  SKYDIVE_FOREGROUND=1 .venv/bin/python -m tests.live_workspace --execute --turns 24 --trace \
+  focus complete filter sort reorder create details handoff triage copy compare adjust rollup
 ```
 
-Append case names to run a subset. Omit `SKYDIVE_FOREGROUND=1` to test background behavior. The runner leaves its new window open. It rejects pointer input outside the captured test window, checks for dashboard controls and restricts keyboard input. These checks limit the test and can stop a task that would otherwise continue. They are not a sandbox. The normal agent has no dashboard-specific checks.
+Replace the case list to run a subset. Omit `SKYDIVE_FOREGROUND=1` to test background behavior. The runner leaves its new window open. It rejects pointer input outside the captured test window, checks for dashboard controls and restricts keyboard input. These checks limit the test and can stop a task that would otherwise continue. They are not a sandbox. The normal agent has no dashboard-specific checks.
 
 Each case starts on a fresh page with Safari already selected, independent in-memory task history and a default 120-second deadline. Navigation to the test page is setup. The runner checks results using a fresh report from the page after the agent stops.
 
