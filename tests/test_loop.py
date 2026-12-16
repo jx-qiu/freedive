@@ -354,6 +354,32 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Keyboard window changed during final check", model.requests[1][1])
         self.assertEqual([call[0] for call in model.checks], [PLAN, REVIEW])
 
+    async def test_review_can_compare_before_and_after_scrolling_only_in_the_same_window(self):
+        first = Frame.decode(1, jpeg(), window_id=33)
+        last = Frame.decode(2, jpeg("black"), window_id=33)
+        other = Frame.decode(3, jpeg("black"), window_id=44)
+
+        async def observe(**_):
+            self.screen.keyboard_window = next(windows)
+            return self.screen.current, {"keyboard_target": "Editor"}
+
+        self.screen.observe = observe
+        for target, extra in [(last, True), (first, False), (other, False)]:
+            windows = iter([first, target, target])
+            model = Model(["scroll 2 down"], ['done "Read"'])
+            agent = self.agent(model)
+            await agent.run()
+            self.assertEqual(len(model.requests[1][2]), 2)
+            _, prompt, images, _ = model.checks[-1]
+            self.assertEqual(images[1:], (target.source, first.source) if extra else (target.source,))
+            self.assertEqual("before the last scroll" in prompt, extra)
+            self.assertEqual(agent.metrics[-1]["review"][0]["images"], len(images))
+
+        windows = iter([first, last, last, last])
+        model = Model(["scroll 2 down"], ["press down"], ['done "Read"'])
+        await self.agent(model).run()
+        self.assertEqual(len(model.checks[-1][2]), 2)
+
     async def test_changed_screen_invalidates_pending_done(self):
         model = Model(['done "First"\n', lambda: self.screen.push(2, jpeg("black"))],
                       ['done "Second"'])
