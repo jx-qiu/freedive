@@ -77,11 +77,60 @@ class MemoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(a.read("notes/rows"), "replaced")
         self.assertFalse((self.path.parent / "notes").exists())
         self.assertEqual(a.history(0), "")
-        with self.assertRaises(ValueError):
-            self.memory("first", "different goal")
         for name in ("", "/etc/file", "a/../b", "a//b", "a\\b", "a\nfile"):
             with self.subTest(name=name), self.assertRaises(ValueError):
                 a.write(name, "bad")
+
+    async def test_followups_persist_across_compaction_and_restart(self):
+        m = self.memory(goal="Find the invoice.")
+        m.write("amount", "42")
+        m.record("acked", "click 8 15")
+        m.instruct("Copy the amount into Notes.")
+        self.assertTrue(m.context().startswith("Goal: Copy the amount into Notes.\n"))
+        self.assertIn("previous request: Find the invoice.", m.context())
+        self.assertIn("acked: click 8 15", m.context())
+        m.close()
+
+        resumed = self.memory(goal="改用 TextEdit。")
+        self.assertEqual(resumed.goal, "改用 TextEdit。")
+        self.assertIn("previous request: Copy the amount into Notes.", resumed.history(3))
+        self.assertEqual(resumed.read("amount"), "42")
+        for index in range(70):
+            resumed.record("step", f"processed row {index}")
+        summarize = AsyncMock(return_value="Earlier rows processed.")
+        self.assertTrue(await resumed.compact_if_needed(summarize))
+        self.assertTrue(resumed.context().startswith("Goal: 改用 TextEdit。\n"))
+        self.assertLessEqual(len(resumed.context().encode()), 512 * 3)
+        history = resumed.history(3, before=4)
+        self.assertIn("previous request: Find the invoice.", history)
+        self.assertIn("previous request: Copy the amount into Notes.", history)
+        before = resumed.context()
+        resumed.close()
+        again = self.memory(goal="改用 TextEdit。")
+        self.assertEqual(again.context(), before)
+        self.assertNotIn("previous request: 改用 TextEdit。", again.history(1))
+
+    def test_invalid_followup_leaves_goal_and_history_intact(self):
+        m = self.memory(budget=160, goal="a" * 96)
+        for invalid in ("  ", "a" * 97):
+            with self.assertRaises(ValueError):
+                m.instruct(invalid)
+        self.assertEqual(m.goal, "a" * 96)
+        self.assertEqual(m.history(1), "")
+
+    async def test_instruction_arriving_during_summary_discards_stale_result(self):
+        m = self.memory()
+        for index in range(64):
+            m.record("step", f"row {index}")
+
+        async def summarize(text):
+            self.memory(goal="Stop at row 64.")
+            return "Now continue to row 65."
+
+        self.assertFalse(await m.compact_if_needed(summarize))
+        self.assertEqual(m.window_index, 0)
+        self.assertTrue(m.context().startswith("Goal: Stop at row 64.\n"))
+        self.assertNotIn("continue to row 65", m.context())
 
     def test_history_pages_exclude_cursor_and_other_tasks(self):
         a, b = self.memory("a"), self.memory("b")

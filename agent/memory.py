@@ -23,22 +23,15 @@ def _clip(text: str, limit: int) -> str:
 
 
 class Memory:
-    """One immutable goal per task. Call compact_if_needed between actions."""
+    """One active user instruction per session, with previous requests in history."""
 
     def __init__(self, path: str | Path, task_id: str, goal: str, budget: int = 12000, recent: int = 16):
         if not task_id.strip() or not task_id.isprintable() or len(task_id) > 256:
             raise ValueError("invalid task id")
-        if not goal.strip():
-            raise ValueError("empty goal")
         if budget < 128 or recent < 0:
             raise ValueError("budget must be at least 128 tokens and recent must be nonnegative")
         self.task_id = task_id
-        self.goal = goal
         self._limit = budget * 3
-        if _size(goal) > self._limit // 5:
-            raise ValueError(
-                f"goal exceeds {self._limit // 5} UTF-8 bytes. Shorten it or increase the memory budget"
-            )
         self._recent = recent
         self._db = sqlite3.connect(path)
         try:
@@ -56,10 +49,7 @@ class Memory:
                     task TEXT NOT NULL, name TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(task, name)
                 );
             """)
-            with self._db:
-                self._db.execute("INSERT OR IGNORE INTO tasks(task, goal) VALUES (?, ?)", (task_id, goal))
-                if self._db.execute("SELECT goal FROM tasks WHERE task=?", (task_id,)).fetchone()[0] != goal:
-                    raise ValueError("task id already belongs to a different goal")
+            self.instruct(goal)
         except Exception:
             self.close()
             raise
@@ -67,10 +57,32 @@ class Memory:
     def close(self) -> None:
         self._db.close()
 
-    def _state(self) -> tuple[int, int, str]:
+    def instruct(self, text: str) -> None:
+        """Archive the prior request and pin the new instruction atomically."""
+        if not text.strip():
+            raise ValueError("empty goal")
+        if _size(text) > self._limit // 5:
+            raise ValueError(
+                f"goal exceeds {self._limit // 5} UTF-8 bytes. Shorten it or increase the memory budget"
+            )
+        with self._db:
+            self._db.execute("""
+                INSERT INTO events(task, kind, body)
+                SELECT task, 'previous request', goal FROM tasks WHERE task=? AND goal<>?
+            """, (self.task_id, text))
+            self._db.execute("""
+                INSERT INTO tasks(task, goal) VALUES (?, ?)
+                ON CONFLICT(task) DO UPDATE SET goal=excluded.goal
+            """, (self.task_id, text))
+
+    def _state(self) -> tuple[int, int, str, str]:
         return self._db.execute(
-            "SELECT window_index, through, summary FROM tasks WHERE task=?", (self.task_id,)
+            "SELECT window_index, through, summary, goal FROM tasks WHERE task=?", (self.task_id,)
         ).fetchone()
+
+    @property
+    def goal(self) -> str:
+        return self._state()[3]
 
     @property
     def window_index(self) -> int:
@@ -131,9 +143,9 @@ class Memory:
         """One page of events in chronological order, including prior windows."""
         return self._tail(0, self._limit, n, before - 1)
 
-    def _header(self, window: int, through: int, summary: str) -> str:
+    def _header(self, window: int, through: int, summary: str, goal: str) -> str:
         limit = self._limit
-        header = f"Goal: {self.goal}\nWindow: {window}\n"
+        header = f"Goal: {goal}\nWindow: {window}\n"
         if summary:
             header += f"Summary: {_clip(summary, limit // 8)}\n"
         # Notes already in the active window are shown with the other events.
@@ -151,8 +163,8 @@ class Memory:
         return header + "Recent events:\n"
 
     def context(self) -> str:
-        window, through, summary = self._state()
-        header = self._header(window, through, summary)
+        window, through, summary, goal = self._state()
+        header = self._header(window, through, summary, goal)
         return header + self._tail(through, self._limit - _size(header))
 
     async def compact_if_needed(self, summarize: Callable[[str], Awaitable[str]]) -> bool:
@@ -166,8 +178,8 @@ class Memory:
         if newest is None:
             return False
         while True:
-            window, through, summary = self._state()
-            header = self._header(window, through, summary)
+            window, through, summary, goal = self._state()
+            header = self._header(window, through, summary, goal)
             size = _size(header)
             batch = []
             for event in self._events(through, newest_first=False, through=newest):
@@ -200,8 +212,8 @@ class Memory:
             with self._db:
                 update = self._db.execute("""
                     UPDATE tasks SET summary=?, through=?, window_index=window_index+1
-                    WHERE task=? AND window_index=?
-                """, (result, end, self.task_id, window))
+                    WHERE task=? AND window_index=? AND goal=?
+                """, (result, end, self.task_id, window, goal))
             if not update.rowcount:
                 return changed
             changed = True
