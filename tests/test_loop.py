@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock
 
 from PIL import Image
 
-from agent.loop import Agent, SUMMARY, SYSTEM
+from agent.loop import Agent, PLAN, REVIEW, SUMMARY, SYSTEM
 from agent.memory import Memory
 from agent.vision import Screen
 
@@ -26,12 +26,19 @@ class Model:
 
     usage = {}
 
-    def __init__(self, *turns):
+    def __init__(self, *turns, plan="", reviews=()):
         self.turns = iter(turns)
+        self.plan = plan
+        self.reviews = iter(reviews)
+        self.checks = []
         self.requests = []
         self.closed = 0
 
-    async def stream(self, system, prompt, images=(), *, max_output_tokens):
+    async def stream(self, system, prompt, images=(), *, max_output_tokens, pattern=None):
+        if system in (PLAN, REVIEW):
+            self.checks.append((system, prompt, images, pattern))
+            yield self.plan if system == PLAN else next(self.reviews, "OK")
+            return
         self.requests.append((system, prompt, images))
         chunks = next(self.turns, None)
         if chunks is None:
@@ -95,8 +102,32 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
                          ["press cmd+a", 'type "Maya"', "press enter"])
         system, prompt, _ = model.requests[0]
         for hint in ("nano", "pico", "terminal", "compile", "python", "hello world", "exactly one"):
-            self.assertNotIn(hint, (system + prompt).lower())
+            self.assertNotIn(hint, (system + prompt + PLAN + REVIEW).lower())
         self.assertIn("acked: press enter", model.requests[1][1])
+
+    async def test_plan_is_advisory_and_review_uses_real_evidence(self):
+        self.memory.instruct("Select a report and check its title.")
+        proposal = 'click 90 100'
+        model = Model(['done "Selected"'], ['click 40 20'], ['done "Report Q2"'],
+                      plan=proposal, reviews=["The title is missing.", "OK"])
+        self.screen.dispatch.side_effect = self.refresh_after_action
+        self.assertEqual(await self.agent(model).run(), "Report Q2")
+        self.screen.dispatch.assert_awaited_once()
+        self.assertEqual(self.screen.dispatch.await_args.args[0].line, "click 40 20")
+        self.assertIn(proposal, model.requests[0][1])
+        self.assertNotIn(proposal, model.requests[1][1])
+        self.assertIn("The title is missing.", model.requests[1][1])
+        self.assertEqual([s for s, *_ in model.checks], [PLAN, REVIEW, REVIEW])
+        self.assertIn(f"Goal: {self.memory.goal}", model.checks[0][1])
+        self.assertIn("previous request: Review the list.", model.checks[0][1])
+        self.assertEqual(model.checks[0][2], ())
+        for _, prompt, images, pattern in model.checks[1:]:
+            self.assertNotIn(proposal, prompt)
+            self.assertIsNone(pattern)
+            self.assertEqual(len(images), 1)
+        self.assertIn("acked: click 40 20", model.checks[-1][1])
+        self.assertNotIn("reported: Selected", self.memory.history(10))
+        self.assertIn("reported: Report Q2", self.memory.history(10))
 
     async def test_screen_change_mid_batch_skips_remaining_actions(self):
         model = Model(['type "Maya"\n', lambda: self.screen.push(2, jpeg("black")),

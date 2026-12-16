@@ -50,6 +50,8 @@ Include the original expression on the same line.
 
 Actions already posted to macOS cannot be recalled. The agent shuts down capture between instructions. It never sends a partially received command after an interruption.
 
+The native client looks up the app hosting the instruction prompt through the process tree and blocks agent input to that process. If the agent opens the same app, macOS launches a separate background instance and the client reuses it for the rest of that instruction. This keeps commands meant for a shell from becoming new instructions. Apps that refuse a separate instance can return `cannot_isolate_instruction_window`. This separates keyboard input only. Both instances still have access to the same files.
+
 ## Configuration
 
 By default, both the CLI and Make read the exported variable `SKYDIVE_API_KEY`. For a key already exported as `TOKENLINK_API_KEY`, add this line to the project's Git-ignored `local.mk` so every `make live` and `make preview` uses it.
@@ -75,7 +77,7 @@ The client defaults to `reasoning.effort=none` on visual turns and memory summar
 
 - Omit `--execute` for preview. Omit `--task` to wait for the first terminal prompt. A noninteractive invocation runs one instruction and needs `--task`.
 - Pass `--task-id ID` with a previously printed session ID to continue with its history and files. Enter a new prompt as usual. A restart preserves text memory and observes the current desktop.
-- Each instruction can take up to 1,000 model turns (`--turns`) or 180 seconds (`--timeout`), whichever comes first. Time waiting for user input is excluded. To allow more time, use the CLI with a longer timeout, for example `.venv/bin/python -m agent --execute --timeout 3600`. `--budget` controls the text memory estimate.
+- Each instruction can take up to 1,000 action turns (`--turns`) or 180 seconds (`--timeout`), whichever comes first. The timeout includes planning, compaction and completion checks and excludes time waiting for user input. To allow more time, use the CLI with a longer timeout, for example `.venv/bin/python -m agent --execute --timeout 3600`. `--budget` controls the text memory estimate.
 
 The model can return **one to six actions per observation**, one per line. It can group predictable steps on the same target, such as selecting a field's contents, typing a query and pressing Return. Opening an app, clicking, scrolling, pressing a focus-changing key, waiting, inspecting or retrieving memory ends the batch so the next decision uses a fresh observation. The model reports completion or a blocker on a separate turn with `done` or `stop`.
 
@@ -93,7 +95,7 @@ env -u SKYDIVE_API_KEY -u SKYDIVE_API_KEY_ENV \
   SKYDIVE_MODEL=DeepSeek-V4.1-Flash-1214 SKYDIVE_REASONING=none make live
 ```
 
-On loopback the CLI checks the adjacent `/models` endpoint once. If the configured model advertises `owned_by: vllm`, the startup line shows `vLLM action grammar`. Visual requests disable tool calls and use constrained decoding at temperature zero to enforce batch size and observation boundaries. The agent still validates arguments locally. Text summaries and other providers use regular Responses requests.
+On loopback the CLI checks the adjacent `/models` endpoint once. If the configured model advertises `owned_by: vllm`, the startup line shows `vLLM action grammar`. The client disables tool calls and requests temperature zero. Only action requests use constrained decoding to enforce batch size and observation boundaries. The agent still validates arguments locally.
 
 ## Writing and running code
 
@@ -115,6 +117,10 @@ After input, the planner compares the frame's capture time with the time macOS p
 
 ## Agent design
 
+The same model drafts a short plan from the goal and task history before the first observation. The plan stays in memory for that instruction and offers guidance only. Only the action stream can send desktop input.
+
+In live mode, a proposed `done` triggers a separate check against the current goal, action record and the images used for that decision. This check excludes the proposed plan. If the model identifies an unmet requirement, the planner records the feedback, discards the proposed plan and observes again. This costs one extra request at the start and one per proposed completion. The check relies on the model's interpretation of the evidence.
+
 - [Session](agent/__main__.py) listens to terminal input while the model streams. A correction cancels the request, closes the native connection and starts the new instruction with the same SQLite memory. A local interruption closes the current connection and drops pending commands.
 - [Desktop](agent/desktop.py) connects to a [pinned Freefall client](https://github.com/walidboulanouar/freefall/tree/e369e3ecf6733df6e6de389d2050f487c8f361cf/app) over a private loopback WebSocket. The [patch](native/freefall.patch) keeps the visual pointer independent, excludes both cursors from screen capture and routes keyboard actions to the agent's selected process. See the [Freefall license](docs/FREEFALL-LICENSE.txt).
 - [Vision](agent/vision.py) keeps the newest frame. An active observation holds its own frame for comparison until the planner finishes using it. The normal full-screen image fits within 768 tiles of 32 × 32 pixels. An `inspect` command can request a higher-resolution full screen or add a detail crop of up to 2,048 tiles for one turn. Action coordinates map back through the crop. Provider token counts may differ from tile counts.
@@ -124,7 +130,7 @@ After input, the planner compares the frame's capture time with the time macOS p
 
 ## Tests and local state
 
-Each completed, empty or failed model turn in `.state/metrics.jsonl` includes its status, the source of any text, counts of recognized response event types and any reported token usage. Unknown event types are grouped under `other`. Failed attempts include the exception class. Diagnostics omit raw event bodies, exception messages, prompts and images.
+Each completed, empty or failed action turn in `.state/metrics.jsonl` includes its status, the source of any text, counts of recognized response event types and any reported token usage. The `planning`, `summaries` and `review` entries record timing and usage for the extra calls separately. Unknown event types are grouped under `other`. Failed attempts include the exception class. Diagnostics omit raw event bodies, exception messages, prompts and images.
 
 `make test` covers steering during a partial response, desktop observations, native command boundaries, interruption, compaction, and a 100-step memory test. `make pointer-test` exercises window visibility, Swift event routing, independent pointer movement and double Escape using synthetic windows and a recording backend. `make check` includes both suites, the [AppKit directory](tests/demo.py) and native dry-run commands using synthetic gray frames. These checks do not drive other apps or transmit desktop screenshots.
 

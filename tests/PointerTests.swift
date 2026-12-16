@@ -5,6 +5,22 @@ import Testing
 @testable import FreefallCore
 
 @Suite struct PointerTests {
+    @Test func controllerDoesNotReceiveInputOrBecomeKeyboardTarget() {
+        let poster = RecordingPoster()
+        let executor = FreefallClient.Executor(mode: .background, poster: poster)
+        executor.preferAX = false
+        executor.controller = ControlHost(pid: 900001, url: URL(fileURLWithPath: "/Applications/Console.app"))
+        executor.windowPID = { _ in 900001 }
+        let display = DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 300, heightPt: 100, scale: 2)
+        let mapping = Mapping(shotW: 600, shotH: 200, display: display)
+        let click = executor.execute(.click(x: 120, y: 80, button: .left, count: 1), mapping: mapping)
+        #expect(click.error == "instruction_window")
+        #expect(executor.targetPID(at: nil) == nil)
+        #expect(!executor.execute(.type(text: "test"), mapping: mapping).ok)
+        #expect(!executor.execute(.press(keys: ["enter"]), mapping: mapping).ok)
+        #expect(poster.log.isEmpty)
+    }
+
     @Test func keyboardFollowsClicksAndOpensOnly() {
         let poster = RecordingPoster()
         let executor = FreefallClient.Executor(mode: .background, poster: poster)

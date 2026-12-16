@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 import httpx
 
+from agent.actions import BATCH_PATTERN
 from agent.responses import ResponseError, Responses
 
 
@@ -81,9 +82,10 @@ class ResponsesTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(client._http, "get", return_value=models) as get:
             await client.detect_vllm()
             self.assertTrue(get.await_args.args[0].endswith("/v1/models"))
-        await read(client, (b"screen", b"window"))
+        await read(client, (b"screen", b"window"), pattern=BATCH_PATTERN)
+        await read(client, (b"screen",))
         await read(client)
-        (headers, action), (_, summary) = self.requests
+        (headers, action), (_, review), (_, summary) = self.requests
         self.assertFalse(any(h.lower().startswith("authorization:") for h in headers))
         self.assertEqual(action["tool_choice"], "none")
         grammar = re.compile(action["structured_outputs"]["regex"])
@@ -98,7 +100,7 @@ class ResponsesTests(unittest.IsolatedAsyncioTestCase):
                       "Here's my plan", 'type "x" press enter'):
             self.assertIsNone(grammar.fullmatch(batch), batch)
         self.assertNotIn("structured_outputs", summary)
-        self.assertNotIn("tool_choice", summary)
+        self.assertNotIn("structured_outputs", review)
 
     async def test_no_vendor_extensions_without_matching_vllm_model(self):
         client = await self.endpoint()
@@ -106,7 +108,7 @@ class ResponsesTests(unittest.IsolatedAsyncioTestCase):
                 {"id": "other", "owned_by": "vllm"}, {"id": "test-model", "owned_by": "gateway"}]})):
             with patch.object(client._http, "get", return_value=result):
                 await client.detect_vllm()
-            await read(client, (b"image",))
+            await read(client, (b"image",), pattern=BATCH_PATTERN)
             self.assertNotIn("structured_outputs", self.requests[-1][1])
         async with aclosing(Responses(BASE, "model", KEY)) as remote:
             with patch.object(remote._http, "get") as get:

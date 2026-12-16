@@ -9,6 +9,8 @@ from contextlib import asynccontextmanager, suppress
 
 from PIL import Image, ImageChops
 
+from agent.loop import PLAN, REVIEW
+
 
 class _Search:
     def __init__(self):
@@ -19,6 +21,10 @@ class _Search:
         message, = request["input"]
         *images, text = message["content"]
         prompt = text["text"]
+        if request["instructions"] == PLAN:
+            return ["Search the directory, then check the filtered results."]
+        if request["instructions"] == REVIEW:
+            return ["OK"]
         if not images:
             return ["Query saved. Check the heading after submitting."]
 

@@ -14,8 +14,6 @@ from urllib.parse import SplitResult, urlsplit
 import httpx
 import truststore
 
-from .actions import BATCH_PATTERN
-
 
 class ResponseError(RuntimeError):
     """A request failed. Messages are safe to display without logging provider data."""
@@ -189,7 +187,8 @@ class Responses:
         await self._http.aclose()
 
     async def stream(
-        self, system: str, prompt: str, images: tuple[bytes, ...] = (), max_output_tokens: int = 512
+        self, system: str, prompt: str, images: tuple[bytes, ...] = (), max_output_tokens: int = 512,
+        *, pattern: str | None = None,
     ) -> AsyncIterator[str]:
         self.usage = {}
         counts = Counter()
@@ -211,9 +210,10 @@ class Responses:
             "store": False,
             "stream": True,
         }
-        if self.vllm and images:
-            # The controller expects text actions. Summaries remain free-form.
-            body.update(tool_choice="none", temperature=0, structured_outputs={"regex": BATCH_PATTERN})
+        if self.vllm:
+            body.update(tool_choice="none", temperature=0)
+            if pattern:
+                body["structured_outputs"] = {"regex": pattern}
         deadline = asyncio.get_running_loop().time() + self.timeout
         try:
             async with aclosing(_events(self._http, self.url.geturl(), body)) as events:

@@ -15,7 +15,7 @@ from websockets.asyncio.client import connect
 
 from agent.actions import Command
 from agent.desktop import Desktop
-from agent.loop import Agent
+from agent.loop import Agent, PLAN
 from agent.memory import Memory
 from tests.test_loop import Model
 
@@ -92,6 +92,8 @@ class Planner:
         self.closed = asyncio.Event()
 
     async def stream(self, *args, **kwargs):
+        if args[0] == PLAN:
+            return
         self.started.set()
         try:
             if self.block:

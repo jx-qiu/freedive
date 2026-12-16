@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import patch
 
 from agent import __main__ as cli
+from agent.loop import PLAN, REVIEW
 from agent.memory import Memory
 from agent.vision import Screen
 from tests.test_loop import jpeg
@@ -57,7 +58,10 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.desktops.append(VirtualDesktop(len(self.desktops)))
         return self.desktops[-1]
 
-    async def stream(self, system, prompt, images, **kwargs):
+    async def stream(self, system, prompt, images=(), **kwargs):
+        if system in (PLAN, REVIEW):
+            yield "OK" if system == REVIEW else "Inspect the window."
+            return
         self.assertEqual(len(images), 1)
         tokens = asyncio.Queue()
         closed = asyncio.Event()
@@ -152,7 +156,10 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.dict(os.environ, SKYDIVE_API_KEY="test-key"))
         self.args.task = "private goal"
 
-        async def events(*_):
+        async def events(client, url, body):
+            if body["instructions"] == PLAN:
+                yield {"type": "response.completed", "response": {}}
+                return
             screen = self.desktops[-1]
             yield {"type": "response.created"}
             if screen.current.seq == 1:

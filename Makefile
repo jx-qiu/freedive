@@ -37,7 +37,7 @@ test: .venv/.installed
 
 client: $(CLIENT)
 
-$(CLIENT): native/freefall.patch native/DesktopObservation.swift Makefile
+$(CLIENT): native/freefall.patch native/DesktopObservation.swift native/ControlHost.swift Makefile
 	mkdir -p .build
 	@if ! test -d $(FREEFALL)/.git; then \
 		git clone --filter=blob:none --no-checkout https://github.com/walidboulanouar/freefall.git $(FREEFALL) && \
@@ -47,7 +47,7 @@ $(CLIENT): native/freefall.patch native/DesktopObservation.swift Makefile
 	test "$$(git -C $(FREEFALL) rev-parse HEAD)" = "$(REV)"
 	git -C $(FREEFALL) apply --reverse --check --quiet "$(CURDIR)/native/freefall.patch" || \
 		git -C $(FREEFALL) apply "$(CURDIR)/native/freefall.patch"
-	cp native/DesktopObservation.swift $(FREEFALL)/app/Sources/FreefallClient/
+	cp native/DesktopObservation.swift native/ControlHost.swift $(FREEFALL)/app/Sources/FreefallClient/
 	swift build --package-path $(FREEFALL)/app --product freefall-client -c debug
 
 doctor: client
