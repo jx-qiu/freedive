@@ -75,7 +75,10 @@ async def session(args, model, state, reader=None, log=print):
     task_id = args.task_id or secrets.token_hex(6)
     log(f"Session {task_id!r}")
     if reader:
-        log("Enter instructions at any time. /stop pauses, /resume continues, /quit exits.")
+        if args.execute and os.getenv("SKYDIVE_FOREGROUND") == "1":
+            log("Use the overlay Stop button before typing. /resume continues, /quit exits.")
+        else:
+            log("Enter instructions at any time. /stop pauses, /resume continues, /quit exits.")
     initial = args.task
     memory = None
     incoming = asyncio.create_task(read_line(reader)) if reader else None

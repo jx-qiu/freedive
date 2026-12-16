@@ -102,7 +102,7 @@ class Desktop(Screen):
     async def _monitor(self):
         async for line in self.proc.stdout:
             if b"input tap unavailable" in line and not self.dry_run:
-                print("Double Escape unavailable without Input Monitoring. Use /stop in the terminal.",
+                print("Double Escape unavailable without Input Monitoring. Use the overlay Stop button.",
                       file=sys.stderr)
             if b"error capture_start" in line:
                 self.stop("Screen capture failed. Check Screen Recording in make doctor.")
