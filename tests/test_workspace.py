@@ -1,8 +1,11 @@
 """Check the local dashboard transport and its independent outcome criteria."""
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import redirect_stderr
 from copy import deepcopy
+from io import StringIO
 import json
+from pathlib import Path
 import re
 from unittest import IsolatedAsyncioTestCase, TestCase
 from unittest.mock import AsyncMock, Mock, patch
@@ -12,12 +15,52 @@ from urllib.request import urlopen
 
 from agent.actions import Command
 from agent.desktop import Desktop
-from tests.live_workspace import Boundary, LEVELS, Safari, run_cases
+from tests.headless import WebKit
+from tests.live_workspace import Boundary, LEVELS, Safari, options, run_cases
 from tests import desk, file_tasks, studio
 from tests.workspace import CASES, TASKS, Workspace
 
 
+class HeadlessTests(IsolatedAsyncioTestCase):
+    def test_only_browser_cases_can_run_headless_and_live_requires_opt_in(self):
+        args = ["--base-url", "http://localhost:8000/v1/responses", "--model", "fixture"]
+        web = options(args, headless=True)
+        self.assertEqual(web.cases, list(CASES | studio.CASES | desk.CASES))
+        self.assertEqual(options([*args, "--execute"]).cases, list(LEVELS))
+        with redirect_stderr(StringIO()):
+            with self.assertRaises(SystemExit):
+                options([*args, "file-read"], headless=True)
+            with self.assertRaises(SystemExit):
+                options(args)
+
+    async def test_gestures_stay_in_the_page_and_release_on_error(self):
+        screen = WebKit(None)
+        screen.page = Mock(mouse=AsyncMock(), keyboard=AsyncMock())
+        mouse = screen.page.mouse
+        mouse.move.side_effect = [None, RuntimeError("page lost")]
+        with self.assertRaisesRegex(RuntimeError, "page lost"):
+            await screen.dispatch(Command("drag", (12, 20, 55, 70), "", 1), None)
+        mouse.down.assert_awaited_once()
+        mouse.up.assert_awaited_once()
+        for cmd in [Command("open", ("Safari",), ""), Command("press", ("cmd+s",), "")]:
+            with self.assertRaises(Boundary):
+                await screen.dispatch(cmd, None)
+        screen.page.keyboard.press.assert_not_awaited()
+
+
 class LiveBoundaryTests(IsolatedAsyncioTestCase):
+    async def test_transfer_creates_a_separate_background_editor(self):
+        screen = Safari(execute=True)
+        screen.workspace = Mock()
+        path = Path(".build/sample-abc/sample-abc.txt")
+        with (patch("tests.live_workspace.subprocess.run") as launch,
+              patch("tests.live_workspace.subprocess.check_output", return_value=b"53\n")):
+            await screen.open_document(path)
+        self.assertEqual(screen.document, 53)
+        self.assertEqual(launch.call_args.args[0], [
+            "open", "-n", "-g", "-a", "TextEdit", str(path), "--args", "-ApplePersistenceIgnoreState", "YES"
+        ])
+
     async def test_setup_failure_is_ungraded_and_skips_remaining_cases(self):
         screen = Safari(execute=True)
         screen.new_window = AsyncMock(side_effect=TimeoutError)

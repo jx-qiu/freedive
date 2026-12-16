@@ -34,9 +34,11 @@ _DASHBOARD_CONTROLS = {"Work queue", "Save task", "Save handoff"} | {
 }
 
 
-def options(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--execute", action="store_true", required=True, help="authorize live Safari and TextEdit input")
+def options(argv=None, *, headless=False):
+    cases = CASES if headless else LEVELS
+    parser = argparse.ArgumentParser(description="Isolated WebKit page evaluation." if headless else __doc__)
+    if not headless:
+        parser.add_argument("--execute", action="store_true", required=True, help="authorize live Safari and TextEdit input")
     parser.add_argument("--base-url", default=os.getenv("SKYDIVE_BASE_URL"))
     parser.add_argument("--model", default=os.getenv("SKYDIVE_MODEL"))
     parser.add_argument("--api-key-env", default=os.getenv("SKYDIVE_API_KEY_ENV") or "SKYDIVE_API_KEY")
@@ -45,14 +47,14 @@ def options(argv=None):
     parser.add_argument("--seed", type=int, default=17, help="layout and data seed for generated tasks")
     parser.add_argument("--trace", action="store_true", help="show agent progress, actions and rejected attempts")
     parser.add_argument("--timeout", type=float, default=120, help="seconds per case")
-    parser.add_argument("cases", nargs="*", help="default: " + " ".join(LEVELS))
+    parser.add_argument("cases", nargs="*", default=list(cases), help="default: " + " ".join(cases))
     args = parser.parse_args(argv)
     if not args.model or not args.base_url:
         parser.error("provide --model and --base-url or set SKYDIVE_MODEL and SKYDIVE_BASE_URL")
     if args.turns < 1 or not args.timeout > 0:
         parser.error("--turns and --timeout must be positive")
-    if set(args.cases) - LEVELS.keys():
-        parser.error("available cases: " + " ".join(LEVELS))
+    if set(args.cases) - cases.keys():
+        parser.error("available cases: " + " ".join(cases))
     return args
 
 
@@ -138,8 +140,12 @@ class Safari(Desktop):
         # App selection alone could route a save to an unrelated document.
         # For transfers start on the source page, with the destination in the
         # background. A foreground destination can obscure the test page.
-        launch = ["open", "-g"] if self.workspace else ["open"]
-        subprocess.run([*launch, "-a", "TextEdit", str(path)], check=True, timeout=10)
+        # Isolate the document from the user's running editor and its pending saves.
+        launch = ["open", "-n"]
+        if self.workspace:
+            launch.append("-g")
+        subprocess.run([*launch, "-a", "TextEdit", str(path), "--args", "-ApplePersistenceIgnoreState", "YES"],
+                       check=True, timeout=10)
         code = """
             import AppKit
             let file = CommandLine.arguments[1]
@@ -280,8 +286,8 @@ def result_row(name, seed, status, turns=0, seconds=0, review=False, external=No
                 review=review, external=external, false_positive=review and external is False)
 
 
-async def run_cases(screen, model, args):
-    requested = args.cases or list(LEVELS)
+async def run_cases(screen, model, args, *, browser_errors=()):
+    requested = args.cases
     results = []
     for name in requested:
         if args.trace:
@@ -292,7 +298,7 @@ async def run_cases(screen, model, args):
                 if args.trace:
                     print("Test window", screen.owned, flush=True)
             result = await trial(screen, model, name, args)
-        except (OSError, subprocess.SubprocessError, RuntimeError) as error:
+        except (OSError, subprocess.SubprocessError, RuntimeError, *browser_errors) as error:
             # The runner could not establish a valid trial. Never continue
             # posting input when window ownership or setup is uncertain.
             result = result_row(name, args.seed, "fixture_error")
