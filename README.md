@@ -119,7 +119,7 @@ During an instruction, ScreenCaptureKit continuously streams the display to the 
 
 Each visual turn gets a fresh [desktop snapshot](native/DesktopObservation.swift) alongside the image. The agent's `keyboard_target` starts empty and can differ from the user's frontmost app. Visibility distinguishes visible, covered, hidden, on another display, no window on display and unknown.
 
-The client estimates visibility from window bounds and stacking order. Transparent regions and changes between the frame and the snapshot can affect the estimate. The process that macOS returns at launch receives background input, even when the app is installed through an alias.
+The client estimates visibility from window bounds and stacking order. Transparent regions and changes between the frame and the snapshot can affect the estimate. The `open` action resolves application names without expanding folder aliases. The process that macOS returns at launch receives background input, even when the app is installed through an alias.
 
 Image 2 normally shows the keyboard window at up to 1,280 pixels on its long edge. The client matches the app's Accessibility focus to a window owned by that process. When focus bounds are unavailable it uses the app's frontmost normal window. Before sending pointer input it rechecks the window identity and the pixels around the target. The native client maps image pixels to global macOS points using the observed window’s bounds and addresses input to that process and window. Images from other displays can have negative global coordinates.
 
@@ -131,7 +131,7 @@ A detail inspection temporarily replaces image 2 with a crop. Actions on that cr
 
 After input, the planner compares the frame's capture time with the time macOS posted the action. If a newer frame is already buffered, it is eligible immediately, even if it arrived before the command acknowledgment. Otherwise the planner waits for the stream. When capture timestamps are unavailable, it uses the next frame after acknowledgment.
 
-After a click, drag, scroll or Return, the client checks for a change in the target window and samples it until it settles, with a 650 ms polling budget. The model gets a bounding box for visible changes, the estimated display frame age and the time since the last input. It can issue `wait 200` to check again.
+After input, if the keyboard window stays the same, the client samples it until two successive views look stable, with a 650 ms polling budget. The model gets a bounding box for visible changes, the estimated display frame age and the time since the last input. It can issue `wait 200` to check again.
 
 ## Agent design
 
@@ -139,7 +139,7 @@ The same model drafts a short plan from the goal and task history before the fir
 
 The model starts each visual turn with a short `seen` statement to carry facts across screen changes. These reports share the task memory budget with action acknowledgments and any matching control names. The agent skips identical successive reports. Repeated notes and runs of the same acknowledged action are condensed in the prompt. The database retains each action and note.
 
-In live mode, a proposed `done` triggers a separate check against the current goal, action record and images. The client recaptures the keyboard window for this check and reopens planning if the window identity changed. If the last input scrolled image 2, the reviewer also receives the previous view of that window when it differs. This can require up to three images in a review request. The next input discards the old view.
+In live mode, a proposed `done` triggers a separate check against the current goal, action record and images. The client recaptures the keyboard window for this check and reopens planning if the window identity changed. If that same window looked substantially different on the previous turn, the reviewer also gets that earlier view labeled as historical. This comparison depends on the pixels, regardless of which action preceded the change. A review receives at most three images. Action turns still receive at most two.
 
 The reviewer receives no proposed plan. It must give evidence for the requested outcomes before a final `OK`. A bare approval or a report of missing evidence returns feedback to the planner and clears the proposed plan. This costs one extra request at the start and one per proposed completion. The check relies on the model's interpretation of the evidence.
 

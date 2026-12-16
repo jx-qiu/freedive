@@ -305,29 +305,35 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("window 27", memory.history(10))
                 self.assertEqual(agent.metrics[1]["target_visibility"], "on another display")
 
-    async def test_stable_window_reuses_ocr_centers_until_pixels_change(self):
+    async def test_keyboard_input_waits_for_a_stable_window_and_reuses_ocr_until_pixels_change(self):
         screen = Desktop(execute=False)
         original = jpeg()
+        update = jpeg(patch=(12, 12, 24, 24))
         screen.push(1, original)
         screen._snapshot = AsyncMock(side_effect=[
             (Frame.decode(1, image, window_id=27), None)
-            for image in (original, original, original, jpeg("blue"))
+            for image in (original, original, update, update, update, jpeg("blue"))
         ])
+
+        async def ack(kind, cmds):
+            screen.pending[cmds[0]["cmd_id"]].set_result(None)
+
+        screen._send = ack
         text = b'[{"x":0.25,"y":0.75,"text":"Options"}]'
         with patch("agent.desktop._recognize", return_value=text) as recognize:
-            await screen.observe()
+            frame, _ = await screen.observe()
             recognize.assert_not_awaited()
-            screen.settle = True
-            # Advance past the settle deadline with identical window pixels.
-            with patch("agent.desktop.monotonic", side_effect=[0, 1]):
-                await screen.observe()
+            await screen.act(parse("press pagedown", View(frame, 768)), frame)
+            screen.push(2, original)
+            await screen.observe()
+            self.assertEqual(screen.keyboard_window.source, update)
             expected = (dict(center=[80, 150], role="OCR", name="Options"),)
             self.assertEqual(screen.keyboard_window.controls, expected)
             await screen.observe()
             self.assertEqual(screen.keyboard_window.controls, expected)
             await screen.observe()
             self.assertEqual(screen.keyboard_window.controls, ())
-            recognize.assert_awaited_once_with(original)
+            recognize.assert_awaited_once_with(update)
 
     async def test_accessible_labels_are_exact_and_unique_within_the_current_crop(self):
         async with connected(execute=True) as (screen, ws, _):

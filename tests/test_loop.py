@@ -1,9 +1,10 @@
 """Exercise the planning loop with local JPEGs and scripted stream chunks."""
 
 import asyncio
+from contextlib import closing
 from io import BytesIO
 import unittest
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from PIL import Image
 
@@ -106,9 +107,36 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
                      "browser", "safari", "google", 'search "', "follow n", "page.links",
                      "write and run code", "interactive programs", "initial app to select",
                      "standard shortcuts", "both name and purpose", "intended use",
-                     "next action in this app", "prefer click", "click 2"):
+                     "next action in this app", "prefer click", "click 2", "click only visible controls",
+                     "measured text centers", "do not require simultaneous visibility",
+                     "work queue", "handoff", "mcjs", "minecraft", "crafting table"):
             self.assertNotIn(hint, instructions)
         self.assertIn("acked: press enter", model.requests[1][1])
+
+    async def test_changing_goal_and_app_only_changes_the_supplied_data(self):
+        # Hold observations and model replies fixed. Compare the actual planning,
+        # action and review requests, including grammar and image selection.
+        async def requests(goal, app):
+            self.screen.keyboard_window = Frame.decode(1, jpeg(), window_id=27)
+            self.screen.observe = AsyncMock(return_value=(self.screen.current, {"keyboard_target": app}))
+            model = Model(['seen "Ready"\ndone "Verified"'])
+            with (closing(Memory(":memory:", "test", goal)) as memory,
+                  patch.object(Frame, "age_ms", 0),
+                  patch.object(model, "stream", wraps=model.stream) as stream):
+                await Agent(self.screen, model, memory, log=lambda _: None).run()
+            result = []
+            for call in stream.call_args_list:
+                system, prompt, *images = call.args
+                self.assertIn(f"Goal: {goal}\n", prompt)
+                prompt = prompt.replace(f"Goal: {goal}\n", "Goal: <goal>\n").replace(app, "<app>")
+                result.append((system, prompt, images, call.kwargs))
+            return result
+
+        baseline = await requests("Check the shape color.", "DrawingPad")
+        for goal, app in [("Compile hello world.", "Terminal"), ("Play Minecraft at mcjs.link.", "Safari"),
+                          ("Sort the work queue by budget.", "Harbor Desk")]:
+            with self.subTest(goal=goal):
+                self.assertEqual(await requests(goal, app), baseline)
 
     async def test_seen_carries_facts_across_screens_without_counting_as_an_action(self):
         model = Model(['seen "The badge nu', 'mber is 72."\nclick 1 20 40'],
@@ -356,29 +384,45 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Keyboard window changed during final check", model.requests[1][1])
         self.assertEqual([call[0] for call in model.checks], [PLAN, REVIEW])
 
-    async def test_review_can_compare_before_and_after_scrolling_only_in_the_same_window(self):
+    async def test_review_evidence_depends_on_window_change_regardless_of_action(self):
         first = Frame.decode(1, jpeg(), window_id=33)
         last = Frame.decode(2, jpeg("black"), window_id=33)
         other = Frame.decode(3, jpeg("black"), window_id=44)
+        minor = Frame.decode(4, jpeg(patch=(40, 40, 45, 45)), window_id=33)
 
         async def observe(**_):
             self.screen.keyboard_window = next(windows)
             return self.screen.current, {"keyboard_target": "Editor"}
 
         self.screen.observe = observe
-        for target, extra in [(last, True), (first, False), (other, False)]:
+        for action in ("scroll 2 down", "press pagedown", "drag 1 10 10 10 90", "click 2 90 60", "wait 1"):
+            with self.subTest(action=action):
+                windows = iter([first, last, last])
+                model = Model([action], ['done "Read"'])
+                agent = self.agent(model)
+                await agent.run()
+                self.assertEqual(len(model.requests[1][2]), 2)
+                _, prompt, images, _ = model.checks[-1]
+                self.assertEqual(images[1:], (last.source, first.source))
+                self.assertIn("Image 3: earlier view of the same window. Image 2 is current.", prompt)
+                self.assertEqual(agent.metrics[-1]["review"][0]["images"], 3)
+
+        for target in (first, other, minor):
             windows = iter([first, target, target])
             model = Model(["scroll 2 down"], ['done "Read"'])
-            agent = self.agent(model)
-            await agent.run()
-            self.assertEqual(len(model.requests[1][2]), 2)
+            await self.agent(model).run()
             _, prompt, images, _ = model.checks[-1]
-            self.assertEqual(images[1:], (target.source, first.source) if extra else (target.source,))
-            self.assertEqual("before the last scroll" in prompt, extra)
-            self.assertEqual(agent.metrics[-1]["review"][0]["images"], len(images))
+            self.assertEqual(images[1:], (target.source,))
+            self.assertNotIn("Image 3", prompt)
 
         windows = iter([first, last, last, last])
         model = Model(["scroll 2 down"], ["press down"], ['done "Read"'])
+        await self.agent(model).run()
+        self.assertEqual(len(model.checks[-1][2]), 2)
+
+        # A shared desktop can already have a window from a different instruction.
+        windows = iter([first, first])
+        model = Model(['done "Read"'])
         await self.agent(model).run()
         self.assertEqual(len(model.checks[-1][2]), 2)
 

@@ -43,6 +43,8 @@ Each case starts on a fresh page with Safari already selected, independent in-me
 
 ## Measurements
 
+These results describe the revisions listed below. Since those runs, the agent has dropped the text-focused recovery advice, generalized window sampling after input and changed how it selects an earlier view for review. The current policy is described in the [agent design](../README.md#agent-design).
+
 On an Apple silicon Mac with Safari and the forwarded DeepSeek-V4.1-Flash-1214 endpoint, the starting Python agent from `6c5cfd8` passed 3 of the first 8 state checks in a diagnostic run capped at 10 turns each. It passed filter, sort and create. The model accepted an unsuccessful reorder. The baseline used a development native client and an earlier version of the harness. Later runs used stricter grading and a higher turn limit, so the difference is descriptive.
 
 The first control and input changes brought that diagnostic run to 5 of 8. Retaining a brief observation brought it to 6 of 8, including the handoff across screens. Separate event probes showed that correctly targeted drags produced no pointer-down or pointer-up events in the page, and that a selected field could ignore an Accessibility replacement. After the input fixes, the page recorded a down/up pair at the intended positions and a change from 950 to 860. A subsequent two-case model run passed both reorder and details. These focused runs are separate from the full suite below.

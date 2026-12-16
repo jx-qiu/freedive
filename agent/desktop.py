@@ -186,16 +186,14 @@ class Desktop(Screen):
     async def observe(self, *, after_seq: int = -1):
         await self.latest(after_seq=after_seq)
         window, desktop = await self._snapshot()
-        # A click or Return may be acknowledged before the UI changes. Sample
-        # the affected window until the transition settles, with a hard bound
-        # for animations and actions that leave most pixels unchanged.
-        if self.settle and self.keyboard_window:
+        # Any input can trigger a transition. Sample the same window until two
+        # successive views agree, with a hard bound for continuous animation.
+        if self.settle and self.keyboard_window and window and window.window_id == self.keyboard_window.window_id:
             deadline = monotonic() + .65
             while monotonic() < deadline:
-                changed = window and self.keyboard_window.changed_region(window)
                 await asyncio.sleep(.08)
                 newer, desktop = await self._snapshot()
-                stable = changed and newer and not window.changed_region(newer)
+                stable = not newer or newer.window_id != window.window_id or not window.changed_region(newer)
                 window = newer
                 if stable:
                     break
@@ -232,8 +230,7 @@ class Desktop(Screen):
                 cmd.verb == "press" and len(cmd.args) == 2) else 0
             error = await asyncio.wait_for(fut, 6 + duration)
             if not error:
-                self.settle = cmd.verb in {"click", "double", "right", "drag", "scroll"} or (
-                    cmd.verb == "press" and cmd.args == ("enter",))
+                self.settle = True
             return error
         finally:
             del self.pending[key]

@@ -60,8 +60,8 @@ cmd ctrl option shift KEY. hold sustains keys or a mouse button for 1 to
 Only move, type, note, write, append and these presses can precede another command:
 {" ".join(_EDIT_KEYS)}
 IMAGE selects any supplied image by number. Each image has its own pixel
-coordinates measured from its top left. A text click requires a unique
-control name or a unique text fragment on one line. Click only visible controls.
+coordinates measured from its top left. Choose points in the selected image.
+A text click requires a unique control name or a unique text fragment on one line.
 drag runs from X Y to X2 Y2 in the same image. delta sends relative movement from X Y.
 Scroll up, down, left or right at image center, or supply X Y and a positive distance.
 Positive DX is right and positive DY is down.
@@ -76,9 +76,7 @@ or stop alone."""
 OUTPUT_RULES = ('Output command lines only. Begin with seen "current evidence" recording the '
                 'visible facts needed to complete the task. Then emit actions on separate lines. '
                 'If the goal is verified, return done "observed result". '
-                f'Otherwise group up to {MAX_ACTIONS} actions that need no intervening observation. '
-                'Observe the result of the last action. Use visible labels, keyboard shortcuts and '
-                'measured text centers to correct errors. If an action had no effect, choose another approach.')
+                f'Otherwise group up to {MAX_ACTIONS} actions that need no intervening observation.')
 
 # Use the same syntax for local parsing and the vLLM grammar.
 _HOLD_MS = r'([1-9][0-9]{0,2}|[1-4][0-9]{3}|5000)'
