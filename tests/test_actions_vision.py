@@ -31,8 +31,40 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(click.point, (171, 211))
         self.assertEqual(native_line(click, .5, .5), "click 85 105")
         self.assertEqual(parse("move 255 127", self.view).point, (511, 255))
-        scroll = parse("scroll 0 0 -20 20", self.view)
-        self.assertEqual(native_line(scroll), "scroll 1 1 -20 20")
+        scroll = parse("scroll 0 0 -40 480", self.view)
+        self.assertEqual(native_line(scroll), "scroll 1 1 -40 480")
+        self.assertEqual(native_line(parse("double 85 105", self.view)), "double 171 211")
+
+    def test_cross_app_commands_require_a_new_observation(self):
+        for line in (
+            'open "TextEdit"', 'open "Google Chrome"', 'open "微信"',
+            "press cmd+space", "press cmd+tab", "press cmd+backtick", "press cmd+l",
+            "press cmd+f", "press cmd+n", "press cmd+t", "press enter", "press escape",
+            "press tab", "press shift+tab",
+        ):
+            with self.subTest(line=line):
+                cmd = parse(line, self.view)
+                self.assertTrue(cmd.switches_focus)
+                self.assertIsNone(cmd.point)
+                self.assertEqual(native_line(cmd), line)
+        for line in ("click 5 6", "double 5 6"):
+            self.assertTrue(parse(line, self.view).switches_focus)
+
+    def test_editing_preserves_focus(self):
+        for line in ("press cmd+a", "press cmd+c", "press cmd+v", "press up",
+                     "press down", "press cmd+z", 'type "hello"'):
+            with self.subTest(line=line):
+                cmd = parse(line, self.view)
+                self.assertFalse(cmd.switches_focus)
+                self.assertEqual(native_line(cmd), line)
+        self.assertFalse(parse("move 5 6", self.view).switches_focus)
+
+    def test_open_accepts_a_single_app_name_only(self):
+        for line in ('open Safari', 'open "  "', 'open "Safari" "other"', 'open "https://example.com"',
+                     'open "mailto:test@example.org"', 'open "~/Desktop"', 'open "/Applications"',
+                     'open "System\\nSettings"', 'open "' + "x" * 201 + '"'):
+            with self.subTest(line=line), self.assertRaises(ValueError):
+                parse(line, self.view)
 
     def test_inspection_maps_edges_and_crop_relative_points(self):
         full = parse("inspect 0 0 256 128", self.view)
@@ -70,12 +102,12 @@ class CommandTests(unittest.TestCase):
     def test_invalid_arguments_or_actions_are_refused(self):
         for line in [
             "", "click 1", "click 1.5 2", "click 4 4 4", "click -1 0", "click 0 128",
-            "move 256 0", "scroll 0 0 0 -21", "inspect 1 1 0 4", "inspect 0 0 2 -1",
+            "move 256 0", "double 256 0", "inspect 1 1 0 4", "inspect 0 0 2 -1",
             "inspect 255 127 2 1", "inspect 0 -1 1 1", "history 0", "history 31",
             "history 1 0", "history 1 1 1", "history -1 10",
             "wait -1", "wait 2001", "press cmd+q", "shell whoami", 'write "missing"',
             'type ""', 'type "unclosed', 'type "x" press enter', r'type "a\nb"',
-            r'note "\u0000"', 'type "' + "x" * 513 + '"', "click 0 0\npress enter",
+            r'note "\u0000"', 'type "' + "x" * 2001 + '"', "click 0 0\npress enter",
         ]:
             with self.subTest(line=line), self.assertRaises(ValueError):
                 parse(line, self.view)
