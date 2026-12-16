@@ -10,6 +10,8 @@ In `make live`, the colored pointer shows where the agent is acting. The native 
 
 Both of you still share a desktop, clipboard and the state of each app. Editing the same field can interfere with the task. Opening an app in the background can leave it covered. The agent can target that window directly with keys, clicks and scrolling. Desktop clicks go to the window on top at the selected point. Some apps ignore background events.
 
+For unattended tasks, `SKYDIVE_FOREGROUND=1 make live` lets the client bring the keyboard window's app forward for direct key and mouse button events. Some apps ignore shortcuts or gestures while inactive. **This can redirect your physical typing.** Use the overlay Stop button or double Escape with Input Monitoring before typing again. Leave the option unset for parallel work. Both modes use the separate pointer. An app that takes exclusive pointer control can temporarily hide your Mac's cursor.
+
 The [operator prompt](agent/actions.py) tells the model to handle routine decisions, setup, recovery and verification itself. It can switch apps or use a different approach within your instructions. It should finish independent work before asking for help. The prompt requires clear user authorization for sending messages, purchases and deleting user data. These are instructions to the model. Live mode has no separate confirmation dialog for each action.
 
 ## Start a session
@@ -85,7 +87,11 @@ The planner checks each command before dispatch and waits for its acknowledgment
 
 Pointer and inspection commands start with the image number. For example, `click 1 220 90` targets the desktop at (220, 90), and `click 2 220 90` uses the second image’s own pixel grid. The same rule applies to `double`, `move`, `scroll` and `inspect`. Each image has its origin at the top left. A missing image or an out-of-bounds point is rejected.
 
-For small labels, `click 2 "Save As"` asks Apple Vision to locate the text in the second image on demand. A unique match on one line becomes an ordinary click at the matched text's center. Matching ignores case and allows spaces in the requested label to be absent in the recognized text. Missing or ambiguous text produces no click. The model can still use coordinates for icons, stylized text or repeated labels.
+For small labels, `click 2 "Save As"` checks accessible control names in the image first. With no match it asks Apple Vision to locate a unique text fragment on one line. Missing or ambiguous text produces no click. The model can still use coordinates for icons, stylized text or repeated labels.
+
+When an interaction leaves the window largely unchanged, the client can also use local text recognition to supply up to 32 short text lines and their centers. This gives the model coordinates on custom-drawn interfaces. Only the last matching image's results are reused. Recognized text can contain sensitive information or transcription errors. The model receives it as an observation, and the agent never redirects a click automatically.
+
+The [action language](agent/actions.py) includes right clicks, dragging, relative movement and timed input. For example, `drag 2 310 400 310 200` drags within the keyboard window, `scroll 2 down` scrolls from its center and `hold shift+right 300` holds the chord for 300 ms. A key or button hold lasts at most five seconds. Cancellation releases held input. Both ends of a drag are checked before starting.
 
 Streamed text takes precedence. If the provider sends text only in a final event, the planner uses it once after successful completion. If a completed response is blank, the planner retries up to twice with a newer frame and refreshed app state. Each attempt counts toward the turn and time limits, including in preview. A refusal, an incomplete response or a transport failure ends the instruction without an automatic retry.
 
@@ -117,17 +123,25 @@ The client estimates visibility from window bounds and stacking order. Transpare
 
 Image 2 normally shows the keyboard window at up to 1,280 pixels on its long edge. The client matches the app's Accessibility focus to a window owned by that process. When focus bounds are unavailable it uses the app's frontmost normal window. Before sending pointer input it rechecks the window identity and the pixels around the target. The native client maps image pixels to global macOS points using the observed window’s bounds and addresses input to that process and window. Images from other displays can have negative global coordinates.
 
+When available, the model receives up to 36 accessible controls with names, roles, states and centers in that image's coordinates, plus up to 12 single-symbol landmarks. Scrollable regions report their position along each available scrollbar, including when an edge is reached. The client skips secure fields and limits the scan to 800 nodes and a nominal 80 ms. Labels can include private document or page information. Accessibility trees can be incomplete or include obscured controls. The images remain essential.
+
+For direct mouse input the client also supplies a window number and window-relative position, following [winctl's hit-testing notes](https://github.com/NSExceptional/winctl#readme). These use an undocumented event field and an optional CoreGraphics symbol. Delivery can vary across apps and macOS releases. A successful dispatch alone does not establish that a control responded.
+
 A detail inspection temporarily replaces image 2 with a crop. Actions on that crop map back to the original display or window. If the source changes before inspection, the agent gets a fresh observation instead.
 
 After input, the planner compares the frame's capture time with the time macOS posted the action. If a newer frame is already buffered, it is eligible immediately, even if it arrived before the command acknowledgment. Otherwise the planner waits for the stream. When capture timestamps are unavailable, it uses the next frame after acknowledgment.
 
-After a click, double-click or Return, the client also checks for a change in the targeted window and waits for the image to stabilize. It polls for up to 1.5 seconds, so a visually unchanged window can add that much latency. The model gets the estimated display frame age and can issue `wait 200` to check again.
+After a click, drag, scroll or Return, the client checks for a change in the target window and samples it until it settles, with a 650 ms polling budget. The model gets a bounding box for visible changes, the estimated display frame age and the time since the last input. It can issue `wait 200` to check again.
 
 ## Agent design
 
 The same model drafts a short plan from the goal and task history before the first observation. The plan covers remaining work and how to verify the result. The model chooses the apps, actions and images for each step. Each observation describes the available images and keyboard target, followed by the same output rules regardless of which windows are visible. Only the action stream can send desktop input.
 
-In live mode, a proposed `done` triggers a separate check against the current goal, action record and the images used for that decision. This check excludes the proposed plan. If the model identifies an unmet requirement, the planner records the feedback, discards the proposed plan and observes again. This costs one extra request at the start and one per proposed completion. The check relies on the model's interpretation of the evidence.
+The model starts each visual turn with a short `seen` statement to carry facts across screen changes. These reports share the task memory budget with action acknowledgments and any matching control names. The agent skips identical successive reports. Repeated notes and runs of the same acknowledged action are condensed in the prompt. The database retains each action and note.
+
+In live mode, a proposed `done` triggers a separate check against the current goal, action record and images. The client recaptures the keyboard window for this check and reopens planning if the window identity changed. If the last input scrolled image 2, the reviewer also receives the previous view of that window when it differs. This can require up to three images in a review request. The next input discards the old view.
+
+The reviewer receives no proposed plan. It must give evidence for the requested outcomes before a final `OK`. A bare approval or a report of missing evidence returns feedback to the planner and clears the proposed plan. This costs one extra request at the start and one per proposed completion. The check relies on the model's interpretation of the evidence.
 
 - [Session](agent/__main__.py) listens to terminal input while the model streams. A correction cancels the request, closes the native connection and starts the new instruction with the same SQLite memory. A local interruption closes the current connection and drops pending commands.
 - [Desktop](agent/desktop.py) connects to a [pinned Freefall client](https://github.com/walidboulanouar/freefall/tree/e369e3ecf6733df6e6de389d2050f487c8f361cf/app) over a private loopback WebSocket. The [patch](native/freefall.patch) keeps the visual pointer independent, excludes both cursors from screen capture and routes keyboard actions to the agent's selected process. See the [Freefall license](docs/FREEFALL-LICENSE.txt).
@@ -142,4 +156,6 @@ Each completed, empty or failed action turn in `.state/metrics.jsonl` includes i
 
 `make test` covers steering during a partial response, desktop observations, native command boundaries, interruption, compaction, and a 100-step memory test. `make pointer-test` exercises window visibility, Swift event routing, independent pointer movement and double Escape using synthetic windows and a recording backend. `make check` includes both suites, the [AppKit directory](tests/demo.py) and native dry-run commands using synthetic gray frames. These checks do not drive other apps or transmit desktop screenshots.
 
-`.state/tasks.sqlite` stores unencrypted task text, including typed strings, previous requests and virtual files. `.state/metrics.jsonl` records the frame wait (`frame_wait_ms`), estimated image age at request time (`frame_age_ms`), time to the first parsed physical command (`first_action_ms`), image dimensions, window index and provider token counts when available. Disk history can grow over time. Screenshots stay in memory locally. The state directory, dependencies and machine-specific settings are ignored by Git.
+The [live evaluation](docs/evaluation.md) uses a disposable dashboard and separate state checks. It requires explicit execution and sends real screen images to your configured model.
+
+`.state/tasks.sqlite` stores unencrypted task text, including typed strings, model observations, matched labels, previous requests and virtual files. `.state/metrics.jsonl` records the frame wait (`frame_wait_ms`), estimated image age at request time (`frame_age_ms`), time to the first parsed physical command (`first_action_ms`), image dimensions, window index and provider token counts when available. Disk history can grow over time. Screenshots stay in memory locally. The state directory, dependencies and machine-specific settings are ignored by Git.
