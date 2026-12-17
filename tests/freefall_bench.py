@@ -147,7 +147,9 @@ async def drive(backend, cfg, provider, prompt, trace):
             return "boundary_" + backend.blocked, result.turns, False, ""
         if capturer.last_error:
             raise RuntimeError(f"Capture failed: {capturer.last_error}")
-        return result.status, result.turns, result.status == "done", result.summary
+        # Freefall emits its reply separately from the task completion summary.
+        reply = brain.said[-1] if brain.said else result.summary
+        return result.status, result.turns, result.status == "done", reply
 
 
 async def run_freefall(screen, cfg, name, prompt, args):

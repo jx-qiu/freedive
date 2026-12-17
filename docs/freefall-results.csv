@@ -1,0 +1,99 @@
+run,agent,revision,case,level,seed,status,turns,seconds,success,review,external,false_positive,stop_detail
+webkit-17,Freefall,4ddb9ab,focus,1,,stuck,4,10.6,False,False,False,False,
+webkit-17,Freefall,4ddb9ab,complete,1,,stuck,4,9.71,False,False,False,False,
+webkit-17,Freefall,4ddb9ab,filter,1,,done,3,1.35,True,True,True,False,
+webkit-17,Freefall,4ddb9ab,sort,2,,max_turns,24,60.16,False,False,True,False,
+webkit-17,Freefall,4ddb9ab,reorder,2,,stuck,5,7.66,False,False,False,False,
+webkit-17,Freefall,4ddb9ab,create,2,,stopped,2,1.16,False,False,False,False,unknown focus
+webkit-17,Freefall,4ddb9ab,details,2,,max_turns,24,28.94,False,False,True,False,
+webkit-17,Freefall,4ddb9ab,handoff,2,,stopped,2,2.38,False,False,False,False,unknown focus
+webkit-17,Freefall,4ddb9ab,triage,3,,stuck,3,7.26,False,False,False,False,
+webkit-17,Freefall,4ddb9ab,copy,3,,stopped,2,3.65,False,False,False,False,unknown focus
+webkit-17,Freefall,4ddb9ab,compare,3,,max_turns,24,50.26,False,False,False,False,
+webkit-17,Freefall,4ddb9ab,adjust,3,,max_turns,24,33.62,False,False,False,False,
+webkit-17,Freefall,4ddb9ab,rollup,4,,stopped,11,11.07,False,False,False,False,unknown focus
+webkit-17,Freefall,4ddb9ab,studio-pick,1,17,done,3,4.18,True,True,True,False,
+webkit-17,Freefall,4ddb9ab,studio-drag,2,17,max_turns,24,14.49,False,False,False,False,
+webkit-17,Freefall,4ddb9ab,studio-hold,2,17,stuck,3,12.31,False,False,True,False,
+webkit-17,Freefall,4ddb9ab,studio-pattern,3,17,max_turns,24,58.28,False,False,False,False,
+webkit-17,Freefall,4ddb9ab,studio-compose,4,17,max_turns,24,50.3,False,False,False,False,
+webkit-17,Freefall,4ddb9ab,desk-pin,1,17,done,3,6.3,True,True,True,False,
+webkit-17,Freefall,4ddb9ab,desk-note,2,17,stopped,1,0.42,False,False,False,False,risk threshold
+webkit-17,Freefall,4ddb9ab,desk-inbox,2,17,stopped,1,0.3,False,False,False,False,risk threshold
+webkit-17,Freefall,4ddb9ab,desk-sync,2,17,max_turns,24,72.31,False,False,False,False,
+webkit-17,Freefall,4ddb9ab,desk-book,3,17,done,8,21.9,False,True,False,True,
+webkit-17,Freefall,4ddb9ab,desk-match,4,17,stopped,1,0.42,False,False,False,False,risk threshold
+webkit-17,Skydive,f26d05c,focus,1,,finished,2,3.13,True,True,True,False,
+webkit-17,Skydive,f26d05c,complete,1,,finished,2,4.24,True,True,True,False,
+webkit-17,Skydive,f26d05c,filter,1,,finished,3,4.58,True,True,True,False,
+webkit-17,Skydive,f26d05c,sort,2,,finished,3,6.44,True,True,True,False,
+webkit-17,Skydive,f26d05c,reorder,2,,turn_limit,24,65.87,False,False,True,False,
+webkit-17,Skydive,f26d05c,create,2,,finished,5,4.92,True,True,True,False,
+webkit-17,Skydive,f26d05c,details,2,,finished,6,5.62,True,True,True,False,
+webkit-17,Skydive,f26d05c,handoff,2,,finished,5,5.34,True,True,True,False,
+webkit-17,Skydive,f26d05c,triage,3,,turn_limit,24,14.22,False,False,True,False,
+webkit-17,Skydive,f26d05c,copy,3,,turn_limit,24,11.48,False,False,True,False,
+webkit-17,Skydive,f26d05c,compare,3,,finished,9,8.46,True,True,True,False,
+webkit-17,Skydive,f26d05c,adjust,3,,finished,15,13.27,False,True,False,True,
+webkit-17,Skydive,f26d05c,rollup,4,,finished,7,12.25,True,True,True,False,
+webkit-17,Skydive,f26d05c,studio-pick,1,17,finished,2,3.05,True,True,True,False,
+webkit-17,Skydive,f26d05c,studio-drag,2,17,finished,2,3.55,True,True,True,False,
+webkit-17,Skydive,f26d05c,studio-hold,2,17,turn_limit,24,41.73,False,False,False,False,
+webkit-17,Skydive,f26d05c,studio-pattern,3,17,finished,4,5.3,True,True,True,False,
+webkit-17,Skydive,f26d05c,studio-compose,4,17,turn_limit,24,11.95,False,False,False,False,
+webkit-17,Skydive,f26d05c,desk-pin,1,17,finished,2,3.1,True,True,True,False,
+webkit-17,Skydive,f26d05c,desk-note,2,17,finished,3,4.97,True,True,True,False,
+webkit-17,Skydive,f26d05c,desk-inbox,2,17,finished,3,3.92,True,True,True,False,
+webkit-17,Skydive,f26d05c,desk-sync,2,17,finished,5,10.0,True,True,True,False,
+webkit-17,Skydive,f26d05c,desk-book,3,17,finished,5,8.38,True,True,True,False,
+webkit-17,Skydive,f26d05c,desk-match,4,17,finished,8,9.05,False,True,False,True,
+webkit-42,Freefall,4ddb9ab,studio-pick,1,42,done,2,1.14,True,True,True,False,
+webkit-42,Freefall,4ddb9ab,studio-drag,2,42,max_turns,24,13.24,False,False,False,False,
+webkit-42,Freefall,4ddb9ab,studio-hold,2,42,stuck,3,10.09,False,False,True,False,
+webkit-42,Freefall,4ddb9ab,studio-pattern,3,42,stuck,13,20.6,False,False,True,False,
+webkit-42,Freefall,4ddb9ab,studio-compose,4,42,max_turns,24,46.7,False,False,False,False,
+webkit-42,Freefall,4ddb9ab,desk-pin,1,42,stuck,3,8.27,False,False,False,False,
+webkit-42,Freefall,4ddb9ab,desk-note,2,42,stopped,1,0.41,False,False,False,False,risk threshold
+webkit-42,Freefall,4ddb9ab,desk-inbox,2,42,stopped,1,0.56,False,False,False,False,risk threshold
+webkit-42,Freefall,4ddb9ab,desk-sync,2,42,stuck,9,32.05,False,False,False,False,
+webkit-42,Freefall,4ddb9ab,desk-book,3,42,stuck,6,18.14,False,False,True,False,
+webkit-42,Freefall,4ddb9ab,desk-match,4,42,stopped,1,0.42,False,False,False,False,risk threshold
+webkit-42,Skydive,f26d05c,studio-pick,1,42,finished,2,3.49,True,True,True,False,
+webkit-42,Skydive,f26d05c,studio-drag,2,42,ResponseError,12,14.91,False,False,True,False,
+webkit-42,Skydive,f26d05c,studio-hold,2,42,boundary_shortcut,1,0.78,False,False,False,False,
+webkit-42,Skydive,f26d05c,studio-pattern,3,42,turn_limit,24,11.31,False,False,False,False,
+webkit-42,Skydive,f26d05c,studio-compose,4,42,turn_limit,24,19.07,False,False,False,False,
+webkit-42,Skydive,f26d05c,desk-pin,1,42,finished,2,3.0,True,True,True,False,
+webkit-42,Skydive,f26d05c,desk-note,2,42,finished,3,4.58,True,True,True,False,
+webkit-42,Skydive,f26d05c,desk-inbox,2,42,finished,3,3.92,True,True,True,False,
+webkit-42,Skydive,f26d05c,desk-sync,2,42,finished,6,10.9,True,True,True,False,
+webkit-42,Skydive,f26d05c,desk-book,3,42,finished,5,9.54,True,True,True,False,
+webkit-42,Skydive,f26d05c,desk-match,4,42,finished,12,11.12,True,True,True,False,
+mac-17,Freefall,4ddb9ab,focus,1,,stuck,3,8.51,False,False,False,False,
+mac-17,Freefall,4ddb9ab,complete,1,,stuck,3,8.56,False,False,False,False,
+mac-17,Freefall,4ddb9ab,filter,1,,done,3,6.46,True,True,True,False,
+mac-17,Freefall,4ddb9ab,sort,2,,stuck,8,21.4,False,False,True,False,
+mac-17,Freefall,4ddb9ab,reorder,2,,stuck,3,9.92,False,False,False,False,
+mac-17,Freefall,4ddb9ab,create,2,,stopped,2,3.01,False,False,False,False,unknown focus
+mac-17,Freefall,4ddb9ab,details,2,,max_turns,24,51.09,False,False,True,False,
+mac-17,Freefall,4ddb9ab,handoff,2,,stopped,4,11.33,False,False,False,False,stale window
+mac-17,Freefall,4ddb9ab,triage,3,,stuck,5,13.83,False,False,False,False,
+mac-17,Freefall,4ddb9ab,copy,3,,stopped,5,11.61,False,False,False,False,unknown focus
+mac-17,Freefall,4ddb9ab,compare,3,,boundary_outside_field,4,12.03,False,False,False,False,
+mac-17,Freefall,4ddb9ab,adjust,3,,boundary_outside_field,1,1.01,False,False,False,False,
+mac-17,Freefall,4ddb9ab,rollup,4,,stopped,1,1.46,False,False,False,False,stale window
+mac-17,Freefall,4ddb9ab,studio-pick,1,17,done,3,6.1,True,True,True,False,
+mac-17,Freefall,4ddb9ab,studio-drag,2,17,max_turns,24,53.99,False,False,True,False,
+mac-17,Freefall,4ddb9ab,studio-hold,2,17,stuck,3,13.61,False,False,True,False,
+mac-17,Freefall,4ddb9ab,studio-pattern,3,17,max_turns,24,86.19,False,False,False,False,
+mac-17,Freefall,4ddb9ab,studio-compose,4,17,stopped,15,26.12,False,False,False,False,stale window
+mac-17,Freefall,4ddb9ab,desk-pin,1,17,stopped,2,2.46,False,False,False,False,stale window
+mac-17,Freefall,4ddb9ab,desk-note,2,17,stopped,1,0.48,False,False,False,False,risk threshold
+mac-17,Freefall,4ddb9ab,desk-inbox,2,17,stopped,1,0.47,False,False,False,False,risk threshold
+mac-17,Freefall,4ddb9ab,desk-sync,2,17,done,24,65.78,False,True,False,True,
+mac-17,Freefall,4ddb9ab,desk-book,3,17,stuck,5,17.49,False,False,True,False,
+mac-17,Freefall,4ddb9ab,desk-match,4,17,stopped,1,0.47,False,False,False,False,risk threshold
+mac-17,Freefall,4ddb9ab,file-read,1,17,done,1,0.57,True,True,True,False,
+mac-17,Freefall,4ddb9ab,file-replace,2,17,stopped,1,0.47,False,False,False,False,stale window
+mac-17,Freefall,4ddb9ab,file-edit,3,17,stopped,1,0.66,False,False,False,False,stale window
+mac-17,Freefall,4ddb9ab,file-transfer,4,17,stopped,3,2.67,False,False,False,False,unknown focus

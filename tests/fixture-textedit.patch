@@ -1,0 +1,28 @@
+--- a/.build/freefall/app/Sources/FreefallClient/Executor.swift
++++ b/.build/freefall/app/Sources/FreefallClient/Executor.swift
+@@ -757,2 +757,14 @@
+         if mode == .guide { return fail(Self.guideRefusal) }
++        // Fixture only. LaunchServices can select an unrelated TextEdit instance.
++        if name.hasPrefix("TextEdit#") {
++            guard mode == .background, held.isEmpty, let id = CGWindowID(name.dropFirst(9)),
++                  let rows = CGWindowListCopyWindowInfo(.optionIncludingWindow, id) as? [[String: Any]],
++                  let row = rows.first, let pid = row[kCGWindowOwnerPID as String] as? pid_t,
++                  let title = row[kCGWindowName as String] as? String, title.hasPrefix("sample-"),
++                  let app = NSRunningApplication(processIdentifier: pid),
++                  app.bundleIdentifier == "com.apple.TextEdit" else { return fail("unknown_test_window") }
++            lastPID = pid
++            keyboardPID = pid
++            return ExecOutcome(ok: true, via: "workspace", postedAt: clock.now(), observed: ["open": "app"])
++        }
+         let target: OpenTarget
+--- a/tests/live_workspace.py
++++ b/tests/live_workspace.py
+@@ -17 +17 @@
+-from agent.actions import parse
++from agent.actions import Command, parse
+@@ -83,0 +84,5 @@
++
++    async def dispatch(self, cmd, frame):
++        if self.document and cmd.verb == "open" and cmd.args == ("TextEdit",):
++            cmd = Command("open", (f"TextEdit#{self.document}",), cmd.line)
++        return await super().dispatch(cmd, frame)

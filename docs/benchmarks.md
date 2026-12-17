@@ -1,5 +1,7 @@
 # Local Mac benchmark
 
+See the [Freefall comparison](freefall.md) for a second agent tested on the same tasks with DeepSeek Flash.
+
 ## What this measures
 
 The starting suite had [13 tasks on a single Safari dashboard](evaluation.md). The expanded suite has 28 tasks across four interfaces. Each interface has a direct task, a precise interaction, a task with dependent decisions, and a task requiring information from multiple views or applications. Difficulty is assigned by the work required **before** running the agent. It is an ordinal design choice. An L2 task can be harder for a particular model than an L4 task.
