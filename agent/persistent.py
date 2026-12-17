@@ -72,41 +72,21 @@ class SessionModel:
                 metrics.append(record)
 
 
-async def _read_ahead(stream):
-    """Time model output independently of input dispatch."""
-    pending = asyncio.Queue(maxsize=64)
-
-    async def receive():
-        try:
-            async with aclosing(stream):
-                async for delta in stream:
-                    await pending.put(delta)
-        except Exception as error:
-            await pending.put(error)
-        else:
-            await pending.put(None)
-
-    reader = asyncio.create_task(receive())
-    try:
-        while (item := await pending.get()) is not None:
-            if isinstance(item, Exception):
-                raise item
-            yield item
-    finally:
-        reader.cancel()
-        await asyncio.gather(reader, return_exceptions=True)
-
-
 class InferenceWindow:
     def __init__(self, model):
         self.model = model
         self.ws = None
+        self.reader = None
         self.previous = ()
         self.used = 0
         self.usage = {}
         self.diagnostics = {}
 
     async def aclose(self):
+        if self.reader:
+            self.reader.cancel()
+            await asyncio.gather(self.reader, return_exceptions=True)
+            self.reader = None
         if self.ws:
             ws, self.ws = self.ws, None
             await ws.close()
@@ -121,8 +101,51 @@ class InferenceWindow:
             raise GatewayError("Unsupported Skydive gateway")
         self.limit, self.slots = info["limit"], info["slots"]
 
-    def stream(self, system, prompt, images, *, prefix, identities=()):
-        return _read_ahead(self._stream(system, prompt, images, prefix, identities))
+    async def stream(self, system, prompt, images, *, prefix, identities=()):
+        """The window owns the reader. A paused consumer can leave it draining to EOS."""
+        pending = asyncio.Queue(maxsize=64)
+        discard = False
+
+        async def receive():
+            try:
+                async with aclosing(self._stream(system, prompt, images, prefix, identities)) as stream:
+                    async for delta in stream:
+                        if not discard:
+                            await pending.put(delta)
+            finally:
+                if not discard:
+                    await pending.put(None)
+
+        self.reader = asyncio.create_task(receive())
+        try:
+            while (delta := await pending.get()) is not None:
+                yield delta
+            await self.reader
+            self.reader = None
+        finally:
+            # A lock cancels dispatch immediately, including partial lines. Let the
+            # reader reach the gateway's next append boundary without backpressure.
+            discard = True
+            if pending.full():
+                pending.get_nowait()
+
+    async def resume(self):
+        """Drain any interrupted response and probe the socket before sending new input."""
+        try:
+            if self.reader:
+                await asyncio.shield(self.reader)
+                self.reader = None
+            self.previous = ()  # Always send complete post-unlock images.
+            if self.ws:
+                async with asyncio.timeout(6):
+                    pong = await self.ws.ping()
+                    await pong
+            return True
+        except (GatewayError, WindowFull, OSError, WebSocketException, TimeoutError):
+            # This is the only automatic reconnect point. No new observation
+            # has been sent, so restoring from memory cannot replay a request.
+            await self.aclose()
+            return False
 
     async def _stream(self, system, prompt, images, prefix, identities):
         self.usage = {}
@@ -187,9 +210,16 @@ class ActionSession:
         self.window = model.window()
         self.cursor = 0
         self.rollover = None
+        self.interrupted = False
+
+    async def resume(self):
+        self.interrupted = True
+        return await self.window.resume()
 
     def stream(self, system, prompt, images, identities):
-        prefix = self.memory.since(self.cursor) if self.window.used else self.memory.context()
+        prefix = (self.memory.since(self.cursor, interrupted=self.interrupted)
+                  if self.window.used else self.memory.context())
+        self.interrupted = False
         # Commands can be dispatched before the model finishes generating.
         self.cursor = self.memory.cursor()
         return self.window.stream(system, prompt, images, prefix=prefix, identities=identities)
@@ -217,7 +247,7 @@ class ActionSession:
             await asyncio.sleep(0)
         if self.rollover and (full or self.rollover.done()):
             await w.aclose()
-            checkpoint = await self.rollover
+            checkpoint = await asyncio.shield(self.rollover)
             self.rollover = None
             if not self.memory.publish(*checkpoint):
                 raise GatewayError("Instruction changed during compaction")

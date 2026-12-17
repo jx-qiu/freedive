@@ -27,7 +27,6 @@ class VirtualDesktop(Screen):
         self.actions = []
         self.reports = []
         self.closed = asyncio.Event()
-        self.locked = asyncio.Event()
         self.waiting_for_unlock = asyncio.Event()
         self.unlock = asyncio.Event()
 
@@ -156,7 +155,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0)
         screen = await self.lock_desktop()
         self.assertTrue(closed.is_set())
-        self.assertEqual(self.model.used, 0)
+        self.assertEqual(self.model.used, 10)
         partial.put_nowait("\n")
         await asyncio.sleep(self.args.timeout + .05)
         self.assertFalse(screen.closed.is_set())
@@ -165,10 +164,12 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         prompt, tokens, _ = await self.request()
         self.assertEqual(self.desktops, [screen])
         self.assertEqual(self.latest_image, jpeg("blue"))
-        self.assertIn("Goal: Check the result", prompt)
+        self.assertNotIn("Goal: Check the result", prompt)
+        self.assertIn("interrupted: Desktop locked", prompt)
         self.assertRegex(prompt, r"Timer [0-9]+ ms remaining")
         self.assertNotIn("Turn ", prompt)
-        self.assertIn("sent: click 1 20 30", prompt)
+        self.assertNotIn("sent: click 1 20 30", prompt)  # Already in the preceding completed turn.
+        self.assertIn("cursor 1 20 30", prompt)
         self.assertNotIn("unfinished", prompt)
         tokens.put_nowait("done Verified")
         tokens.put_nowait(None)

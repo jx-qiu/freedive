@@ -36,6 +36,9 @@ class Model(SessionModel):
     def window(self):
         return self
 
+    async def resume(self):
+        return True
+
     async def aclose(self):
         self.used = 0
 

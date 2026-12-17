@@ -76,8 +76,7 @@ class Assistance:
 
 
 class Agent:
-    def __init__(self, screen, model, memory, *, max_turns=DEFAULT_TURNS, first_turn=1,
-                 timer_deadline=None, plan=False, log=print):
+    def __init__(self, screen, model, memory, *, max_turns=DEFAULT_TURNS, first_turn=1, plan=False, log=print):
         self.screen = screen
         self.model = model
         self.memory = memory
@@ -93,13 +92,13 @@ class Agent:
         self.keyframes = Keyframes()
         self.recalled = None
         self.cursor = None
-        self.timer_deadline = timer_deadline
+        self.timer_deadline = None
         self.last_input = None
         self.last_seen = None
 
-    async def run(self) -> str | Assistance:
+    async def run(self, *, timeout=None) -> str | Assistance:
         """Closing the window or a native input NACK cancels an in-flight request."""
-        plan = asyncio.create_task(self._plan())
+        plan = asyncio.create_task(self._operate(timeout))
         stop = asyncio.create_task(self.screen.stopped.wait())
         try:
             await asyncio.wait([plan, stop], return_when=asyncio.FIRST_COMPLETED)
@@ -112,8 +111,39 @@ class Agent:
             await asyncio.gather(plan, stop, return_exceptions=True)
             await self.session.aclose()
 
-    async def _plan(self):
-        for turn in range(self.first_turn, self.max_turns + 1):
+    async def _operate(self, timeout):
+        remaining = timeout
+        while True:
+            resuming = self.screen.locked.is_set()
+            if resuming:
+                self.memory.record("interrupted", "Desktop locked. The last response may contain unsent "
+                                   "commands. Sent inputs may have been interrupted. Check the current screen.")
+                self.log("Paused · waiting for the Mac desktop to unlock")
+                await self.screen.resume()
+                self.log("Resuming · checking the desktop again")
+
+            start = monotonic()
+            work = asyncio.create_task(self._plan(resuming))
+            lock = asyncio.create_task(self.screen.locked.wait())
+            try:
+                done, _ = await asyncio.wait((work, lock), timeout=remaining, return_when=asyncio.FIRST_COMPLETED)
+                if not self.screen.locked.is_set() and work in done:
+                    return work.result()
+                if remaining is not None:
+                    remaining -= monotonic() - start
+                    if not done or remaining <= 0:
+                        raise TimeoutError(f"Instruction time limit reached ({timeout:g} active seconds)")
+            finally:
+                work.cancel()
+                lock.cancel()
+                await asyncio.gather(work, lock, return_exceptions=True)
+
+    async def _plan(self, resuming):
+        if resuming and not await self.session.resume():
+            self.log("Inference window unavailable · rebuilding from task memory")
+        for turn in range(self.first_turn + len(self.metrics), self.max_turns + 1):
+            if self.screen.locked.is_set():
+                return
             try:
                 result = await self._turn(turn)
             except WindowFull:
@@ -162,7 +192,7 @@ class Agent:
         if await self.session.boundary(summaries):
             self.log(f"  Compacted history into window {self.memory.window_index}")
 
-        if turn == 1 and self.plan:
+        if turn == 1 and self.plan and not self.guidance and not self.session.window.used:
             self.log("Planning")
             plan = await self.model.complete(PLAN, self.memory.context(), metrics=planning)
             if plan:
@@ -235,6 +265,8 @@ class Agent:
         if remaining_ms:
             prompt += (" The countdown runs independently. Until expiry, report new observations with seen FACT "
                        "if useful. Otherwise, output nothing unless another action is due.")
+        if self.screen.locked.is_set():
+            return None
         self.log(f"Turn {turn} · frame {frame.seq} · {width}×{height} full screen · "
                  f"waited {wait_ms} ms · ~{age_ms} ms old")
 
@@ -316,6 +348,9 @@ class Agent:
         count = 0
         observation = None
         async for line in commands:
+            if self.screen.locked.is_set():
+                metric["status"] = "interrupted"
+                return None, count
             if self.screen.stopped.is_set():
                 raise RuntimeError(self.screen.reason)
             try:

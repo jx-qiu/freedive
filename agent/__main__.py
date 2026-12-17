@@ -50,40 +50,15 @@ async def read_line(reader):
 
 
 async def operate(screen, args, model, memory, state, log):
-    """Keep the native app target across locks, but never resume a partial generation."""
-    clock = asyncio.get_running_loop().time
-    remaining = args.timeout
-    first_turn = 1
-    timer_deadline = None
-    while True:
-        if screen.locked.is_set():
-            memory.record("interrupted", "Desktop locked. Check the current screen before repeating any input.")
-            log("Paused · waiting for the Mac desktop to unlock")
-            await screen.resume()
-            log("Resuming · checking the desktop again")
-        start = clock()
-        agent = Agent(screen, model, memory, max_turns=args.turns, first_turn=first_turn,
-                      timer_deadline=timer_deadline, plan=args.plan, log=log)
-        work = asyncio.create_task(agent.run())
-        lock = asyncio.create_task(screen.locked.wait())
-        try:
-            done, _ = await asyncio.wait((work, lock), timeout=remaining, return_when=asyncio.FIRST_COMPLETED)
-            if work in done:
-                return work.result()
-            if remaining is not None:
-                remaining -= clock() - start
-                if not done or remaining <= 0:
-                    raise TimeoutError(f"Instruction time limit reached ({args.timeout:g} active seconds)")
-        finally:
-            work.cancel()
-            lock.cancel()
-            await asyncio.gather(work, lock, return_exceptions=True)
-            with (state / "metrics.jsonl").open("a") as file:
-                for event in agent.metrics:
-                    print(json.dumps({"task": memory.task_id, "session": screen.session,
-                                      "reasoning_effort": "none", **event}), file=file)
-        timer_deadline = agent.timer_deadline
-        first_turn += len(agent.metrics)
+    """One agent and one desktop session span all automatic lock pauses."""
+    agent = Agent(screen, model, memory, max_turns=args.turns, plan=args.plan, log=log)
+    try:
+        return await agent.run(timeout=args.timeout)
+    finally:
+        with (state / "metrics.jsonl").open("a") as file:
+            for event in agent.metrics:
+                print(json.dumps({"task": memory.task_id, "session": screen.session,
+                                  "reasoning_effort": "none", **event}), file=file)
 
 
 async def run_instruction(args, model, memory, incoming, state, log):

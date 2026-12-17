@@ -97,6 +97,7 @@ class Screen:
         self.keyboard_window: Frame | None = None
         self.updated = asyncio.Event()
         self.stopped = asyncio.Event()
+        self.locked = asyncio.Event()
         self.reason = "User interrupted"
         self.detail_window = None
         self.observation_metrics = {}

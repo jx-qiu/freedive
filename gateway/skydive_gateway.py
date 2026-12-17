@@ -6,6 +6,7 @@ One WebSocket owns one resumable engine request, through one context window.
 import asyncio
 from contextlib import aclosing
 import logging
+import os
 import traceback
 from time import monotonic
 from uuid import uuid4
@@ -89,11 +90,17 @@ class Engine:
 
 async def serve_session(engine, incoming, send):
     """Serialize updates. Only a successful boundary allows another append."""
+    idle_seconds = int(os.environ.get("SKYDIVE_GATEWAY_IDLE_SECONDS", 86400))
+    if idle_seconds <= 0:
+        raise ValueError("SKYDIVE_GATEWAY_IDLE_SECONDS must be positive")
     await send(dict(type="ready", version=1, limit=engine.limit, slots=engine.slots))
     used = 0
     async with aclosing(engine.generate()) as output:
         while True:
-            message = await asyncio.wait_for(incoming.get(), 120)
+            try:
+                message = await asyncio.wait_for(incoming.get(), idle_seconds)
+            except TimeoutError:
+                return
             start = monotonic()
             prompt = await engine.render(message, first=not used)
             size = len(prompt["prompt_token_ids"])

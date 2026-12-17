@@ -51,7 +51,6 @@ class Desktop(Screen):
         self.input_failed = False
         self.observations = asyncio.Queue()
         self.reported = asyncio.Event()
-        self.locked = asyncio.Event()
         self._unlocked = asyncio.Event()
         self.window_seq = 0
         self.received_seq = -1
@@ -119,7 +118,7 @@ class Desktop(Screen):
         await self.ws.close()
 
     async def resume(self):
-        """Start a new capture only after the old agent and pending inputs are gone."""
+        """Discard pre-lock frames and wait for a new capture on the same desktop session."""
         while not self.stopped.is_set() and not self._unlocked.is_set():
             await self._unlocked.wait()
         if self.stopped.is_set():
