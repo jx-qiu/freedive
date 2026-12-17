@@ -384,7 +384,7 @@ index c7ebd87..364fe41 100644
 +        cancelInput = nil
          let released = work.sync {
 diff --git a/app/Sources/FreefallClient/EventPoster.swift b/app/Sources/FreefallClient/EventPoster.swift
-index 5cfa609..f6f25dd 100644
+index 5cfa609..e2dffd3 100644
 --- a/app/Sources/FreefallClient/EventPoster.swift
 +++ b/app/Sources/FreefallClient/EventPoster.swift
 @@ -11,2 +11,4 @@ public enum PostTarget: Hashable, Sendable {
@@ -449,12 +449,19 @@ index 5cfa609..f6f25dd 100644
              }
 +            route(ev, to: target, at: point)
              tag(ev, flags: e.flags)
-@@ -152,2 +164,3 @@ public final class CGEventPoster: EventPoster {
+@@ -131,3 +143,5 @@ public final class CGEventPoster: EventPoster {
+             // Character keys follow the user's layout (AZERTY code 0 is "q").
+-            guard let key = e.key, let stroke = downStrokes[key] ?? KeyboardLayout.shared.resolveStroke(key),
++            guard let key = e.key,
++                let stroke = downStrokes[key] ?? e.keyCode.map({ KeyStroke(code: $0, flags: e.flags) })
++                    ?? KeyboardLayout.shared.resolveStroke(key),
+                 let ev = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(stroke.code), keyDown: e.kind == .keyDown)
+@@ -152,2 +166,3 @@ public final class CGEventPoster: EventPoster {
              ev.location = point
 +            route(ev, to: target, at: point)
              tag(ev, flags: e.flags)
 diff --git a/app/Sources/FreefallClient/Executor.swift b/app/Sources/FreefallClient/Executor.swift
-index 97aafea..e93ca27 100644
+index 97aafea..4b32fd6 100644
 --- a/app/Sources/FreefallClient/Executor.swift
 +++ b/app/Sources/FreefallClient/Executor.swift
 @@ -9,6 +9,5 @@ public struct ExecOutcome: Sendable {
@@ -623,12 +630,29 @@ index 97aafea..e93ca27 100644
 +            return ExecOutcome(ok: false, error: "unsupported_shortcut", via: "none")
 +        }
          var planHeld = held
-@@ -234,3 +293,3 @@ public final class Executor {
+@@ -197,3 +256,4 @@ public final class Executor {
+         do {
+-            planned = try EventPlanner.plan(cmd, mapping: mapping, held: &planHeld)
++            planned = try EventPlanner.plan(cmd, mapping: mapping, held: &planHeld,
++                                            typingLayout: KeyboardLayout.shared.typingLayout)
+         } catch {
+@@ -201,2 +261,10 @@ public final class Executor {
+         }
++        // Literal text must neither trigger a shortcut nor lift a held key.
++        // Unicode fallback events use virtual key 0.
++        if case .type = cmd, !planHeld.keys.isEmpty {
++            let down = Set(planHeld.keys.compactMap(KeyboardLayout.shared.resolve))
++            if !planHeld.modifiers.isEmpty || planned.contains(where: { down.contains($0.keyCode ?? 0) }) {
++                return ExecOutcome(ok: false, error: "release_keys_first", via: "none")
++            }
++        }
+         let cursor: CGPoint? = cmd.point.flatMap { p in
+@@ -234,3 +302,3 @@ public final class Executor {
              do {
 -                try postAll(planned, to: .system)
 +                try postAll(planned, to: .system, cancel: cancel)
              } catch {
-@@ -240,3 +299,11 @@ public final class Executor {
+@@ -240,3 +308,11 @@ public final class Executor {
          case .background:
 -            return background(cmd, planned: planned, planHeld: planHeld, cursor: cursor, selection: selection)
 +            let focuses: Bool
@@ -641,7 +665,7 @@ index 97aafea..e93ca27 100644
 +            if focuses { keyboardPID = result.ok ? lastPID : nil }
 +            return result
          }
-@@ -244,5 +311,10 @@ public final class Executor {
+@@ -244,5 +320,10 @@ public final class Executor {
 
 -    func postAll(_ evs: [OSEvent], to target: PostTarget) throws {
 +    func postAll(_ evs: [OSEvent], to target: PostTarget, cancel: DispatchSemaphore? = nil) throws {
@@ -653,15 +677,15 @@ index 97aafea..e93ca27 100644
 +                    if e.kind == .sleep { continue }
 +                }
                  try poster.post(e, to: target)
-@@ -257,2 +329,3 @@ public final class Executor {
+@@ -257,2 +338,3 @@ public final class Executor {
                      held.button = e.button
 +                    pressedTarget = target
                      pressedAt = at ?? lastPoint  // `hold mouse` goes down where the last move left the pointer
-@@ -260,2 +333,3 @@ public final class Executor {
+@@ -260,2 +342,3 @@ public final class Executor {
                      held.button = nil
 +                    pressedTarget = nil
                      pressedAt = nil
-@@ -271,4 +345,7 @@ public final class Executor {
+@@ -271,4 +354,7 @@ public final class Executor {
 
 -    func background(_ cmd: Command, planned: [OSEvent], planHeld: HeldState, cursor: CGPoint?, selection: SelectedAll?) -> ExecOutcome {
 -        func fail(_ why: String) -> ExecOutcome { ExecOutcome(ok: false, error: why, via: "none", planned: planned, cursor: cursor) }
@@ -671,7 +695,7 @@ index 97aafea..e93ca27 100644
 +            ExecOutcome(ok: false, error: why, via: "none", planned: planned, cursor: cursor)
 +        }
 
-@@ -288,3 +365,21 @@ public final class Executor {
+@@ -288,3 +374,21 @@ public final class Executor {
 
 -        guard let pid = targetPID(at: cursor) else { return fail("no_target_app") }
 +        // Release to the original recipient even if focus or visibility changed.
@@ -694,7 +718,7 @@ index 97aafea..e93ca27 100644
 +                  CFEqual(current.element, observedWindow.element) else { return fail("stale_keyboard_window") }
 +        }
          if !held.isEmpty && lastPID != pid {
-@@ -294,252 +389,58 @@ public final class Executor {
+@@ -294,252 +398,58 @@ public final class Executor {
          lastPID = pid
 -        if let selection, case .type(let text) = cmd {
 -            return replaceSelection(selection, text: text, pid: pid, requested: nil, planned: planned)
@@ -995,7 +1019,7 @@ index 97aafea..e93ca27 100644
 +        return ExecOutcome(ok: true, via: planned.isEmpty ? "noop" : "pid-events",
 +                           postedAt: clock.now(), planned: planned, cursor: cursor)
      }
-@@ -548,11 +449,6 @@ public final class Executor {
+@@ -548,11 +458,6 @@ public final class Executor {
 
 -    /// Name -> app or folder on this Mac (OpenTarget), else a running app by
 -    /// name or bundle id. Replaceable in tests.
@@ -1009,7 +1033,7 @@ index 97aafea..e93ca27 100644
 -        if let t = OpenTarget.resolve(name, home: fm.homeDirectoryForCurrentUser.path, isFolder: isFolder,
 +        if let t = OpenTarget.resolve(name, home: fm.homeDirectoryForCurrentUser.path, isFolder: { _ in false },
                                        list: { (try? fm.contentsOfDirectory(atPath: $0)) ?? [] }) {
-@@ -566,4 +462,9 @@ public final class Executor {
+@@ -566,4 +471,9 @@ public final class Executor {
      /// bring it forward (drive); background opens without taking focus.
 -    /// Returns an error string or nil. Replaceable in tests.
 -    public var performOpen: (OpenTarget, Bool) -> String? = { target, activate in
@@ -1021,7 +1045,7 @@ index 97aafea..e93ca27 100644
 +    }
 +    public var performOpen: (OpenTarget, Bool) -> Result<pid_t, OpenFailure> = { target, activate in
          let ws = NSWorkspace.shared
-@@ -572,3 +473,7 @@ public final class Executor {
+@@ -572,3 +482,7 @@ public final class Executor {
          let done = DispatchSemaphore(value: 0)
 -        var failed = false
 +        var result: Result<pid_t, OpenFailure> = .failure(.failed)
@@ -1030,7 +1054,7 @@ index 97aafea..e93ca27 100644
 +            done.signal()
 +        }
          switch target {
-@@ -576,27 +481,15 @@ public final class Executor {
+@@ -576,27 +490,15 @@ public final class Executor {
              if let browser {
 -                ws.open([url], withApplicationAt: browser, configuration: cfg) { _, e in
 -                    failed = e != nil
@@ -1066,11 +1090,11 @@ index 97aafea..e93ca27 100644
 +        if done.wait(timeout: .now() + 5) == .timedOut { return .failure(.timeout) }
 +        return result
      }
-@@ -605,3 +498,2 @@ public final class Executor {
+@@ -605,3 +507,2 @@ public final class Executor {
      public var targetBrowser: () -> URL? = { nil }
 -    public var defaultHandler: (URL) -> URL? = { NSWorkspace.shared.urlForApplication(toOpen: $0) }
 
-@@ -658,16 +550,21 @@ public final class Executor {
+@@ -658,16 +559,21 @@ public final class Executor {
          }
 -        let t = clock.now()
 -        if let err = performOpen(target, mode == .drive) { return fail(err) }
@@ -1104,17 +1128,17 @@ index 97aafea..e93ca27 100644
 +                lastPID = pid
 +                keyboardPID = pid
              case .folder: break
-@@ -676,3 +573,3 @@ public final class Executor {
+@@ -676,3 +582,3 @@ public final class Executor {
          var observed = ["open": kind]
 -        if mode == .drive, case .app(let path) = target, let pid = runningPID(path),
 +        if mode == .drive, case .app(let path) = target,
             let app = NSRunningApplication(processIdentifier: pid), app.bundleURL?.path == path {
-@@ -680,3 +577,3 @@ public final class Executor {
+@@ -680,3 +586,3 @@ public final class Executor {
          }
 -        return ExecOutcome(ok: true, via: "workspace", postedAt: t, observed: observed)
 +        return ExecOutcome(ok: true, via: "workspace", postedAt: clock.now(), observed: observed)
      }
-@@ -711,24 +608,4 @@ public final class Executor {
+@@ -711,24 +617,4 @@ public final class Executor {
 
 -    /// The running process for an app bundle path. Replaceable in tests.
 -    public var runningPID: (String) -> pid_t? = { path in
@@ -1141,7 +1165,7 @@ index 97aafea..e93ca27 100644
 +    /// Element references are read-only and only supported for overlay marks.
 +    public func executeElement(_ cmd: Command, node: AXNode, expected: ElementSnapshot, mapping: Mapping?) -> ExecOutcome {
          func fail(_ why: String, _ detail: String? = nil) -> ExecOutcome {
-@@ -749,96 +626,3 @@ public final class Executor {
+@@ -749,96 +635,3 @@ public final class Executor {
          }
 -        if case .focusElement = cmd {} else if !now.enabled { return fail("element_disabled") }
 -        if mode == .dryRun {
@@ -1239,16 +1263,16 @@ index 97aafea..e93ca27 100644
 -        return execute(.type(text: text), mapping: mapping)  // keys to the focused field
 +        return fail("bad_command: element input is unavailable")
      }
-@@ -860,3 +644,3 @@ public final class Executor {
+@@ -860,3 +653,3 @@ public final class Executor {
      public func releaseAll() -> [String] {
 -        selectedAll = nil
 +        defer { backgroundFocus?.end() }
          let names = held.names
-@@ -867,2 +651,3 @@ public final class Executor {
+@@ -867,2 +660,3 @@ public final class Executor {
          pressedAt = nil
 +        defer { pressedTarget = nil }
          switch mode {
-@@ -871,3 +656,8 @@ public final class Executor {
+@@ -871,3 +665,8 @@ public final class Executor {
          case .background:
 -            if let pid = lastPID { for e in evs { try? poster.post(e, to: .process(pid)) } }
 +            if let pid = lastPID {
@@ -1258,6 +1282,103 @@ index 97aafea..e93ca27 100644
 +                }
 +            }
          }
+diff --git a/app/Sources/FreefallClient/KeyboardLayout.swift b/app/Sources/FreefallClient/KeyboardLayout.swift
+index f299747..b481dea 100644
+--- a/app/Sources/FreefallClient/KeyboardLayout.swift
++++ b/app/Sources/FreefallClient/KeyboardLayout.swift
+@@ -4,12 +4,2 @@ import FreefallCore
+
+-public struct KeyStroke: Equatable, Sendable {
+-    public let code: UInt16
+-    public let flags: UInt64
+-
+-    public init(code: UInt16, flags: UInt64 = 0) {
+-        self.code = code
+-        self.flags = flags
+-    }
+-}
+-
+ /// Maps characters to virtual key codes and required modifier flags for the
+@@ -30,2 +20,3 @@ public final class KeyboardLayout {
+     private var cache: [String: KeyStroke] = [:]
++    private var printable: [String: KeyStroke] = [:]
+     private var layoutID = ""
+@@ -64,5 +55,3 @@ public final class KeyboardLayout {
+
+-    /// Key stroke (code + layer modifiers) that types `char` on the current
+-    /// layout, or nil when no single key does. Safe to call from any thread.
+-    public func stroke(for char: String) -> KeyStroke? {
++    private func ensureCurrent() {
+         if Thread.isMainThread {
+@@ -75,5 +64,14 @@ public final class KeyboardLayout {
+         }
+-        lock.lock()
+-        defer { lock.unlock() }
+-        return cache[char.lowercased()]
++    }
++
++    /// Snapshot one layout for the entire line. Shortcuts may use another
++    /// ASCII layout, but that layout cannot produce literal text here.
++    var typingLayout: [String: KeyStroke] {
++        ensureCurrent()
++        return lock.withLock { printable }
++    }
++
++    public func stroke(for char: String) -> KeyStroke? {
++        ensureCurrent()
++        return lock.withLock { cache[char.lowercased()] }
+     }
+@@ -104,2 +102,3 @@ public final class KeyboardLayout {
+             cache.removeAll()
++            printable.removeAll()
+             layoutID = ""
+@@ -118,2 +117,3 @@ public final class KeyboardLayout {
+
++        let direct = Self.table(for: source, kbdType: kbdType, shortcuts: false)
+         var next = Self.table(for: source, kbdType: kbdType)
+@@ -129,2 +129,3 @@ public final class KeyboardLayout {
+         layoutID = id
++        printable = direct
+         cache = next
+@@ -154,3 +155,3 @@ public final class KeyboardLayout {
+                 for code in codes {
+-                    guard let s = probe(code, layer.ucMod)?.lowercased(),
++                    guard let s = probe(code, layer.ucMod),
+                           s.count == 1, let u = s.unicodeScalars.first, u.value >= 0x20,
+@@ -164,3 +165,3 @@ public final class KeyboardLayout {
+
+-    static func table(for source: TISInputSource, kbdType: UInt32) -> [String: KeyStroke] {
++    static func table(for source: TISInputSource, kbdType: UInt32, shortcuts: Bool = true) -> [String: KeyStroke] {
+         guard let raw = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) else { return [:] }
+@@ -173,6 +174,9 @@ public final class KeyboardLayout {
+                 var len = 0
++                // A dead key starts a composition and can change the next character.
++                let options = shortcuts ? OptionBits(kUCKeyTranslateNoDeadKeysMask) : 0
+                 let err = UCKeyTranslate(layout, code, UInt16(kUCKeyActionDown), ucMod, kbdType,
+-                                         OptionBits(kUCKeyTranslateNoDeadKeysMask), &dead, chars.count, &len, &chars)
+-                guard err == noErr, len == 1 else { return nil }
+-                return String(utf16CodeUnits: chars, count: len)
++                                         options, &dead, chars.count, &len, &chars)
++                guard err == noErr, dead == 0, len == 1 else { return nil }
++                let value = String(utf16CodeUnits: chars, count: len)
++                return shortcuts ? value.lowercased() : value
+             }
+@@ -182,13 +186,4 @@ public final class KeyboardLayout {
+     public var currentLayoutID: String {
+-        if Thread.isMainThread {
+-            refreshOnMain()
+-        } else {
+-            lock.lock()
+-            let needsWarm = !warmed
+-            lock.unlock()
+-            if needsWarm { DispatchQueue.main.sync { self.refreshOnMain() } }
+-        }
+-        lock.lock()
+-        defer { lock.unlock() }
+-        return layoutID
++        ensureCurrent()
++        return lock.withLock { layoutID }
+     }
 diff --git a/app/Sources/FreefallCore/Commands.swift b/app/Sources/FreefallCore/Commands.swift
 index 9689392..dc60973 100644
 --- a/app/Sources/FreefallCore/Commands.swift
@@ -1345,10 +1466,54 @@ index 9689392..dc60973 100644
 +                return ok(verb == "release" ? .releaseButton(button) : .holdMouse(button: button))
              }
 diff --git a/app/Sources/FreefallCore/EventPlan.swift b/app/Sources/FreefallCore/EventPlan.swift
-index 9e4fd5f..8180eeb 100644
+index 9e4fd5f..5c97a45 100644
 --- a/app/Sources/FreefallCore/EventPlan.swift
 +++ b/app/Sources/FreefallCore/EventPlan.swift
-@@ -91,2 +91,32 @@ public enum EventPlanner {
+@@ -2,2 +2,12 @@ import Foundation
+
++public struct KeyStroke: Equatable, Sendable {
++    public let code: UInt16
++    public let flags: UInt64
++
++    public init(code: UInt16, flags: UInt64 = 0) {
++        self.code = code
++        self.flags = flags
++    }
++}
++
+ /// One OS input event. Pure value, so dry-run, tests and live backends see
+@@ -15,2 +25,4 @@ public struct OSEvent: Equatable, Sendable {
+     public var clickState: Int = 1
++    /// Literal typing resolves its physical key up front. Named shortcuts
++    /// and holds are resolved by the poster when their key goes down.
+     public var keyCode: UInt16?
+@@ -24,3 +36,3 @@ public struct OSEvent: Equatable, Sendable {
+     public init(_ kind: Kind, x: Double? = nil, y: Double? = nil, button: MouseButton = .left, clickState: Int = 1,
+-                key: String? = nil, flags: UInt64 = 0, text: String? = nil, dx: Int = 0, dy: Int = 0, ms: Int = 0)
++                key: String? = nil, keyCode: UInt16? = nil, flags: UInt64 = 0, text: String? = nil, dx: Int = 0, dy: Int = 0, ms: Int = 0)
+     {
+@@ -32,3 +44,3 @@ public struct OSEvent: Equatable, Sendable {
+         self.key = key
+-        self.keyCode = key.flatMap { Keys.codes[$0] }
++        self.keyCode = keyCode
+         self.flags = flags
+@@ -49,3 +61,4 @@ public struct OSEvent: Equatable, Sendable {
+         case .keyDown, .keyUp:
+-            return "\(kind.rawValue)(\(key ?? "?")=0x\(String(format: "%02x", keyCode ?? 0)))\(fl)"
++            let code = keyCode ?? key.flatMap { Keys.codes[$0] } ?? 0
++            return "\(kind.rawValue)(\(key ?? "?")=0x\(String(format: "%02x", code)))\(fl)"
+         case .scroll:
+@@ -78,3 +91,2 @@ public enum EventPlanner {
+     public static let scrollPxPerLine = 40
+-    public static let typeChunk = 20  // CGEventKeyboardSetUnicodeString takes up to 20 UTF-16 units
+
+@@ -83,3 +95,4 @@ public enum EventPlanner {
+     /// Translate one command into OS events. Mutates `held` for hold/release.
+-    public static func plan(_ cmd: Command, mapping: Mapping?, held: inout HeldState) throws -> [OSEvent] {
++    public static func plan(_ cmd: Command, mapping: Mapping?, held: inout HeldState,
++                            typingLayout: @autoclosure () -> [String: KeyStroke] = [:]) throws -> [OSEvent] {
+         let f = held.flags
+@@ -91,2 +104,32 @@ public enum EventPlanner {
          switch cmd {
 +        case .delta(let x, let y, let dx, let dy):
 +            guard let mapping else { throw PlanError.noMapping }
@@ -1381,18 +1546,46 @@ index 9e4fd5f..8180eeb 100644
 +            }
 +            return evs
          case .move(let x, let y):
-@@ -142,3 +172,3 @@ public enum EventPlanner {
+@@ -126,19 +169,21 @@ public enum EventPlanner {
+         case .type(let text):
++            let layout = typingLayout()
+             var evs: [OSEvent] = []
+-            var chunk = ""
+-            var units = 0
+             for ch in text {
+-                let u = ch.utf16.count
+-                if units + u > typeChunk {
+-                    evs.append(OSEvent(.unicode, flags: f, text: chunk))
+-                    chunk = ""
+-                    units = 0
++                let key = String(ch)
++                if let stroke = layout[key] {
++                    evs.append(OSEvent(.keyDown, key: key, keyCode: stroke.code, flags: stroke.flags))
++                    evs.append(OSEvent(.keyUp, key: key, keyCode: stroke.code, flags: stroke.flags))
++                } else if key.utf16.count <= 20 {
++                    evs.append(OSEvent(.unicode, text: key))
++                } else {
++                    // Quartz limits a Unicode event to 20 UTF-16 units.
++                    for scalar in key.unicodeScalars {
++                        evs.append(OSEvent(.unicode, text: String(scalar)))
++                    }
+                 }
+-                chunk.append(ch)
+-                units += u
+             }
+-            if !chunk.isEmpty { evs.append(OSEvent(.unicode, flags: f, text: chunk)) }
+             return evs
          case .press(let keys):
 -            let mods = keys.filter(Keys.isModifier)
 +            let mods = keys.filter { Keys.isModifier($0) && !held.keys.contains($0) }
              let mains = keys.filter { !Keys.isModifier($0) }
-@@ -164,2 +194,5 @@ public enum EventPlanner {
+@@ -164,2 +209,5 @@ public enum EventPlanner {
              return [OSEvent(.mouseDown, button: button, flags: f)]
 +        case .releaseButton(let button):
 +            guard held.button == button else { return [] }
 +            fallthrough
          case .releaseMouse:
-@@ -182,3 +215,3 @@ public enum EventPlanner {
+@@ -182,3 +230,3 @@ public enum EventPlanner {
          case .pressElement, .typeElement, .focusElement:
 -            return []  // acted on through accessibility, not planned as OS events
 +            return []  // rejected by the native executor
@@ -1920,3 +2113,25 @@ index 0c61692..1905a88 100644
              let other = executor(mode, opens: opens)
 -            other.runningPID = { _ in 4242 }
              #expect(other.execute(.open(target: "Safari"), mapping: nil).ok && other.lastPID == nil)
+diff --git a/app/Tests/FreefallCoreTests/MappingAndPlanTests.swift b/app/Tests/FreefallCoreTests/MappingAndPlanTests.swift
+index 380c35d..15b5184 100644
+--- a/app/Tests/FreefallCoreTests/MappingAndPlanTests.swift
++++ b/app/Tests/FreefallCoreTests/MappingAndPlanTests.swift
+@@ -85,10 +85,11 @@ import Testing
+
+-    @Test func typeChunksAt20UTF16Units() throws {
++    @Test func unicodeFallbackPreservesUnmappedCharactersWithinQuartzLimit() throws {
+         var held = HeldState()
+-        let text = String(repeating: "a", count: 45)
++        let text = "世界😀"
+         let evs = try EventPlanner.plan(.type(text: text), mapping: nil, held: &held)
+-        #expect(evs.map { $0.text?.count ?? 0 } == [20, 20, 5])
+-        // emoji are 2 UTF-16 units and must not be split
+-        let e = try EventPlanner.plan(.type(text: String(repeating: "\u{1F600}", count: 11)), mapping: nil, held: &held)
+-        #expect(e.map { $0.text?.utf16.count ?? 0 } == [20, 2])
++        #expect(evs.compactMap(\.text) == ["世", "界", "😀"])
++        let cluster = "😀" + String(repeating: "\u{301}", count: 24)
++        let parts = try EventPlanner.plan(.type(text: cluster), mapping: nil, held: &held).compactMap(\.text)
++        #expect(parts.allSatisfy { (1...20).contains($0.utf16.count) })
++        #expect(parts.joined() == cluster)
+     }

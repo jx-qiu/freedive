@@ -41,7 +41,7 @@ func fixture() {
     window.orderBack(nil)
     web.loadHTMLString("""
         <style>body { margin: 0 }</style>
-        <canvas width="400" height="260"></canvas>
+        <canvas tabindex="-1" width="400" height="260"></canvas>
         <input style="position:absolute;top:0;left:0">
         <script>
         function log(s) { window.webkit.messageHandlers.probe.postMessage(s) }
@@ -50,9 +50,28 @@ func fixture() {
             + ' trusted=' + e.isTrusted + ' target=' + e.target.nodeName))
         }
         const field = document.querySelector('input')
-        document.querySelector('canvas').onclick = () => field.focus()
+        const canvas = document.querySelector('canvas')
+        canvas.onclick = () => field.focus()
         field.oninput = () => log('input ' + field.value)
-        field.onkeydown = e => { if (e.key === 'Enter') log('enter ' + field.value) }
+        field.onkeydown = e => {
+          if (e.key !== 'Enter') return
+          log('enter ' + field.value)
+          canvas.focus()
+        }
+        // A canvas can consume printable keys without a text field or input events.
+        let typed = ''
+        const down = [], up = []
+        canvas.onkeydown = e => {
+          e.preventDefault()
+          if (e.key.length === 1) {
+            typed += e.key
+            down.push(e.code)
+          } else if (e.key === 'Enter') {
+            log('canvas ' + typed + ' distinct=' + (new Set(down).size > 1)
+                + ' paired=' + (down.join() === up.join()))
+          }
+        }
+        canvas.onkeyup = e => { if (e.key.length === 1) up.push(e.code) }
         window.addEventListener('wheel', e => log('wheel ' + e.deltaY), {passive: false})
         log('ready')
         </script>

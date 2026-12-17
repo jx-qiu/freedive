@@ -11,7 +11,7 @@ sh tests/focus/build.sh
 .build/focus-probe
 ```
 
-The first three trials isolate the effect of activation and window selection. The fourth runs the native executor on a worker queue. Only window discovery is substituted for the off-screen fixture. WebKit reports the click, text input, Cmd+A replacement with Unicode text, Return and scrolling. The test checks that AppKit drops synthetic focus after cleanup.
+The first three trials isolate the effect of activation and window selection. The fourth runs the native executor on a worker queue. Only window discovery is substituted for the off-screen fixture. WebKit checks text entry and Cmd+A replacement in a regular field, then switches focus to a canvas on Return. The canvas accepts single-character keys and checks that `type /Ab z1` produces the expected string, distinct physical key codes and matching key-down and key-up events. The test also checks scrolling and AppKit focus cleanup.
 
 | Trial | AppKit behavior | Trusted canvas clicks |
 | --- | --- | ---: |

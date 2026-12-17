@@ -52,8 +52,9 @@ import Testing
         #expect(poster.log.allSatisfy { $0.1 == .window(pid, 9, origin: bounds.origin) })
         try check("press cmd+a", [.keyDown, .keyDown, .keyUp, .keyUp])
         #expect(poster.log.compactMap(\.0.key) == ["cmd", "a", "a", "cmd"])
-        try check("type hello 世界", [.unicode])
-        #expect(poster.log.first?.0.text == "hello 世界")
+        try check("type  😀", [.keyDown, .keyUp, .unicode])
+        #expect(poster.log.compactMap(\.0.keyCode) == [49, 49])
+        #expect(poster.log.last?.0.text == "😀")
         try check("press enter", [.keyDown, .keyUp])
         try check("press escape", [.keyDown, .keyUp])
         try check("hold shift", [.keyDown])
@@ -116,6 +117,35 @@ import Testing
         #expect(executor.execute(click, mapping: grid.mapping).error == "focus_owner_unavailable")
         #expect(recorder.log == ["on 12", "off 12", "on 12", "off 12"])
         #expect(poster.log.isEmpty && executor.targetPID(at: nil) == nil)
+    }
+
+    @Test func typingUsesExactLayoutCodesAndFallsBackInPlace() throws {
+        // A layout with a non-ANSI letter, shifted punctuation and an Option symbol.
+        let layout = KeyboardLayout.buildTable { code, modifiers in
+            switch (code, modifiers) {
+            case (12, 0): return "a"
+            case (12, 2): return "A"
+            case (26, 2): return "/"
+            case (30, 8): return "]"
+            case (49, 0): return " "
+            default: return nil
+            }
+        }
+        var held = HeldState()
+        let events = try EventPlanner.plan(.type(text: "aA/世😀] "), mapping: nil, held: &held, typingLayout: layout)
+        let down = events.filter { $0.kind == .keyDown }
+        #expect(down.compactMap(\.key) == ["a", "A", "/", "]", " "])
+        #expect(down.compactMap(\.keyCode) == [12, 12, 26, 30, 49])
+        let shift = Keys.flags(for: ["shift"])
+        #expect(down.map(\.flags) == [0, shift, shift, Keys.flags(for: ["option"]), 0])
+        var expected = down.flatMap { stroke -> [OSEvent] in
+            var up = stroke
+            up.kind = .keyUp
+            return [stroke, up]
+        }
+        expected.insert(contentsOf: [OSEvent(.unicode, text: "世"), OSEvent(.unicode, text: "😀")], at: 6)
+        #expect(events == expected)
+        #expect(held.isEmpty)
     }
 
     @Test func literalTextArrivesUnchanged() {
@@ -405,6 +435,9 @@ import Testing
 
         try send("hold cmd")
         #expect(!executor.execute(.hold(key: "q"), mapping: mapping).ok)
+        poster.clear()
+        #expect(executor.execute(.type(text: "q"), mapping: mapping).error == "release_keys_first")
+        #expect(poster.log.isEmpty && executor.held.keys == ["cmd"])
         try send("hold mouse 30 24 middle")
         poster.clear()
         executor.releaseAll()
@@ -419,7 +452,7 @@ import Testing
             let cancel = DispatchSemaphore(value: 0)
             func post(_ event: OSEvent, to target: PostTarget) throws {
                 log.append((event, target))
-                if event.kind == .mouseDown || (event.kind == .keyDown && event.key == "w") {
+                if event.kind == .mouseDown || (event.kind == .keyDown && (event.key == "w" || event.key == " ")) {
                     cancel.signal()
                 }
             }
@@ -432,10 +465,10 @@ import Testing
                                      kCGWindowNumber as String: target.id, kCGWindowBounds as String: bounds.dictionaryRepresentation]] }
         executor.resolveOpen = { _ in .app(path: "/tmp/Test.app") }
         executor.performOpen = { _, _ in .success(target.pid) }
-        for line in ["hold shift+w 5000", "hold mouse 12 13 right 5000", "drag 20 20 90 90"] {
+        for line in ["hold shift+w 5000", "hold mouse 12 13 right 5000", "drag 20 20 90 90", "type  rest"] {
             #expect(executor.execute(.open(target: "Test"), mapping: nil).ok)
             poster.log.removeAll()
-            let cmd = try #require(CommandParser.parse(line)?.command)
+            let cmd = try #require(CommandParser.parseInput(line)?.command)
             let window = cmd.point == nil ? nil : target
             let start = DispatchTime.now()
             let result = executor.execute(cmd, mapping: target.mapping, window: window, cancel: poster.cancel)
@@ -446,6 +479,9 @@ import Testing
                 #expect(poster.log.allSatisfy { $0.1 == .window(target.pid, target.id, origin: target.bounds.origin) })
                 #expect(poster.log.last?.0.kind == .mouseUp)
                 #expect(poster.log.last?.0.button == poster.log.first(where: { $0.0.kind == .mouseDown })?.0.button)
+            } else if case .type = cmd {
+                #expect(poster.log.map(\.0.kind) == [.keyDown, .keyUp])
+                #expect(poster.log.allSatisfy { $0.0.key == " " && $0.1 == .process(target.pid) })
             } else {
                 #expect(poster.log.allSatisfy { $0.1 == .process(target.pid) })
                 #expect(poster.log.map(\.0.kind) == [.keyDown, .keyDown, .keyUp, .keyUp])

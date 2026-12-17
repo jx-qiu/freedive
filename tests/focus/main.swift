@@ -159,6 +159,8 @@ func exercise(_ target: Target) throws {
     try run(.press(keys: ["cmd", "a"]))
     try run(.type(text: "Hello 世界"))
     try run(.press(keys: ["return"]))
+    try run(.type(text: "/Ab z1"))
+    try run(.press(keys: ["return"]))
     try run(.scroll(x: 200, y: 130, dx: 0, dy: 100))
     executor.releaseAll()
     try settle()
@@ -175,11 +177,12 @@ func verify(_ trace: String) throws {
           trials[3].contains("web click focused=true trusted=true target=CANVAS"),
           trials[3].contains("web input replace this"),
           trials[3].contains("web enter Hello 世界"),
+          trials[3].contains("web canvas /Ab z1 distinct=true paired=true"),
           trials[3].contains("web wheel "),
           trials[3].contains("active=false key=false clicks=1")
     else { throw ProbeError("unexpected WebKit or focus state, clicks=\(clicks)") }
     print("PASS WebKit clicks [baseline, activate+click, select, executor] =", clicks)
-    print("PASS typing, Cmd+A, replacement, Return, wheel, cleanup")
+    print("PASS typing, Cmd+A, replacement, Return, canvas key pairs, wheel, cleanup")
 }
 
 func selfTest() throws {
