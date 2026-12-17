@@ -5,9 +5,13 @@ memory block only, excluding model instructions, current images and output.
 """
 
 from collections.abc import Iterator
-from itertools import groupby
+from itertools import islice
 from pathlib import Path
 import sqlite3
+
+_COMMANDS = {"sent", "seen", "note", "inspect", "recall"}
+_IN_STREAM = _COMMANDS | {"virtual file", "dry-run"}
+_HISTORY = "Past actions are attempts. Verify their effects.\n"
 
 
 def _size(text: str) -> int:
@@ -118,49 +122,81 @@ class Memory:
             raise FileNotFoundError(name)
         return row[0]
 
-    def _events(self, after: int, through: int, *, newest_first: bool, live=False) -> Iterator[tuple[int, str]]:
+    def _events(self, after: int, through: int, *, live=False) -> Iterator[tuple[int, str, str]]:
         # Limit the amount SQLite materializes even for very long tool results.
-        order = "DESC" if newest_first else "ASC"
         cap = self._limit // 4 - 1
         rows = self._db.execute(
-            f"SELECT id, kind, substr(body, 1, ?) FROM events WHERE task=? AND id>? AND id<=? ORDER BY id {order}",
-            (cap, self.task_id, after, through),
+            "SELECT id, kind, substr(body, 1, ?) FROM events WHERE task=? AND id>? AND id<=? ORDER BY id DESC",
+            (cap + 1, self.task_id, after, through),
         )
         for event_id, kind, text in rows:
-            if live and kind in {"sent", "seen", "note", "inspect", "recall", "virtual file", "dry-run"}:
+            if live and kind in _IN_STREAM:
                 continue  # These commands are already in the active model context.
-            yield event_id, _clip(f"{kind}: {text}", cap) + "\n"
+            # Rebuild the same DSL the model generated, including literal type spacing.
+            if kind in {"seen", "note"}:
+                text = f"{kind} {text}"
+            elif kind not in _COMMANDS:
+                text = f"{kind}: {text}"
+            if _size(text) > cap:
+                # A shared prefix does not make two truncated commands identical.
+                kind, text = "truncated", _clip(text, cap)
+            yield event_id, kind, text + "\n"
 
     @staticmethod
-    def _group_actions(lines):
-        """Display repeated notes and sent commands once. Keep the original events for history."""
-        def distinct_notes():
-            last_note = None
-            for line in lines:
-                if line.startswith("note: "):
-                    if line == last_note:
+    def _compact(events) -> Iterator[str]:
+        """Read newest first, folding exact cycles before applying the prompt budget."""
+        def entries():
+            errors = set()
+            for event_id, kind, line in events:
+                if kind == "feedback":
+                    if line in errors:
                         continue
-                    last_note = line
-                yield line
+                    errors.add(line)
+                # Preserve results, interruptions and instruction boundaries even if identical.
+                yield (kind if kind in _COMMANDS else event_id), line
 
-        for line, group in groupby(distinct_notes()):
-            if not line.startswith("sent: "):
-                yield from group
+        stream = entries()
+        # Two copies of a short action/observation sequence suffice to spot a loop.
+        # Bound lookahead so reading a small tail doesn't load the whole task.
+        buf = []
+        while True:
+            buf.extend(islice(stream, 32 - len(buf)))
+            if not buf:
+                return
+            for width in range(1, len(buf) // 2 + 1):
+                if buf[0] == buf[width] and buf[:width] == buf[width:2 * width]:
+                    break
+            else:
+                yield buf.pop(0)[1]
                 continue
-            count = sum(1 for _ in group)
-            yield line if count == 1 else line.replace("sent:", f"sent ×{count}:", 1)
+            block = buf[:width]
+            count = 0
+            while buf[:width] == block:
+                count += 1
+                del buf[:width]
+                buf.extend(islice(stream, width))
+            for _, line in block:
+                yield line
+            yield f"[×{count}]\n" if width == 1 else f"[{width} lines ×{count}]\n"
 
     def _tail(self, after: int, limit: int, count: int | None = None, through: int = 2**63 - 1, *, live=False) -> str:
+        events = self._events(after, through, live=live)
+        heading = ""
+        if count is not None:
+            # Explicit history preserves every requested event and its pagination ID.
+            source = (f"[{event_id}] {line}" for event_id, _, line in islice(events, count))
+        else:
+            source = self._compact(events)
+            if not live:
+                heading = _HISTORY
+                limit -= _size(heading)
         lines = []
-        for event_id, line in self._events(after, through, newest_first=True, live=live):
-            if count is not None:  # Only explicit history pages need an ID for pagination.
-                line = f"[{event_id}] {line}"
+        for line in source:
             limit -= _size(line)
-            if limit < 0 or (count is not None and len(lines) >= count):
+            if limit < 0:
                 break
             lines.append(line)
-        lines.reverse()
-        return "".join(self._group_actions(lines) if count is None else lines)
+        return heading + "".join(reversed(lines)) if lines else ""
 
     def history(self, n: int, before: int = 2**63) -> str:
         """One page of events in chronological order, including prior windows."""
@@ -212,16 +248,21 @@ class Memory:
     async def prepare_rollover(self, summarize):
         """Freeze a prefix before the first await. Publish only between actions."""
         window, through, summary, goal = self._state()
-        batch = list(self._events(through, self.cursor(), newest_first=False))
+        batch = list(self._events(through, self.cursor()))
         keep = self._limit // 4
-        for _ in range(min(self._recent, len(batch) - 1)):
-            keep -= _size(batch[-1][1])
+        recent = 0
+        # Summarize at least one event, even if all events fit in the recent tail.
+        while recent < min(self._recent, len(batch) - 1):
+            keep -= _size(batch[recent][2])
             if keep < 0:
                 break
-            batch.pop()
-        header = self._header(through, "", goal)
+            recent += 1
+        del batch[:recent]
+        header = self._header(through, "", goal) + _HISTORY
+        if batch:
+            through = batch[0][0]
         lines = ""
-        for through, line in batch:
+        for line in reversed(list(self._compact(batch))):
             if lines and _size(header + summary + lines + line) > self._limit - 16:
                 summary = await self._summarize(summarize, header + summary + "\n", summary, lines)
                 lines = ""

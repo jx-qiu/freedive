@@ -1,8 +1,8 @@
 // Foreground Quartz input, adapted from Freefall (see docs/FREEFALL-LICENSE.txt).
 import AppKit
 
-enum InputError: Error {
-    case invalidCommand, application, instructionPrompt, unknownKey, eventCreation, keyHeld, mouseHeld
+enum InputError: String, Error {
+    case invalidCommand, application, unknownKey, eventCreation, keyHeld, mouseHeld
 }
 
 private enum Button: String {
@@ -27,14 +27,14 @@ private enum Button: String {
 
 @MainActor
 final class InputExecutor {
-    private let apps: InputApplications?
+    private let live: Bool
     private let source = CGEventSource(stateID: .privateState)
     private let post: (CGEvent) -> Void
     private var keys: [(name: String, stroke: KeyStroke)] = []
     private var mouse: (button: Button, point: CGPoint)?
 
     init(live: Bool, record: @escaping (CGEvent) -> Void = { _ in }) {
-        apps = live ? InputApplications() : nil
+        self.live = live
         post = live ? { $0.post(tap: .cghidEventTap) } : record
         source?.localEventsSuppressionInterval = 0
     }
@@ -65,7 +65,7 @@ final class InputExecutor {
         case ("open", _):
             guard !rest.contains(where: { ":/\\~\"".contains($0) }) else { throw InputError.invalidCommand }
             releaseAll()
-            try await apps?.open(rest)
+            if live { try await InputApplications.open(rest) }
         case ("wait", 1):
             try await pause(duration(args[0], limit: 10000))
         case ("type", _):
@@ -109,9 +109,6 @@ final class InputExecutor {
     private func chord(_ text: String, ms: Int?) async throws {
         let names = text.components(separatedBy: "+")
         guard ms != nil || names.count == 1 else { throw InputError.invalidCommand }
-        if apps?.promptActive == true && !["cmd+tab", "cmd+space"].contains(text) {
-            throw InputError.instructionPrompt
-        }
         let layout = KeyboardLayout.current()
         var adding: [(name: String, stroke: KeyStroke)] = []
         for name in names {
@@ -158,7 +155,6 @@ final class InputExecutor {
         }
         for (index, character) in text.enumerated() {
             if index > 0 && index.isMultiple(of: 8) { try await pause(1) }
-            guard apps?.promptActive != true else { throw InputError.instructionPrompt }
             let string = String(character)
             if let key = layout[string] {
                 try tap(key)

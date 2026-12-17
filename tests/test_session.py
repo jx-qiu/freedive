@@ -7,7 +7,7 @@ from pathlib import Path
 import pty
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from websockets.asyncio.server import serve
 
@@ -167,7 +167,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("Goal: Check the result", prompt)
         self.assertIn("interrupted: Desktop locked", prompt)
         self.assertNotIn("Turn ", prompt)
-        self.assertNotIn("sent: click 1 20 30", prompt)  # Already in the preceding completed turn.
+        self.assertNotIn("click 1 20 30", prompt)  # Already in the preceding completed turn.
         self.assertIn("cursor 1 20 30", prompt)
         self.assertNotIn("unfinished", prompt)
         tokens.put_nowait("done Verified")
@@ -193,7 +193,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         screen.unlock.set()
         prompt, tokens, _ = await self.request()
         self.assertNotIn("Turn ", prompt)
-        self.assertIn("sent: type draft", prompt)
+        self.assertIn("type draft", prompt)
         self.assertEqual(screen.actions, ["type draft"])
         tokens.put_nowait(None)
         await asyncio.wait_for(screen.closed.wait(), 2)
@@ -240,7 +240,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         tokens.put_nowait("open TextEdit\npress enter\n")
         tokens.put_nowait(None)
         third, tokens, _ = await self.request()
-        self.assertIn("sent: open TextEdit", third)
+        self.assertIn("open TextEdit", third)
         self.assertEqual(self.desktops[1].actions, ["open TextEdit", "press enter"])
         tokens.put_nowait("done TextEdit ready")
         tokens.put_nowait(None)
@@ -372,7 +372,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(create.call_args.args[2], "local-test")
         self.assertEqual(cli.options(options + ["--api-key-env", "OTHER_KEY"]).api_key_env, "OTHER_KEY")
 
-    async def test_terminal_from_start_to_quit_with_no_real_capture_or_network(self):
+    async def test_live_panel_is_hidden_before_execution_and_never_reads_terminal(self):
         master, slave = pty.openpty()
         self.addCleanup(os.close, master)
         terminal = self.enterContext(os.fdopen(slave))
@@ -380,16 +380,51 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(cli, "ROOT", self.state))
         self.enterContext(patch.dict(os.environ, SKYDIVE_API_KEY=""))
         self.enterContext(patch.object(cli.SessionModel, "window", return_value=self.model))
+        output = asyncio.StreamReader()
+        panels, closed = asyncio.Queue(), asyncio.Event()
+        def present(data):
+            self.assertTrue(all(d.closed.is_set() for d in self.desktops))
+            panels.put_nowait(json.loads(data))
+
+        panel = Mock(stdout=output, wait=closed.wait)
+        panel.stdin.write = present
+        panel.stdin.drain = AsyncMock()
+        panel.stdin.close = closed.set
+        launch = self.enterContext(patch("agent.controller._launch", return_value=panel))
+        output.feed_data(b'"ready"\n')
+        async def receive():
+            return await asyncio.wait_for(panels.get(), 2)
+
         runner = asyncio.create_task(cli.main(self.args))
         try:
-            os.write(master, b"Read the title\n")
+            self.assertTrue((await receive())["initial"])
+            self.assertEqual(launch.call_args.args[1], "--controller")
+            os.write(master, b"Unintended keyboard input\n")
+            output.feed_data(b'"Read the title"\n')
             prompt, tokens, _ = await self.request()
             self.assertIn("Goal: Read the title", prompt)
+            self.assertTrue(panels.empty())
+            self.desktops[-1].stop("Physical input detected")
+            stopped = await receive()
+            self.assertTrue(stopped["canResume"])
+            self.assertFalse(stopped["initial"])
+            self.assertIn("Physical input", stopped["message"])
+            output.feed_data(b'"/resume"\n')
+            prompt, tokens, _ = await self.request()
+            self.assertIn("Goal: Read the title", prompt)
+            self.assertNotIn("Unintended", prompt)
             tokens.put_nowait("done A test")
             tokens.put_nowait(None)
-            await asyncio.wait_for(self.desktops[0].closed.wait(), 2)
-            os.write(master, b"/quit\n")
+            result = await receive()
+            self.assertIn("Finished · A test", result["message"])
+            self.assertFalse(result["canResume"])
+            self.assertFalse(self.desktops[-1].reports)
+            output.feed_data(b'"/quit"\n')
             await asyncio.wait_for(runner, 2)
+            self.assertTrue(closed.is_set())
+            os.set_blocking(slave, False)
+            with self.assertRaises(BlockingIOError):
+                os.read(slave, 100)
         finally:
             runner.cancel()
             await asyncio.gather(runner, return_exceptions=True)

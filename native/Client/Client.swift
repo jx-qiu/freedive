@@ -39,7 +39,7 @@ final class Client {
     private var startup: Task<Void, Never>?
     private var observation: Task<Void, Never>?
     private var worker: Task<Void, Never>?
-    private var queue: [Request] = []
+    private var queue: [(request: Request, received: Double)] = []
     private var finished = false
     private var active = false
 
@@ -190,7 +190,7 @@ final class Client {
                 stop("Input queue full")
                 return
             }
-            queue.append(request)
+            queue.append((request, CACurrentMediaTime()))
             pump()
         default:
             stop("Invalid client request")
@@ -226,18 +226,22 @@ final class Client {
             stop("Display capture interrupted")
             return
         }
-        let item = queue.removeFirst()
+        let (item, received) = queue.removeFirst()
         let display = captures.first { $0.display.id == item.display }?.display
         worker = Task {
             guard !Task.isCancelled else { return }
-            var result: [String: Any] = ["event": "result", "id": item.id!]
+            let started = CACurrentMediaTime()
+            var result: [String: Any] = ["event": "result", "id": item.id!,
+                                         "received": received, "started": started]
             do {
                 try await executor.execute(item.line!, display: display)
             } catch {
                 if Task.isCancelled { return }
-                result["error"] = String(describing: error)
+                // Never send exception details such as application URLs or filenames.
+                result["error"] = (error as? InputError)?.rawValue ?? "execution"
             }
             guard !Task.isCancelled else { return }
+            result["finished"] = CACurrentMediaTime()
             send(result)
             worker = nil
             pump()

@@ -6,7 +6,9 @@ import math
 import os
 import secrets
 import sys
+import termios
 
+from .controller import controller, instruction
 from .desktop import Desktop, ROOT
 from .loop import DEFAULT_TURNS, Agent, Assistance
 from .memory import Memory
@@ -23,7 +25,7 @@ def options(argv=None):
                         help="environment variable for the optional API key (default SKYDIVE_API_KEY)")
     parser.add_argument("--execute", action="store_true", help="control the real mouse and keyboard in the foreground")
     parser.add_argument("--plan", action="store_true", help="request an initial text plan before observing")
-    parser.add_argument("--task", help="initial instruction (otherwise read from the terminal)")
+    parser.add_argument("--task", help="initial instruction (otherwise use the live panel or preview terminal)")
     parser.add_argument("--task-id", help="continue a previous session with its saved memory")
     parser.add_argument("--turns", type=int, default=DEFAULT_TURNS,
                         help="maximum turns per instruction (default %(default)s)")
@@ -61,7 +63,7 @@ async def operate(screen, args, model, memory, state, log):
                                   "reasoning_effort": "none", **event}), file=file)
 
 
-async def run_instruction(args, model, memory, incoming, state, log):
+async def run_instruction(args, model, memory, incoming, state, log, *, panel=False):
     async with Desktop(execute=args.execute) as screen:
         work = asyncio.create_task(operate(screen, args, model, memory, state, log))
         try:
@@ -71,20 +73,17 @@ async def run_instruction(args, model, memory, incoming, state, log):
                     memory.record("interrupted", "New input. Recheck the screen before continuing.")
                     return
             result = await work
-            paused = isinstance(result, Assistance)
-            message = result.message if paused else result
-            log(f"{'Paused' if paused else 'Finished'} · {message}")
-            if paused and incoming:
-                log("Enter /resume after helping, or give a new instruction.")
-            if args.execute:
-                await screen.report(memory.task_id, message, paused=paused, incoming=incoming)
+            if args.execute and not panel:
+                paused = isinstance(result, Assistance)
+                await screen.report(memory.task_id, result.message if paused else result,
+                                    paused=paused, incoming=incoming)
             return result
         finally:
             work.cancel()
             await asyncio.gather(work, return_exceptions=True)
 
 
-async def session(args, model, state, reader=None, log=print):
+async def session(args, model, state, reader=None, log=print, *, panel=None):
     """Keep one memory across completions, corrections and explicit stops."""
     task_id = args.task_id or secrets.token_hex(6)
     log(f"Session {task_id!r}")
@@ -93,36 +92,56 @@ async def session(args, model, state, reader=None, log=print):
     initial = args.task
     memory = None
     incoming = asyncio.create_task(read_line(reader)) if reader else None
+    if panel:
+        incoming = asyncio.create_task(panel.wait())
+        message = (f"All active displays will be sent to {model.url.hostname} · {args.model}\n"
+                   "Move the mouse or press a key to take over.")
+        can_resume = False
     try:
         while initial or incoming:
             if initial:
                 text, initial = initial, None
+            elif panel:
+                if incoming.done():
+                    return
+                text = await instruction(panel, task_id, message, initial=memory is None,
+                                         can_resume=can_resume)
             else:
                 if not incoming.done():
                     log("Ready for an instruction")
                 text = await incoming
-                if text == "/quit":
-                    return
-                incoming = asyncio.create_task(read_line(reader))
+                if text != "/quit":
+                    incoming = asyncio.create_task(read_line(reader))
+            if text == "/quit":
+                return
             if text == "/stop":
-                log("Paused")
+                message = "Paused"
+                log(message)
                 continue
             if text == "/resume":
                 if not memory:
-                    log("Enter an instruction first")
+                    message = "Enter an instruction first"
+                    log(message)
                     continue
             elif memory:
                 memory.instruct(text)
             else:
                 memory = Memory(state / "tasks.sqlite", task_id, text, budget=args.budget)
             try:
-                result = await run_instruction(args, model, memory, incoming, state, log)
-                if not reader and isinstance(result, Assistance):
+                result = await run_instruction(args, model, memory, incoming, state, log, panel=bool(panel))
+                if result is None:
+                    continue
+                can_resume = isinstance(result, Assistance)
+                message = f"Paused · {result.message}" if can_resume else f"Finished · {result}"
+                log(message)
+                if not incoming and can_resume:
                     return 2
             except (RuntimeError, TimeoutError) as error:
-                if not reader:
+                if not incoming:
                     raise
-                log(f"Stopped · {str(error) or 'Timed out'}")
+                can_resume = True
+                message = f"Stopped · {str(error) or 'Timed out'}"
+                log(message)
     finally:
         if memory:
             memory.close()
@@ -145,6 +164,14 @@ async def main(args):
           f" · {args.model!r} · persistent vLLM", flush=True)
     if not interactive:
         return await session(args, model, state)
+    if args.execute:
+        # No live stdin reader or scrolling transcript under the agent's pointer.
+        try:
+            async with controller() as panel:
+                return await session(args, model, state, panel=panel, log=lambda _: None)
+        finally:
+            # Typed keys must not become shell commands when the launcher returns.
+            termios.tcflush(sys.stdin, termios.TCIFLUSH)
     reader = asyncio.StreamReader()
     transport, _ = await asyncio.get_running_loop().connect_read_pipe(
         lambda: asyncio.StreamReaderProtocol(reader), sys.stdin)

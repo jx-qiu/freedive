@@ -54,10 +54,22 @@ async def main():
             assert not await screen.dispatch_and_wait(parse("press b", views), frames[0])
             _, after = await screen.observe()
             assert after == {"held": [], "pending": 0}, after
+            await screen.act(parse("down w", views), frames[0])
+            first = screen.dispatch_metrics["native"]
+            await screen.act(parse("press w", views), frames[0])
+            rejected = screen.dispatch_metrics["native"]
+            assert await screen.dispatch_and_wait(parse("up w", views), frames[0]) is None
+            _, state = await screen.observe()
+            assert first["status"] == "simulated" and first["execution_ms"] >= 0
+            assert rejected["status"] == "failed" and rejected["error"] == "keyHeld"
+            assert first["finished"] <= rejected["started"] <= rejected["finished"]
+            assert state["input_failed"] == [["press", "keyHeld"]]
             await screen.dispatch_and_wait(parse("down shift", views), frames[0])
             for line in ("wait 5000", "press a"):
                 await screen.act(parse(line, views), frames[0])
+            last = screen.dispatch_metrics["native"]
             await screen.cancel_inputs()
+            assert last["status"] == "interrupted"
             _, after = await screen.observe()
             assert after == {"held": [], "pending": 0} and not screen._pending
         # A disconnect must preempt the native hold without waiting for its deadline.

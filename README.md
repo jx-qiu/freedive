@@ -1,12 +1,12 @@
 # Skydive Local
 
-A single visual agent for Apple silicon Macs. Describe a task in the terminal and the model chooses which applications to open, where to click, and what to type. You can change the instruction during a run or follow up after it finishes.
+A single visual agent for Apple silicon Macs. Describe a task in the Skydive panel and the model chooses which applications to open, where to click, and what to type. You can change the instruction during a run or follow up after it finishes.
 
 ## Foreground control
 
 `make live` gives the agent the Mac’s real pointer and keyboard for the instruction. It sees each active display, brings apps forward, and clicks the visible desktop. macOS resolves menus, overlapping windows, dialogs and keyboard focus. Leave the desktop to the agent while it works.
 
-**Move the mouse, click, scroll or press a key to take over.** The client drops pending commands and releases held inputs. Use `/resume` in the terminal to hand control back. Escape also stops input on the first press.
+**Move the mouse, click, scroll or press a key to take over.** The client drops pending commands and releases held inputs. Choose **Resume** in the panel to hand control back. Escape also stops input on the first press.
 
 The [operator prompt](agent/actions.py) tells the model to handle routine decisions, setup, recovery and verification itself. It can switch apps or use a different approach within your instructions. It should finish independent work before asking for help. The prompt requires clear user authorization for sending messages, purchases and deleting user data. These are instructions to the model. Live mode has no separate confirmation dialog for each action.
 
@@ -22,9 +22,9 @@ make live
 ```
 
 1. Enable Screen Recording, Accessibility and Input Monitoring for the terminal or client identified in System Settings → Privacy & Security. Check all three with `make doctor`. Input Monitoring is required for live takeover.
-2. Run `make live`. The ignored `local.mk` on this Mac supplies the endpoint and model. The terminal shows the destination host and waits for your instruction.
-3. Enter an instruction and press Return. Image 1 is the main display. Each other active, unmirrored display gets its own numbered image. If the layout changes, control stops. Use `/resume` to capture the new layout.
-4. To steer the agent, take over, return to the terminal and type a correction. Each new instruction gets fresh observations and keeps the session’s text memory.
+2. Run `make live`. The ignored `local.mk` on this Mac supplies the endpoint and model. The native panel shows the destination host and waits for your instruction. When launched from a foreground terminal, the controller tries to minimize its focused window and restores that window on quit.
+3. Enter an instruction and press Return or **Run**. The panel disappears before capture and input begin. Image 1 is the main display. Each other active, unmirrored display gets its own numbered image. If the layout changes, control stops. Use `/resume` to capture the new layout.
+4. To steer the agent, take over and type a correction in the panel. Each new instruction gets fresh observations and keeps the session’s text memory.
 
 **Both `make live` and `make preview` send images of every active display, task text and input state to the configured provider.** Hide sensitive material and notifications on all monitors before starting. An inspected region or historical image may also be sent. Use the [current gateway](docs/sessions.md) so requests with more than three images can be processed.
 
@@ -32,7 +32,7 @@ make live
 
 ### Example conversation
 
-Enter each instruction as a separate line. You can interrupt the current task with the next line.
+Submit each line as a separate instruction in the panel. To interrupt a run, press Escape first.
 
 ```text
 Open Calculator, calculate 27 times 43, then put the result in a new TextEdit document.
@@ -42,24 +42,24 @@ Include the original expression on the same line.
 
 | Input | Behavior |
 | --- | --- |
-| New instruction | Cancels the active response and starts from a new full-screen observation. Earlier instructions remain in history. |
+| New instruction | Starts from a fresh observation of all displays. Earlier instructions remain in history. |
 | Physical mouse movement, clicks, scrolling or key presses | Stops live input and cancels the generation. |
 | Mac locks, the display sleeps, or you switch users | Pauses capture and input. Work resumes automatically when your desktop is active and unlocked again. |
-| `/stop` or Escape | Stops current work. The terminal remains available. |
-| `/resume` | Retries the current instruction with the latest state. |
-| `/quit`, Control-D or Control-C | Ends the terminal session. |
+| Escape during execution | Stops current work and brings back the panel. |
+| **Resume** or `/resume` | Retries the current instruction with the latest state. |
+| **Quit** or `/quit` | Ends the live session. |
 
 Actions already posted to macOS cannot be recalled. The agent shuts down capture between instructions. It never sends a partially received command after an interruption.
 
-In live mode, the terminal and a dismissible overlay card show the agent's final message. **Finished** includes the result after the independent check passes. **Paused** explains the blocker and what the agent needs from you. The model decides when it needs help after trying viable alternatives. Dismissing the card leaves work paused. Enter `/resume` to continue with a fresh observation or type a new instruction. Either also closes the card.
+In interactive live mode, the panel returns after capture and input have stopped. It leaves the current app in focus until you click the panel. **Finished** includes the result after the independent check passes. **Paused** explains the blocker and what the agent needs from you. The model decides when it needs help after trying viable alternatives. Click **Resume** to continue a paused or interrupted task with a fresh observation, or type a new instruction.
 
-With noninteractive input, the card stays up for up to eight seconds. A request for assistance exits with status 2. The terminal retains the message and session ID for continuing with `--task-id`.
+With noninteractive input, a result card stays up for up to eight seconds. A request for assistance exits with status 2. The terminal retains the message and session ID for continuing with `--task-id`.
 
 Leave `make live` running for automatic resume. On lock, the client stops capture, clears queued commands and releases held inputs. The same agent keeps its streaming context and visual history. Any response already in progress finishes without dispatching further actions. On unlock, the agent sends fresh images and a record of the interruption. A manual stop stays in effect after unlock.
 
 The [gateway](docs/sessions.md#what-persists) keeps an idle session for 24 hours by default. Set `SKYDIVE_GATEWAY_IDLE_SECONDS` on the vLLM server to change this. A lost connection, including during system sleep, can still end the session. If the session is unavailable at unlock, the agent rebuilds context from task memory and fresh images.
 
-The native client identifies the app hosting the instruction prompt through the process tree. It blocks typing and ordinary keystrokes while that app has focus. If the agent opens that same app, it requests a separate foreground instance for its work. Both instances still have access to the same files.
+The interactive controller uses Accessibility to minimize the foreground launcher's focused window and restore it on exit. If the foreground app is outside its process tree or the window cannot be minimized, it leaves it alone. The panel hides before execution. Live mode ignores terminal input and discards pending keystrokes on exit so they cannot run later in the launching shell.
 
 ## Configuration
 
@@ -82,8 +82,8 @@ make setup
 
 The client connects to `/v1/skydive` over WebSocket on loopback. You can also provide the full WebSocket URL. An existing base URL ending in `/v1/responses` resolves to the same gateway. A forwarded server receives your images on the remote machine. If the gateway is unavailable, the instruction stops.
 
-- Omit `--execute` for preview. Omit `--task` to wait for the first terminal prompt. A noninteractive invocation runs one instruction and needs `--task`.
-- Pass `--task-id ID` with a previously printed session ID to continue with its history and files. Enter a new prompt as usual. A restart preserves text memory and observes the current desktop.
+- Omit `--execute` for preview. Omit `--task` for the live instruction panel or preview terminal prompt. A noninteractive invocation runs one instruction and needs `--task`.
+- Pass `--task-id ID` with the session ID shown in the panel or terminal to continue with its history and files. Enter a new prompt as usual. A restart preserves text memory and observes the current desktop.
 - Each instruction gets up to **10,000 turns** (`--turns`) by default, with no overall time limit. `--budget` controls the text memory estimate.
 - To cap an instruction at 15 active minutes, run `make live SKYDIVE_TIMEOUT=900` or pass `--timeout 900` to the CLI. The flag overrides `SKYDIVE_TIMEOUT`. The cap includes planning, model requests, deliberate waits, compaction and completion checks. Time waiting for user input or an unlocked desktop is excluded.
 - Individual display and model requests still have deadlines. A timeout stops the instruction and identifies what timed out. The agent never automatically replays sent input.
@@ -102,7 +102,7 @@ press enter
 
 The planner sends each complete input command as it arrives. The native client executes inputs in order while the model can keep generating and observing.
 
-Screen content can change while a batch is in progress. A failed click can leave the next keystroke aimed at the previous control. End a batch when later actions depend on verifying an earlier result. The next observation flags a native error with `input_failed`. Malformed DSL ends the batch.
+Screen content can change while a batch is in progress. A failed click can leave the next keystroke aimed at the previous control. End a batch when later actions depend on verifying an earlier result. The next observation lists failed actions and error codes in `input_failed`. Malformed DSL ends the batch.
 
 The client acknowledges completed commands. When 12 commands are outstanding the producer waits for capacity. The native FIFO continues executing while the model observes and streams. The cursor follows the real pointer when idle and reflects the requested destination during queued gestures.
 
@@ -134,7 +134,7 @@ The planner dispatches complete lines as they arrive and waits for a successful 
 
 ## Writing and running code
 
-The agent can create Mac files in an editor or shell and run code. The model chooses the tools and workflow from the current goal, prior actions and screen. A shell used for commands must be separate from the prompt running `make live`. The agent's `write`, `append` and `read` actions operate only on virtual files in task memory.
+The agent can create Mac files in an editor or shell and run code. The model chooses the tools and workflow from the current goal, prior actions and screen. Interactive live mode receives instructions only through the panel. The shell that launched `make live` is busy, so use a separate shell for commands. Other windows of the same app can receive normal keyboard input. The agent's `write`, `append` and `read` actions operate only on virtual files in task memory.
 
 Live commands run with the permissions of that shell. Terminal output is visible to the model, and the agent records typed commands in local task history.
 
@@ -166,7 +166,7 @@ See the [historical Safari benchmark](docs/phase2b.md) for earlier measurements 
 
 By default the agent acts on the first observation. Pass `--plan` to request a short advisory plan from the same model before the first observation. Only the action stream can send desktop input.
 
-The model can optionally start a visual turn with a short `seen` statement to carry facts across screen changes. The agent skips identical successive reports. SQLite records commands as `sent` on dispatch. A sent command does not prove that the app acted on it. The live model already has its own output, so incremental updates skip echoes of commands, observations and notes. They still include retrieval results and feedback. Rebuilt context windows and completion reviews include the action history with repeated entries grouped. Only explicit `history` pages need event IDs for pagination.
+The model can optionally start a visual turn with a short `seen` statement to carry facts across screen changes. The agent skips identical successive reports. SQLite records commands as `sent` on dispatch. A sent command does not prove that the app acted on it. The live model already has its own output, so incremental updates skip echoes of commands, observations and notes. They still include retrieval results and feedback. Rebuilt context windows and completion reviews keep the same action syntax, including `seen FACT`. They group repeated command sequences and keep one copy of repeated errors. Explicit history retains the original events. Only explicit `history` pages need event IDs for pagination.
 
 The agent keeps up to four past images in memory. When the scene changes substantially, it saves the prior view of the display with the largest change. `recall 5` adds the saved view from turn 5 for comparison. Historical images are read-only and stay out of SQLite.
 
@@ -174,7 +174,7 @@ In live mode, a proposed `done` triggers a fresh observation of every display an
 
 The reviewer receives neither the proposed plan nor previous review feedback. It must give evidence for the requested outcomes before a final `OK`. On rejection, the next action request gets only the reviewer's closing reason, capped at 512 characters. A bare approval produces a missing-evidence notice. Each proposed completion costs one extra request. The check relies on the model's interpretation of the evidence.
 
-- [Session](agent/__main__.py) listens to terminal input while the model streams. A correction cancels the request, closes the native connection and starts the new instruction with the same SQLite memory. A local interruption closes the current connection and drops pending commands.
+- [Session](agent/__main__.py) reads live instructions from an idle-only [nonactivating panel](native/Client/InstructionPanel.swift) over a private pipe. It keeps the launcher quiet while working. Terminal preview and noninteractive `--task` calls work independently of the panel.
 - [Desktop](agent/desktop.py) exchanges JSON messages and JPEGs with the [Swift client](native/Client/Client.swift) over private process pipes. The keyboard layout and input implementation incorporate code from [Freefall](docs/FREEFALL-LICENSE.txt).
 - [Vision](agent/vision.py) splits 1,536 tiles of 32 × 32 pixels across displays, capped at 768 per display. An inspection can use up to 2,048 additional tiles. Provider token counts can differ from tile counts.
 - [Planner](agent/loop.py) parses complete [action lines](agent/actions.py) as they arrive. A final fragment is usable only after successful response completion.
@@ -190,7 +190,8 @@ Each turn in `.state/metrics.jsonl` records its status, text source, recognized 
 - `displays` records each display ID, frame number, resolution, capture timestamp and estimated age. `capture.snapshot_ms` measures receiving and decoding the selected frames.
 - `prefix_bytes` measures the text history appended before images. `context_before` and `context_tokens` give the window occupancy before and after the turn. `images_sent` and `jpeg_bytes_sent` count the uploaded images.
 - `ttft_ms` includes network and queue time. `stream_span_ms` measures the first through last text deltas. A bounded reader continues during command validation. `render_ms` measures the gateway's input rendering time.
-- `actions` records each queued command's verb, start and elapsed time, including the display ID for pointer actions. These times can overlap model output and exclude native execution.
+- `actions` records each queued command’s verb, dispatch timing and pointer display ID. Its `native` result has a session-local ID and status. For finished inputs it records `started` and `finished` on the capture clock, `queue_ms`, `execution_ms` and a code on failure. `completed` means the native executor finished. The receiving app may still ignore the input. Other outcomes are `failed`, `simulated`, `interrupted` and `unconfirmed`.
+- `capture.pending` counts outstanding commands at observation time. `rejections` records malformed command line numbers and categories, omitting the rejected text. A turn with only rejected commands has status `rejected`. A valid empty response remains `ok`.
 
 `make test` covers steering during a partial response, desktop observations, native command boundaries, interruption, compaction, and a 100-step memory test. `make pointer-test` checks display geometry, tagged Quartz events, takeover, held input and cancellation with a recording backend. `make check` includes both suites, the [AppKit directory](tests/demo.py) and native dry-run commands on two synthetic displays. These checks do not drive other apps or transmit desktop screenshots.
 

@@ -86,7 +86,11 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_reject_prose_without_executing_embedded_command_and_recover(self):
         model = Model(["Here is my plan.\n", "click 1 10 20\n"], ["inspect 1 10 20 80 50"], ["done Reviewed"])
-        self.assertEqual(await self.agent(model).run(), "Reviewed")
+        agent = self.agent(model)
+        self.assertEqual(await agent.run(), "Reviewed")
+        self.assertEqual(agent.metrics[0]["status"], "rejected")
+        self.assertEqual(agent.metrics[0]["rejections"], [{"line": 1, "reason": "syntax"}])
+        self.assertNotIn("Here is my plan", str(agent.metrics))
         self.screen.dispatch.assert_not_awaited()
         first, retry, detail = (req[1] for req in model.requests)
         self.assertIn("Output command lines only", first)
@@ -96,6 +100,33 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         for system, prompt, _ in model.requests:
             self.assertNotIn("ask the user to uncover", " ".join(system.split()).lower())
             self.assertNotIn("stop", prompt)
+
+    async def test_invalid_seen_is_distinct_from_eos_and_valid_observations(self):
+        model = Model(["seen", ": private observation"], [], ["seen Pending"], ["done Checked"])
+        agent = self.agent(model, turns=4)
+        self.assertEqual(await agent.run(), "Checked")
+        rejected, empty, seen, _ = agent.metrics
+        self.assertEqual(rejected["status"], "rejected")
+        self.assertEqual(rejected["rejections"], [{"line": 1, "reason": "seen_colon"}])
+        self.assertIn("Use seen FACT without a colon", model.requests[1][1])
+        self.assertNotIn("private observation", str(agent.metrics))
+        self.assertNotIn("private observation", self.memory.history(10))
+        for turn in empty, seen:
+            self.assertEqual(turn["status"], "ok")
+            self.assertNotIn("rejections", turn)
+        self.screen.dispatch.assert_not_awaited()
+
+    async def test_rejections_track_line_numbers_without_losing_valid_inputs(self):
+        model = Model(["seen Ready\nclick 1 500 500\npress a\npress secret-value"], ["done Checked"])
+        agent = self.agent(model)
+        self.assertEqual(await agent.run(), "Checked")
+        turn = agent.metrics[0]
+        self.assertEqual(turn["status"], "ok")
+        self.assertEqual(turn["rejections"], [{"line": 2, "reason": "target"},
+                                               {"line": 4, "reason": "syntax"}])
+        self.assertNotIn("secret-value", str(turn))
+        self.screen.dispatch.assert_awaited_once()
+        self.assertEqual(self.screen.dispatch.await_args.args[0].line, "press a")
 
     async def test_model_can_still_request_user_only_input(self):
         model = Model(["stop Sign in to continue\n", "click 1 10 20\n"])
@@ -124,7 +155,7 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
                      "measured text centers", "do not require simultaneous visibility",
                      "work queue", "handoff", "mcjs", "minecraft", "crafting table"):
             self.assertNotIn(hint, instructions)
-        self.assertIn("sent: press enter", model.requests[1][1])
+        self.assertIn("press enter", model.requests[1][1])
 
     async def test_quoted_key_feedback_preserves_the_prior_receipt(self):
         model = Model(["type Maya\n", lambda: self.screen.push(2, jpeg("black")), 'press "enter"\nwait 100'],
@@ -134,7 +165,7 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("JSON", system)
         self.assertIn("type TEXT", system)
         self.assertIn("Remove quotes around key names", retry)
-        self.assertIn("sent: type Maya", retry)
+        self.assertIn("type Maya", retry)
         self.assertEqual([c.args[0].line for c in self.screen.dispatch.await_args_list],
                          ["type Maya", "press enter"])
 
@@ -145,7 +176,7 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         typed, pressed = (call.args[0] for call in self.screen.dispatch.await_args_list)
         self.assertEqual((typed.verb, typed.args), ("type", (text,)))
         self.assertEqual((pressed.verb, pressed.args), ("press", ("enter",)))
-        self.assertIn(f"sent: type {text}\n", model.requests[1][1])
+        self.assertIn(f"type {text}\n", model.requests[1][1])
 
     async def test_changing_goal_only_changes_the_supplied_data(self):
         # Hold observations and model replies fixed. Compare the actual planning,
@@ -177,16 +208,16 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
                       ["seen A blank form.\ntype 72\npress enter\n", lambda: self.screen.push(3, jpeg())],
                       ["seen Saved.\ndone Entered the badge number"])
         self.assertEqual(await self.agent(model).run(), "Entered the badge number")
-        self.assertIn("seen: The badge number is 72.", model.requests[1][1])
+        self.assertIn("seen The badge number is 72.", model.requests[1][1])
         self.assertEqual([c.args[0].line for c in self.screen.dispatch.await_args_list],
                          ["click 1 20 40", "type 72", "press enter"])
-        self.assertIn("seen: Saved.", model.checks[-1][1])
+        self.assertIn("seen Saved.", model.checks[-1][1])
 
     async def test_wait_reports_elapsed_time_without_repeating_identical_observations(self):
         model = Model(["click 1 40 20"], ["seen Pending\nwait 1"], ["seen Pending\ndone Done"])
         self.assertEqual(await self.agent(model).run(), "Done")
         self.assertIn("Last input sent", model.requests[-1][1])
-        self.assertEqual(self.memory.history(10).count("seen: Pending"), 1)
+        self.assertEqual(self.memory.history(10).count("seen Pending"), 1)
 
     async def test_facts_beyond_a_common_prefix_survive_screen_changes(self):
         prefix = "The heading and opening text are unchanged. " * 5
@@ -201,11 +232,11 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         model = Model([batch], [batch], ["done Arrived"])
         self.assertEqual(await self.agent(model).run(), "Arrived")
         prompt = model.requests[-1][1]
-        self.assertEqual(prompt.count("note: Queued"), 1)
-        self.assertEqual(prompt.count("seen: Pending"), 1)
-        self.assertIn("sent ×2: click 1 40 20", prompt)
-        self.assertEqual(self.memory.history(10).count("note: Queued"), 2)
-        self.assertEqual(self.memory.history(10).count("sent: click 1 40 20"), 2)
+        self.assertEqual(prompt.count("note Queued"), 1)
+        self.assertEqual(prompt.count("seen Pending"), 1)
+        self.assertIn("[2 lines ×2]\nnote Queued\nclick 1 40 20\n", prompt)
+        self.assertEqual(self.memory.history(10).count("note Queued"), 2)
+        self.assertEqual(self.memory.history(10).count("click 1 40 20"), 2)
         self.assertEqual(self.screen.dispatch.await_count, 2)
 
     async def test_plan_is_advisory_and_review_uses_real_evidence(self):
@@ -230,7 +261,7 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         for _, prompt, images in model.checks[1:]:
             self.assertNotIn(proposal, prompt)
             self.assertEqual(len(images), 1)
-        self.assertIn("sent: click 1 40 20", model.checks[-1][1])
+        self.assertIn("click 1 40 20", model.checks[-1][1])
         self.assertNotIn("reported: Selected", self.memory.history(10))
         self.assertIn("reported: Report Q2", self.memory.history(10))
 
@@ -250,7 +281,7 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([call.args[0].line for call in self.screen.dispatch.await_args_list],
                          ["type Maya", "press enter"])
         self.assertNotIn("skipped:", model.requests[1][1])
-        self.assertIn("sent: press enter", self.memory.history(5))
+        self.assertIn("press enter", self.memory.history(5))
 
     async def test_unavailable_targets_and_failed_lookups_do_not_swallow_release(self):
         model = Model(["down w\nmove 1 999 999\ndelta 5 0\nread missing\nrecall 9\nup w"],
@@ -264,10 +295,13 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
     async def test_unconstrained_stream_respects_batch_limit_and_stop_boundary(self):
         model = Model(["note ok\n" * 6 + "click 1 10 20"], ["note checking\nstop premature"],
                       ["done finished"])
-        self.assertEqual(await self.agent(model).run(), "finished")
+        agent = self.agent(model)
+        self.assertEqual(await agent.run(), "finished")
+        self.assertEqual(agent.metrics[0]["rejections"], [{"line": 7, "reason": "batch_limit"}])
+        self.assertEqual(agent.metrics[1]["rejections"], [{"line": 2, "reason": "stop_mixed"}])
         self.screen.dispatch.assert_not_awaited()
         history = self.memory.history(10)
-        self.assertEqual(history.count("note: ok"), 6)
+        self.assertEqual(history.count("note ok"), 6)
         self.assertIn("Command limit reached", history)
         self.assertIn("Use stop alone", history)
         self.assertNotIn("blocked:", history)
@@ -307,7 +341,7 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         model = Model(["press a\nwa", "it 10000\npress b\n", check_dispatch], ["done Checked"])
         agent = self.agent(model)
         self.assertEqual(await asyncio.wait_for(agent.run(), 1), "Checked")
-        self.assertIn("sent: press a\nsent: wait 10000\nsent: press b", model.checks[-1][1])
+        self.assertIn("press a\nwait 10000\npress b", model.checks[-1][1])
         self.assertEqual(agent.metrics[0]["actions"][1]["wait_ms"], 10000)
 
     async def test_consecutive_waits_do_not_count_as_physical_input(self):
@@ -347,7 +381,7 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         agent = self.agent(model, turns=4)
         self.assertIn("Dry run", await asyncio.wait_for(agent.run(), 1))
         self.assertEqual([len(m["actions"]) for m in agent.metrics], [0, 0, 0, 1])
-        self.assertIn("seen: Pending", self.memory.history(10))
+        self.assertIn("seen Pending", self.memory.history(10))
         self.screen.dispatch.assert_awaited_once()
 
     async def test_failed_stream_does_not_flush_an_unterminated_action(self):
@@ -364,7 +398,7 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("cut off", str(failed))
         self.screen.dispatch.assert_awaited_once()
         self.assertEqual(self.screen.dispatch.await_args.args[0].line, "move 1 5 6")
-        self.assertIn("sent: move 1 5 6", self.memory.history(10))
+        self.assertIn("move 1 5 6", self.memory.history(10))
         self.assertNotIn("click", self.memory.history(10))
         self.assertEqual(model.closed, 1)
 
@@ -391,7 +425,10 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
     async def test_done_must_be_alone(self):
         model = Model(["done First\n", "click 1 10 20\n"], ["note Progress\ndone Second"],
                       ["done Third"])
-        self.assertEqual(await self.agent(model).run(), "Third")
+        agent = self.agent(model)
+        self.assertEqual(await agent.run(), "Third")
+        self.assertEqual([m["status"] for m in agent.metrics], ["rejected", "ok", "ok"])
+        self.assertEqual(agent.metrics[0]["rejections"], [{"line": 1, "reason": "done_mixed"}])
         self.screen.dispatch.assert_not_awaited()
         self.assertEqual(self.memory.history(10).count("Use done alone"), 2)
 

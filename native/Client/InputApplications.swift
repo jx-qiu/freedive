@@ -1,31 +1,8 @@
 import AppKit
 
-/// Identify the shell's GUI host once. A request to open that same app needs
-/// a separate foreground instance so text cannot become a new agent instruction.
 @MainActor
-final class InputApplications {
-    private let host: NSRunningApplication?
-    private var separate: NSRunningApplication?
-
-    init() {
-        var pid = getppid()
-        while pid > 1 {
-            if let app = NSRunningApplication(processIdentifier: pid), app.activationPolicy == .regular {
-                host = app
-                return
-            }
-            var path = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
-            var info = kinfo_proc()
-            var size = MemoryLayout<kinfo_proc>.size
-            guard sysctl(&path, 4, &info, &size, nil, 0) == 0, size > 0 else { break }
-            pid = info.kp_eproc.e_ppid
-        }
-        host = nil
-    }
-
-    var promptActive: Bool { host?.isActive == true }
-
-    func open(_ name: String) async throws {
+enum InputApplications {
+    static func open(_ name: String) async throws {
         let workspace = NSWorkspace.shared
         let running = workspace.runningApplications.first {
             $0.localizedName?.caseInsensitiveCompare(name) == .orderedSame ||
@@ -35,22 +12,9 @@ final class InputApplications {
         if url == nil { url = await Self.installed(name) }
         guard let url, url.pathExtension.lowercased() == "app" else { throw InputError.application }
         try Task.checkCancellation()
-        let isolate = host?.bundleURL?.standardizedFileURL == url.standardizedFileURL
-        let app: NSRunningApplication
-        if isolate, let separate, !separate.isTerminated {
-            app = separate
-            app.activate()
-        } else {
-            let config = NSWorkspace.OpenConfiguration()
-            config.activates = true
-            if isolate {
-                config.createsNewApplicationInstance = true
-                config.arguments = ["-ApplePersistenceIgnoreState", "YES"]
-            }
-            app = try await workspace.openApplication(at: url, configuration: config)
-            guard app != host else { throw InputError.instructionPrompt }
-            if isolate { separate = app }
-        }
+        let config = NSWorkspace.OpenConfiguration()
+        config.activates = true
+        let app = try await workspace.openApplication(at: url, configuration: config)
         // LaunchServices can return before the app actually has keyboard focus.
         let deadline = ContinuousClock.now + .seconds(5)
         while !app.isActive {

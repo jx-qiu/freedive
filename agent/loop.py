@@ -313,23 +313,33 @@ class Agent:
         frames = {v.frame.display_id: v.frame for v in views}
         done = None
         count = 0
+        line_number = 0
         observation = None
+
+        def reject(reason, feedback):
+            # The rejected line and exception can contain private text.
+            metric.setdefault("rejections", []).append({"line": line_number, "reason": reason})
+            self._feedback(feedback)
+
         async for line in commands:
             if self.screen.locked.is_set():
                 metric["status"] = "interrupted"
                 return None, count
             if self.screen.stopped.is_set():
                 raise RuntimeError(self.screen.reason)
+            line_number += 1
+            count += 1
+            if count > MAX_ACTIONS:
+                reject("batch_limit", "Command limit reached. Observe again.")
+                break
             try:
-                count += 1
-                if count > MAX_ACTIONS:
-                    raise ValueError("Command limit reached. Observe again.")
                 cmd = parse(line, views, self.cursor)
                 frame = views[0].frame if cmd.display_id is None else frames[cmd.display_id]
                 verb, args = cmd.verb, cmd.args
                 if verb == "seen":
                     if count != 1 or observation is not None:
-                        raise ValueError("Use seen only once at the start of the batch")
+                        reject("seen_order", "Use seen only once at the start of the batch")
+                        break
                     observation = args[0]
                     if observation != self.last_seen:
                         self.last_seen = observation
@@ -337,10 +347,13 @@ class Agent:
                     count = 0
                     continue
             except UnavailableTarget as exc:
-                self._feedback(f"Command {count} · {exc}")
+                reject("target", f"Command {count} · {exc}")
                 continue
             except ValueError as exc:
-                self._feedback(ascii(str(exc)[:180]))
+                if line.startswith("seen:"):
+                    reject("seen_colon", "Use seen FACT without a colon.")
+                else:
+                    reject("syntax", ascii(str(exc)[:180]))
                 break
             try:
                 if verb in QUEUED:
@@ -359,7 +372,7 @@ class Agent:
                         self.memory.record("unconfirmed input", cmd.line)
                         raise
                     finally:
-                        action = dict(self.screen.dispatch_metrics, verb=verb,
+                        action = dict(self.screen.dispatch_metrics, verb=cmd.action_name,
                             start_ms=round((dispatch - start) * 1000),
                             elapsed_ms=round((monotonic() - dispatch) * 1000))
                         if cmd.point:
@@ -368,8 +381,7 @@ class Agent:
                             action["wait_ms"] = args[0]
                         metric["actions"].append(action)
                     if error:
-                        # Report the DSL verb (e.g. hold, even when executed as a timed press).
-                        skipped = f"command {count} ({cmd.line.partition(' ')[0]})"
+                        skipped = f"command {count} ({cmd.action_name})"
                         metric["actions"][-1]["skipped"] = error
                         self.log(f"  Skipped {skipped} · {error}")
                         self.memory.record("skipped", skipped)
@@ -383,7 +395,7 @@ class Agent:
                     done = args[0]
                 elif verb == "stop":
                     if count != 1:
-                        self._feedback("Use stop alone on its own turn")
+                        reject("stop_mixed", "Use stop alone on its own turn")
                         break
                     return Assistance(args[0]), count
                 elif verb == "inspect":
@@ -414,6 +426,8 @@ class Agent:
         async for _ in commands:
             count += 1
         if done and count != 1:
-            self._feedback("Use done alone on its own turn")
+            reject("done_mixed", "Use done alone on its own turn")
             done = None
+        if line_number and len(metric.get("rejections", ())) == line_number:
+            metric["status"] = "rejected"
         return done, count

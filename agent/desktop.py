@@ -1,6 +1,7 @@
 """Private stdin/stdout transport to the foreground macOS client."""
 
 import asyncio
+from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
@@ -12,6 +13,22 @@ from .vision import Frame, Screen
 
 ROOT = Path(__file__).resolve().parents[1]
 CLIENT = ROOT / ".build/native/debug/SkydiveClient"
+INPUT_ERRORS = {"invalidCommand", "application", "unknownKey", "eventCreation", "keyHeld", "mouseHeld"}
+
+
+@dataclass
+class PendingInput:
+    verb: str
+    receipt: asyncio.Future
+    # Shared with the originating turn. Results can arrive many turns later.
+    outcome: dict
+
+    def finish(self, status, error=None):
+        self.outcome["status"] = status
+        if error and status == "failed":
+            self.outcome["error"] = error
+        if not self.receipt.done():
+            self.receipt.set_result(error)
 
 
 async def _launch(binary, *args, **kwargs):
@@ -43,7 +60,7 @@ class Desktop(Screen):
         self._unlocked = asyncio.Event()
         self._serial = 0
         self._pending = {}
-        self.input_failed = False
+        self.failures = []
 
     async def __aenter__(self):
         args = ["--preview" if self.dry_run else "--execute"]
@@ -66,24 +83,42 @@ class Desktop(Screen):
 
     async def cancel_inputs(self):
         if not self.stopped.is_set() and not self.locked.is_set():
-            await self._send("cancel", id=self._serial)
+            through = self._serial
+            await self._send("cancel", id=through)
+            # Only on teardown. Drain results that were already in the pipe before
+            # writing metrics. Never wait for a receipt during model generation.
+            pending = [item.receipt for key, item in self._pending.items() if key <= through]
+            if pending:
+                await asyncio.wait(pending, timeout=1)
+                self._cancel_through(through, "unconfirmed")
 
-    def _cancel_through(self, serial):
+    def _cancel_through(self, serial, status="interrupted"):
         for key in [key for key in self._pending if key <= serial]:
-            result = self._pending.pop(key)
-            if not result.done():
-                result.set_result("Input interrupted")
+            self._pending.pop(key).finish(status, "Input interrupted")
 
-    def _clear(self):
+    def _clear(self, status="interrupted"):
         self.displays.clear()
         self.frames.clear()
-        self._cancel_through(self._serial)
+        self._cancel_through(self._serial, status)
 
-    def stop(self, reason):
+    def stop(self, reason, status="interrupted"):
         super().stop(reason)
         self._unlocked.set()
-        self._clear()
+        self._clear(status)
         self.observations.put_nowait(None)
+
+    def _result(self, data):
+        received, started, finished = data["received"], data["started"], data["finished"]
+        item = self._pending.pop(data["id"])
+        item.outcome.update(started=started, finished=finished,
+                            queue_ms=round((started - received) * 1000, 2),
+                            execution_ms=round((finished - started) * 1000, 2))
+        if error := data.get("error"):
+            code = error if error in INPUT_ERRORS else "execution"
+            self.failures.append([item.verb, code])
+            item.finish("failed", code)
+        else:
+            item.finish("simulated" if self.dry_run else "completed")
 
     async def _read(self):
         """Each JSON observation header is followed by its exact JPEG byte ranges."""
@@ -97,11 +132,7 @@ class Desktop(Screen):
                         jpegs = [await stream.readexactly(d["bytes"]) for d in data["displays"]]
                         self.observations.put_nowait((data, jpegs, received))
                     case "result":
-                        error = data.get("error")
-                        self.input_failed |= bool(error)
-                        receipt = self._pending.pop(data["id"])
-                        if not receipt.done():
-                            receipt.set_result(error)
+                        self._result(data)
                     case "locked":
                         self._unlocked.clear()
                         self.locked.set()
@@ -117,9 +148,10 @@ class Desktop(Screen):
                         self.stop(data["reason"])
                         return
         except (ValueError, KeyError, asyncio.IncompleteReadError) as error:
-            self.stop(f"Mac client protocol failed ({type(error).__name__})")
+            self.stop(f"Mac client protocol failed ({type(error).__name__})", "unconfirmed")
         finally:
-            self.stop("Mac client disconnected")
+            if not self.stopped.is_set():
+                self.stop("Mac client disconnected", "unconfirmed")
 
     async def report(self, task_id, message, *, paused, incoming):
         if not self.overlay:
@@ -139,7 +171,7 @@ class Desktop(Screen):
         if self.stopped.is_set():
             raise RuntimeError(self.reason)
         self.observations = asyncio.Queue()
-        self.input_failed = False
+        self.failures.clear()
         self.locked.clear()
         await self._send("resume")
 
@@ -171,21 +203,27 @@ class Desktop(Screen):
             raise RuntimeError("Unexpected display dimensions")
         self.displays = displays
         self.frames = {f.display_id: f for f in frames}
-        self.observation_metrics = dict(snapshot_ms=round((monotonic() - start) * 1000))
+        self.observation_metrics = dict(snapshot_ms=round((monotonic() - start) * 1000),
+                                        pending=data["pending"])
         state = {k: data[k] for k in ("held", "pending", "cursor") if k in data}
-        if self.input_failed:
-            state["input_failed"] = True
-            self.input_failed = False
+        if self.failures:
+            state["input_failed"], self.failures = self.failures, []
         return tuple(frames), state
 
     async def _submit(self, cmd: Command):
         # Leave room for the native worker. Only a full FIFO slows the producer.
         if len(self._pending) >= 12:
-            await asyncio.wait(self._pending.values(), return_when=asyncio.FIRST_COMPLETED)
+            await asyncio.wait([item.receipt for item in self._pending.values()],
+                               return_when=asyncio.FIRST_COMPLETED)
+        if self.stopped.is_set():
+            raise RuntimeError(self.reason)
         if self.locked.is_set():
             raise asyncio.CancelledError
         self._serial += 1
-        receipt = self._pending[self._serial] = asyncio.get_running_loop().create_future()
+        outcome = dict(id=self._serial, status="queued")
+        self.dispatch_metrics["native"] = outcome
+        receipt = asyncio.get_running_loop().create_future()
+        self._pending[self._serial] = PendingInput(cmd.action_name, receipt, outcome)
         start = monotonic()
         await self._send("input", id=self._serial, display=cmd.display_id, line=native_line(cmd))
         self.dispatch_metrics["send_ms"] = round((monotonic() - start) * 1000, 2)

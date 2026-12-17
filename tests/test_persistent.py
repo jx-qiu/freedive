@@ -118,8 +118,8 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(second["prefix"], "")
         self.assertIn("Past views available", second["prompt"])
         self.assertNotIn("Past views available", third["prompt"])
-        self.assertIn("note: Compare colors", check["prefix"])
-        self.assertIn("sent: click 2 10 10", check["prefix"])
+        self.assertIn("note Compare colors", check["prefix"])
+        self.assertIn("click 2 10 10", check["prefix"])
         for update in (first, second, third, check):
             text = (update["system"] or "") + update["prefix"] + update["prompt"]
             self.assertIn('{"held":[],"pending":0}', text)
@@ -212,7 +212,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         first, resumed = engine.updates
         self.assertIsNone(resumed["system"])
         self.assertEqual(resumed["images"], first["images"])
-        self.assertIn("sent: move 1 20 30", resumed["prefix"])
+        self.assertIn("move 1 20 30", resumed["prefix"])
         self.assertIn("interrupted: Desktop locked", resumed["prefix"])
         self.assertNotIn("partial", self.memory.context())
         self.assertNotIn("press enter", self.memory.context())
@@ -259,7 +259,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         update, = new.updates
         self.assertEqual(update["system"], "rules")
         self.assertIn("Goal: Inspect the mark", update["prefix"])
-        self.assertIn("sent: press a", update["prefix"])
+        self.assertIn("press a", update["prefix"])
         self.assertTrue(update["images"][0])
         self.assertEqual(self.session.window.diagnostics["context_before"], 0)
 
@@ -319,7 +319,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.memory.window_index, 1)
         await self.ask([jpeg()], [1])
         self.assertIn("Progress checkpoint", new.updates[0]["prefix"])
-        self.assertIn("sent: later", new.updates[0]["prefix"])
+        self.assertIn("later", new.updates[0]["prefix"])
         self.assertTrue(new.updates[0]["images"][0])
         self.assertTrue(new.updates[0]["system"])
         self.assertEqual(len(summaries), 1)
@@ -352,7 +352,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
 
         async def review(system, prompt, *args, **kwargs):
             if system != REVIEW:
-                self.assertIn("sent: wait 5000", prompt)
+                self.assertIn("wait 5000", prompt)
                 return "Queued the delay."
             return "Confirmed.\nOK"
 
@@ -362,7 +362,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await agent.run(), "ok")
         screen.dispatch.assert_awaited_once()
         self.assertIn("Queued the delay.", fresh.updates[0]["prefix"])
-        self.assertEqual(self.memory.history(10).count("sent: wait 5000"), 1)
+        self.assertEqual(self.memory.history(10).count("wait 5000"), 1)
         self.assertEqual([m["status"] for m in agent.metrics], ["ok", "rotate", "ok"])
         self.assertTrue(engine.pending.empty())
         self.assertEqual(self.memory.window_index, 1)

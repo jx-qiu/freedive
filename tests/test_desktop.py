@@ -38,6 +38,9 @@ class Pipe:
     def event(self, event, **data):
         self.stdout.feed_data(json.dumps(dict(event=event, **data)).encode() + b"\n")
 
+    def result(self, serial, **data):
+        self.event("result", id=serial, received=1.0, started=1.25, finished=1.375, **data)
+
     def snapshot(self, colors=("white", "red"), **state):
         frames = [jpeg(color) for color in colors]
         displays = [dict(id=100+j, x=-320*j, y=0, width=320, height=200,
@@ -95,10 +98,10 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
             await screen.act(parse("type  test", views), frames[0])
             self.assertEqual(await pipe.receive("input"),
                              dict(op="input", id=2, display=None, line="type  test"))
-            pipe.event("result", id=1, error="private details")
-            pipe.event("result", id=2)
+            pipe.result(1, error="private details")
+            pipe.result(2)
             _, state = await observe(screen, pipe)
-            self.assertEqual(state, dict(held=[], pending=0, input_failed=True))
+            self.assertEqual(state, dict(held=[], pending=0, input_failed=[["click", "execution"]]))
             _, state = await observe(screen, pipe, colors=("white",))
             self.assertNotIn("input_failed", state)
             self.assertIn("disconnected", await screen.act(click, frames[1]))
@@ -114,7 +117,7 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
             blocked = asyncio.create_task(screen.act(command, frames[0]))
             await asyncio.sleep(0)
             self.assertFalse(blocked.done())
-            pipe.event("result", id=1)
+            pipe.result(1)
             self.assertEqual((await pipe.receive("input"))["id"], 13)
             await blocked
             blocked = asyncio.create_task(screen.act(command, frames[0]))
@@ -123,6 +126,55 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(RuntimeError, "Physical input"):
                 await asyncio.wait_for(blocked, 1)
             self.assertTrue(pipe.sent.empty())
+
+    async def test_late_receipts_update_originating_turn_and_redact_input(self):
+        async with connected() as (screen, pipe, _):
+            model = Model(["click 1 20 15\ntype private payload"], ["press e"], ["stop Blocked"])
+            with closing(Memory(":memory:", "task", "check")) as memory:
+                agent = Agent(screen, model, memory, log=lambda _: None)
+                task = asyncio.create_task(agent.run())
+                await pipe.receive("observe")
+                pipe.snapshot()
+                for i in (1, 2):
+                    self.assertEqual((await pipe.receive("input"))["id"], i)
+                await pipe.receive("observe")
+                pipe.snapshot(pending=2)
+                self.assertEqual((await pipe.receive("input"))["id"], 3)
+                await pipe.receive("observe")
+                pipe.result(1)
+                pipe.result(2, error="keyHeld")
+                pipe.snapshot(pending=1)
+                self.assertEqual((await pipe.receive("cancel"))["id"], 3)
+                pipe.event("cancelled", through=3)
+                await asyncio.wait_for(task, 2)
+                a, b, c = agent.metrics
+                click, typing = (item["native"] for item in a["actions"])
+                self.assertEqual(click, dict(id=1, status="completed", started=1.25, finished=1.375,
+                                             execution_ms=125, queue_ms=250))
+                self.assertEqual((typing["status"], typing["error"]), ("failed", "keyHeld"))
+                self.assertEqual(b["capture"]["pending"], 2)
+                self.assertEqual(b["actions"][0]["native"], dict(id=3, status="interrupted"))
+                self.assertEqual(c["capture"]["pending"], 1)
+                self.assertIn('"input_failed":[["type","keyHeld"]]', model.requests[2][1])
+                self.assertNotIn("private", json.dumps(agent.metrics))
+
+    async def test_missing_receipt_is_unconfirmed_on_disconnect(self):
+        async with connected() as (screen, pipe, _):
+            frames, _ = await observe(screen, pipe)
+            await screen.act(parse("hold e 200", action_views(frames)), frames[0])
+            await pipe.receive("input")
+            pipe.close()
+            await screen.reader
+            self.assertEqual(screen.dispatch_metrics["native"]["status"], "unconfirmed")
+
+    async def test_timed_key_reports_its_dsl_action(self):
+        async with connected() as (screen, pipe, _):
+            frames, _ = await observe(screen, pipe)
+            await screen.act(parse("hold e 200", action_views(frames)), frames[0])
+            await pipe.receive("input")
+            pipe.result(1, error="unknownKey")
+            _, state = await observe(screen, pipe)
+            self.assertEqual(state["input_failed"], [["hold", "unknownKey"]])
 
     async def test_native_stop_cancels_stream_before_first_token(self):
         started, canceled = asyncio.Event(), asyncio.Event()

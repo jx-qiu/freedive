@@ -17,30 +17,53 @@ struct ClientMain {
             exit(recording && posting && monitoring ? 0 : 1)
         }
 
-        guard let mode = args.first, ["--execute", "--preview", "--fixture"].contains(mode),
+        guard let mode = args.first, ["--execute", "--preview", "--fixture", "--controller"].contains(mode),
               args.count == 1 || (mode == "--execute" && Array(args.dropFirst()) == ["--overlay"]) else {
-            fputs("Usage: SkydiveClient doctor | --execute [--overlay] | --preview | --fixture\n", stderr)
+            fputs("Usage: SkydiveClient doctor | --execute [--overlay] | --preview | --fixture | --controller\n", stderr)
             exit(2)
         }
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
+        if mode == "--controller" {
+            let launcher = LauncherWindow()
+            func close() {
+                launcher.restore()
+                exit(0)
+            }
+            func send(_ reply: String) {
+                do { try FileHandle.standardOutput.write(contentsOf: InstructionPanel.line(reply)) }
+                catch { close() }
+                if reply == "/quit" { close() }
+            }
+            let panel = InstructionPanel(reply: send)
+            serve(start: {
+                launcher.minimize()
+                send("ready")
+            }, receive: panel.present, close: close)
+            return
+        }
         let client = Client(live: mode == "--execute", fixture: mode == "--fixture", overlay: args.contains("--overlay"))
+        serve(start: client.start, receive: client.receive, close: client.close)
+    }
+
+    @MainActor private static func serve<Message: Decodable>(start: () -> Void,
+        receive: @escaping @MainActor (Message) -> Void, close: @escaping @MainActor () -> Void) {
         // Take the same release path on a terminal interrupt and a clean pipe close.
         let signals = [SIGINT, SIGTERM, SIGHUP, SIGPIPE].map { number in
             signal(number, SIG_IGN)
             let source = DispatchSource.makeSignalSource(signal: number, queue: .main)
-            source.setEventHandler { client.close() }
+            source.setEventHandler { close() }
             source.resume()
             return source
         }
-        client.start()
+        start()
         DispatchQueue.global(qos: .userInitiated).async {
             while let line = readLine() {
-                guard let request = try? JSONDecoder().decode(Request.self, from: Data(line.utf8)) else { break }
-                DispatchQueue.main.async { client.receive(request) }
+                guard let request = try? JSONDecoder().decode(Message.self, from: Data(line.utf8)) else { break }
+                DispatchQueue.main.async { receive(request) }
             }
-            DispatchQueue.main.async { client.close() }
+            DispatchQueue.main.async { close() }
         }
-        withExtendedLifetime(signals) { app.run() }
+        withExtendedLifetime(signals) { NSApplication.shared.run() }
     }
 }
