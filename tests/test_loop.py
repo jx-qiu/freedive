@@ -247,7 +247,8 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.agent(model).run(), "Rechecked")
         self.screen.dispatch.assert_awaited_once()
         self.assertEqual(self.screen.dispatch.await_args.args[0].line, "type Maya")
-        self.assertIn("Stale target", model.requests[1][1])
+        self.assertIn("skipped: command 2 (press) and the rest of the batch", model.requests[1][1])
+        self.assertNotIn("Display changed", model.requests[1][1])
         self.assertNotIn("sent: press enter", self.memory.history(5))
 
     async def test_unconstrained_stream_respects_batch_limit_and_stop_boundary(self):
@@ -357,7 +358,8 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         agent = self.agent(model)
         self.assertEqual(await agent.run(), "Rechecked")
         self.screen.dispatch.assert_not_awaited()
-        self.assertIn("Stale target", model.requests[1][1])
+        self.assertIn("skipped: command 1 (click)", model.requests[1][1])
+        self.assertEqual(agent.metrics[0]["actions"][0]["skipped"], "Display changed")
         self.assertEqual([m["frame"] for m in agent.metrics], [1, 2])
 
     async def test_done_must_be_alone(self):

@@ -136,7 +136,7 @@ class Screen:
         targets_window = command.window_id is not None or (
             self.keyboard_window is not None and command.verb in {"type", "press", "down"} and not command.point)
         if command.verb != "up" and not targets_window and observed.stale(latest, command):
-            return "Stale target. Observe again."
+            return "Display changed"
         return await self.dispatch(command, latest)
 
     async def latest(self, timeout: float = 8) -> Frame:

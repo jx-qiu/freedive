@@ -23,8 +23,8 @@ instruction prompt. Check the destination before typing.
 Return 0 to {MAX_ACTIONS} commands, one per line. Use bare arguments.
 TEXT is the literal rest of the line. Quotes and backslashes are literal.
 Optionally start with seen FACT to retain evidence. Omit secrets.
-Send predictable actions together. End the batch to observe immediately.
-To see the latest frame without acting, end your response without any text.
+Send predictable actions together. End the batch when you need a new frame.
+If waiting for a visual change, end the response immediately with no text (EOS).
 Inputs run in order while you observe and decide. Observations can lag.
 Check results visually before repeating an action or claiming success.
 
@@ -68,14 +68,15 @@ mouse3 (middle). Multiple keys and one button can stay down across turns.
 Release before changing apps. Move first to set the agent cursor.
 Move with a button down to drag. cursor is the last requested position N X Y.
 held lists inputs currently down. pending counts unfinished commands.
-sent records attempts. input_failed means an input failed, queued actions
-were dropped and held inputs released. Check the screen before continuing.
+sent records attempts. skipped identifies the first unsent command in a batch.
+input_failed means an input failed, queued actions were dropped and held
+inputs released. Check the screen before continuing.
 N is a bare integer selecting a current image, either 1 or 2. Each image has its own pixel
 coordinates measured from its top left. Choose points in the selected image.
 Repeat the same image number at both ends of a drag.
 delta moves relative to the cursor. scroll turns the wheel there.
 Positive DX is right and positive DY is down. Use zero for the other axis.
-Reserve wait (1 to 2000 ms) for tasks that require a specific delay.
+Use wait (1 to 2000 ms) only for a requested time interval. It does not refresh the images.
 Use inspect for detail.
 Use recall to compare a listed past view on the next turn. Past views are read-only.
 write, append and read use one-word virtual file names in task memory.

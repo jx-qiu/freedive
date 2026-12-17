@@ -367,7 +367,7 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
             await deliver_frame(screen, ws, 8, "black")
             with patch.object(screen, "_send", wraps=screen._send) as output:
                 for command in (CLICK, Command("type", ("Test",), "type Test")):
-                    self.assertIn("Stale", await screen.act(command, old))
+                    self.assertEqual(await screen.act(command, old), "Display changed")
                 output.assert_not_awaited()
 
     async def test_only_input_state_reaches_full_detail_and_review_prompts(self):
@@ -495,10 +495,49 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
             click = Command("click", (60, 70), "click 2 60 70", window_id=55)
             drag = Command("drag", (230, 110, 60, 70), "drag 2 230 110 to 2 60 70", window_id=55)
             changed = state | dict(keyboard_window=base64.b64encode(jpeg(patch=(46, 55, 75, 84))).decode())
-            for cmd, fresh in ((click, {}), (click, state | dict(window_id=56)), (click, changed), (drag, changed)):
+            for cmd, fresh, reason in ((click, {}, "Window unavailable"),
+                                       (click, state | dict(window_id=56), "Window replaced"),
+                                       (click, changed, "Window image changed"),
+                                       (drag, changed, "Window image changed")):
                 task = asyncio.create_task(screen.act(cmd, frame_seen))
                 await observe(ws, **fresh)
-                self.assertIn("Stale window", await asyncio.wait_for(task, 1))
+                self.assertEqual(await asyncio.wait_for(task, 1), reason)
+
+    async def test_window_change_after_key_skips_only_the_unsent_suffix(self):
+        async with connected(execute=True) as (screen, ws, _):
+            state = dict(keyboard_target="Editor", target_visibility="on another display",
+                         window_id=55, keyboard_window=base64.b64encode(jpeg()).decode())
+            changed = state | dict(keyboard_window=base64.b64encode(jpeg("black")).decode())
+            model = Model(["press escape\nwait 1\nclick 2 60 70\npress enter"],
+                          ["click 2 90 80"], ["done Selected"])
+            with closing(Memory(":memory:", "test", "Select an item")) as memory:
+                agent = Agent(screen, model, memory, log=lambda _: None)
+                run = asyncio.create_task(agent.run())
+                await observe(ws, **state)
+                key, = (await receive(ws, "computer.commands"))["cmds"]
+                self.assertEqual(key["line"], "press escape")
+                self.assertEqual(await receive(ws, "desktop.observe"), {"validation": True})
+                await send(ws, "desktop.observation", **changed)
+                await observe(ws, **changed)  # Next turn
+                await observe(ws, **changed)  # Validate the new click
+                click, = (await receive(ws, "computer.commands"))["cmds"]
+                self.assertEqual(click["line"], "window 55 click 90 80")
+                for _ in range(2):
+                    await observe(ws, **changed)
+                self.assertEqual(await asyncio.wait_for(run, 2), "Selected")
+                self.assertIn("sent: press escape", memory.context())
+                self.assertNotIn("sent: press enter", memory.context())
+                self.assertIn("skipped: command 3 (click) and the rest of the batch", memory.since(0))
+                self.assertIn("skipped: command 3 (click)", model.requests[1][1])
+                self.assertEqual(model.requests[1][2][1], jpeg("black"))
+                for _, prompt, _ in model.requests + model.checks:
+                    self.assertNotIn("stale", prompt.lower())
+                    self.assertNotIn("Window image changed", prompt)
+                    self.assertNotIn("input_failed", prompt)
+                sent, skipped = agent.metrics[0]["actions"]
+                self.assertIn("send_ms", sent)
+                self.assertNotIn("send_ms", skipped)
+                self.assertEqual(skipped["skipped"], "Window image changed")
 
     async def test_nack_cancels_open_stream(self):
         async with connected(execute=True) as (screen, ws, _):

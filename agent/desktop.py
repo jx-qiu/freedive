@@ -284,9 +284,12 @@ class Desktop(Screen):
             # The display stream can't tell us whether a covered window changed.
             fresh, _ = await self._snapshot(validation=True)
             self.dispatch_metrics["validation_ms"] = round((monotonic() - start) * 1000)
-            if (not fresh or fresh.window_id != cmd.window_id or not self.keyboard_window
-                    or self.keyboard_window.stale(fresh, cmd)):
-                return "Stale window target. Observe again."
+            if not fresh or not self.keyboard_window:
+                return "Window unavailable"
+            if fresh.window_id != cmd.window_id:
+                return "Window replaced"
+            if self.keyboard_window.stale(fresh, cmd):
+                return "Window image changed"
         if self.locked.is_set():
             return "Desktop locked"
         sending = monotonic()

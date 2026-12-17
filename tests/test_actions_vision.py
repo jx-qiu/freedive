@@ -247,7 +247,7 @@ class CommandTests(unittest.TestCase):
             "inspect 1 255 127 2 1", "inspect 1 0 -1 1 1", "history 0", "history 31",
             "history 1 0", "history 1 1 1", "history -1 10",
             "press cmd+space", "press cmd+tab", "press cmd+backtick", 'search "Maya"', "follow 1",
-            "wait -1", "wait 2001", "press cmd+q", "shell whoami", "write missing",
+            "observe", "EOS", "wait", "wait -1", "wait 2001", "press cmd+q", "shell whoami", "write missing",
             "type", "type ", "append  data", "read two words", "type a\nb", "note ", "done", "stop",
             "note \x00", "type " + "x" * 2001, "click 1 0 0\npress enter",
         ]:

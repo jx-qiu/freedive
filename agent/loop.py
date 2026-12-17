@@ -335,7 +335,12 @@ class Agent:
                             start_ms=round((dispatch - start) * 1000),
                             elapsed_ms=round((monotonic() - dispatch) * 1000)))
                     if error:
-                        raise ValueError(error)
+                        # Report the DSL verb (e.g. hold, even when executed as a timed press).
+                        skipped = f"command {count} ({cmd.line.partition(' ')[0]})"
+                        metric["actions"][-1]["skipped"] = error
+                        self.log(f"  Skipped {skipped} · {error}")
+                        self.memory.record("skipped", f"{skipped} and the rest of the batch")
+                        break
                     self.last_input = monotonic()
                     if cmd.point:
                         grid = second if cmd.window_id is not None else view
