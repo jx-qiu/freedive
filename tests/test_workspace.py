@@ -57,14 +57,15 @@ class LiveBoundaryTests(IsolatedAsyncioTestCase):
         screen.owned, screen.workspace = 37, Mock()
         screen.keyboard_window = Frame.decode(4, jpeg("blue"), window_id=37)
         display = Frame.decode(8, jpeg("red"), captured=1.25)
-        state = dict(keyboard_target="Safari", target_visibility="on another display",
-                     visible_apps=["Private"], frontmost_app="Private")
+        allowed = dict(keyboard_target="Safari", target_visibility="on another display",
+                       held=["shift"], pending=1, input_failed=True)
+        state = dict(allowed, visible_apps=["Private"], frontmost_app="Private")
         with patch.object(Desktop, "observe", return_value=(display, state)):
             masked, metadata = await screen.observe()
             self.assertEqual(masked.pixels.getextrema(), ((112, 112),) * 3)
             self.assertNotEqual(masked.source, display.source)
             self.assertEqual((masked.seq, masked.captured), (8, 1.25))
-            self.assertEqual(metadata, dict(keyboard_target="Safari", target_visibility="on another display"))
+            self.assertEqual(metadata, allowed)
             screen.owned = 38
             with self.assertRaises(Boundary):
                 await screen.observe()
@@ -82,6 +83,23 @@ class LiveBoundaryTests(IsolatedAsyncioTestCase):
             guard.return_value = b"-1 other\n"
             with self.assertRaisesRegex(Boundary, "page_changed"):
                 await screen._snapshot()
+
+    async def test_window_click_validation_still_checks_the_fixture(self):
+        screen = Safari(execute=True)
+        screen.owned, screen.workspace, screen.markers = 37, Mock(), {"Work queue"}
+        screen.keyboard_window = Frame.decode(4, jpeg(), window_id=37)
+        screen._send = AsyncMock()
+        click = Command("click", (12, 100), "click 2 12 100", 37)
+        snapshot = (screen.keyboard_window, {"keyboard_target": "Safari"})
+        with (patch.object(Desktop, "_snapshot", return_value=snapshot) as observe,
+              patch("tests.live_workspace.fixture_guard", return_value=(-1, "other")) as guard):
+            with self.assertRaisesRegex(Boundary, "page_changed"):
+                await screen.dispatch(click, screen.keyboard_window)
+            observe.assert_awaited_once_with(validation=True)
+            screen._send.assert_not_awaited()
+            guard.return_value = (90, "other")
+            await screen.dispatch(click, screen.keyboard_window)
+            screen._send.assert_awaited_once()
 
     async def test_setup_calibrates_the_content_boundary_from_the_fixture_header(self):
         screen = Safari(execute=True)

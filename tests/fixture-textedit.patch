@@ -21,10 +21,10 @@
 -from agent.actions import parse
 +from agent.actions import Command, parse
 @@ -85 +85,6 @@
--    async def _snapshot(self):
+-    async def _snapshot(self, *, validation=False):
 +    async def dispatch(self, cmd, frame):
 +        if self.document and cmd.verb == "open" and cmd.args == ("TextEdit",):
 +            cmd = Command("open", (f"TextEdit#{self.document}",), cmd.line)
 +        return await super().dispatch(cmd, frame)
 +
-+    async def _snapshot(self):
++    async def _snapshot(self, *, validation=False):

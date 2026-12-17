@@ -57,8 +57,7 @@ class WebKit(Screen):
         jpeg = await self.page.screenshot(type="jpeg", quality=90)
         self.push(self.current.seq + 1 if self.current else 1, jpeg)
         self.keyboard_window = replace(self.current, window_id=self.owned, views={})
-        return self.current, dict(keyboard_target="WebKit", frontmost_app="WebKit",
-                                  target_visibility="visible", visible_apps=["WebKit"])
+        return self.current, dict(keyboard_target="WebKit", target_visibility="visible")
 
     async def dispatch(self, cmd, frame):
         mouse, keyboard = self.page.mouse, self.page.keyboard

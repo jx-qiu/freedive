@@ -82,12 +82,12 @@ class Safari(Desktop):
             raise RuntimeError("Run make .build/fixture-guard before native benchmarks")
         return await super().__aenter__()
 
-    async def _snapshot(self):
-        window, state, _ = await self._guarded_snapshot()
+    async def _snapshot(self, *, validation=False):
+        window, state, _ = await self._guarded_snapshot(validation=validation)
         return window, state
 
-    async def _guarded_snapshot(self):
-        window, state = await super()._snapshot()
+    async def _guarded_snapshot(self, *, validation=False):
+        window, state = await super()._snapshot(validation=validation)
         if self.document and window and window.window_id == self.document and state["keyboard_target"] == "TextEdit":
             _, focus = await fixture_guard(window)
             return window, state, focus

@@ -30,7 +30,8 @@ class MaskedSafari(suite.Safari):
             self.mask = Frame.decode(0, data.getvalue())
         display = replace(self.mask, seq=frame.seq, captured=frame.captured,
                           local_time=frame.local_time, encoding_ms=frame.encoding_ms)
-        return display, dict(keyboard_target="Safari", target_visibility=state["target_visibility"])
+        fields = ("keyboard_target", "target_visibility", "held", "pending", "input_failed")
+        return display, {key: state[key] for key in fields if key in state}
 
     async def guard(self, *args):
         start = monotonic()
