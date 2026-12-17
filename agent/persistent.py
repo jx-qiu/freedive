@@ -1,119 +1,138 @@
-"""One native vLLM action stream per instruction, with bounded window rotation."""
+"""Persistent vLLM inference. Each context window owns one gateway connection."""
 import asyncio
 import base64
-import copy
+from contextlib import aclosing
+import ipaddress
 import json
 from time import monotonic
+from urllib.parse import urlsplit
 
 from websockets.asyncio.client import connect
 from websockets.exceptions import WebSocketException
 
-from .responses import ResponseError, Responses, _read_ahead, is_loopback
 
-
-class SessionModel(Responses):
-    """Ordinary Responses calls still handle independent checks and summaries."""
-
-    def __init__(self, *args, watermark=.80, **kwargs):
-        super().__init__(*args, **kwargs)
-        if not is_loopback(self.url.hostname) or self.reasoning != "none":
-            raise ValueError("Session mode requires a forwarded loopback endpoint and --reasoning none")
-        if not 0 < watermark < 1:
-            raise ValueError("Compaction watermark must be between zero and one")
-        self.watermark = watermark
-        self.socket_url = self.url._replace(
-            scheme="ws" if self.url.scheme == "http" else "wss",
-            path=self.url.path.removesuffix("/responses") + "/skydive",
-        ).geturl()
+class GatewayError(RuntimeError):
+    """Safe to report without exposing server messages or credentials."""
 
 
 class WindowFull(RuntimeError):
     """The gateway declined the entire update before generating any tokens."""
 
 
-class ActionSession:
-    def __init__(self, model, memory, summary_rules):
+def _endpoint(base):
+    url = urlsplit(base.rstrip("/"))
+    scheme = {"http": "ws", "https": "wss", "ws": "ws", "wss": "wss"}.get(url.scheme)
+    host = url.hostname
+    if (not scheme or not host or url.port == 0 or not base.isprintable()
+            or any(c.isspace() or c in "@?#%\\" for c in base)):
+        raise ValueError("Expected a loopback gateway URL without credentials, query or fragment")
+    if host != "localhost" and not ipaddress.ip_address(host).is_loopback:
+        raise ValueError("Forward the vLLM gateway to loopback")
+    path = url.path.removesuffix("/responses").removesuffix("/skydive")
+    if not path.endswith("/v1"):
+        raise ValueError("Expected a gateway URL ending in /v1 or /v1/skydive")
+    return url._replace(scheme=scheme, path=path + "/skydive")
+
+
+class SessionModel:
+    """Connection settings shared by independent inference windows."""
+
+    def __init__(self, base_url, model, api_key=None, *, watermark=.80, timeout=90):
+        self.url = _endpoint(base_url)
+        self.model = model.strip()
+        if not self.model:
+            raise ValueError("Missing model name")
+        if api_key and (len(api_key) > 4096 or not all("!" <= c <= "~" for c in api_key)):
+            raise ValueError("Invalid API key")
+        if not 0 < watermark < 1:
+            raise ValueError("Compaction watermark must be between zero and one")
+        self.headers = {"Authorization": "Bearer " + api_key} if api_key else {}
+        self.watermark = watermark
+        self.timeout = timeout
+
+    def window(self):
+        return InferenceWindow(self)
+
+    async def complete(self, system, prompt, images=(), *, prefix="", metrics):
+        """Use a fresh stream for each plan, summary or independent review."""
+        async with aclosing(self.window()) as window:
+            start = monotonic()
+            record = dict(images=len(images), jpeg_bytes=sum(map(len, images)))
+            try:
+                stream = window.stream(system, prompt, images, prefix=prefix)
+                result = "".join([part async for part in stream])
+                record["status"] = "ok"
+                return result.strip()
+            except Exception as error:
+                record.update(status="failed", error=type(error).__name__)
+                raise
+            finally:
+                record.update(elapsed_ms=round((monotonic() - start) * 1000),
+                              usage=window.usage, **window.diagnostics)
+                metrics.append(record)
+
+
+async def _read_ahead(stream):
+    """Time model output independently of short waits for desktop acknowledgments."""
+    pending = asyncio.Queue(maxsize=64)
+
+    async def receive():
+        try:
+            async with aclosing(stream):
+                async for delta in stream:
+                    await pending.put(delta)
+        except Exception as error:
+            await pending.put(error)
+        else:
+            await pending.put(None)
+
+    reader = asyncio.create_task(receive())
+    try:
+        while (item := await pending.get()) is not None:
+            if isinstance(item, Exception):
+                raise item
+            yield item
+    finally:
+        reader.cancel()
+        await asyncio.gather(reader, return_exceptions=True)
+
+
+class InferenceWindow:
+    def __init__(self, model):
         self.model = model
-        self.memory = memory
-        self.summary_rules = summary_rules
         self.ws = None
         self.previous = ()
         self.used = 0
-        self.cursor = 0
-        self.rollover = None
         self.usage = {}
         self.diagnostics = {}
 
-    async def release(self):
+    async def aclose(self):
         if self.ws:
             ws, self.ws = self.ws, None
             await ws.close()
         self.previous = ()
         self.used = 0
 
-    async def aclose(self):
-        if self.rollover:
-            self.rollover.cancel()
-            await asyncio.gather(self.rollover, return_exceptions=True)
-        await self.release()
-
-    async def _checkpoint(self, summaries):
-        # Share the pooled transport, isolate per-request usage and diagnostics.
-        auxiliary = copy.copy(self.model)
-
-        async def summarize(history):
-            start = monotonic()
-            stream = auxiliary.stream(self.summary_rules, history, max_output_tokens=2048)
-            try:
-                result = "".join([part async for part in stream])
-            finally:
-                summaries.append(dict(elapsed_ms=round((monotonic() - start) * 1000),
-                                      usage=auxiliary.usage, **auxiliary.diagnostics))
-            return result
-
-        return await self.memory.prepare_rollover(summarize)
-
-    async def boundary(self, summaries, *, full=False):
-        """Run at most one summarizer. Single-slot engines must first release KV."""
-        if self.rollover is None and (full or self.used and self.used >= self.limit * self.model.watermark):
-            if self.slots < 2:
-                await self.release()
-                full = True
-            self.rollover = asyncio.create_task(self._checkpoint(summaries))
-            await asyncio.sleep(0)
-        if self.rollover and (full or self.rollover.done()):
-            await self.release()
-            checkpoint = await self.rollover
-            self.rollover = None
-            if not self.memory.publish(*checkpoint):
-                raise ResponseError("Instruction changed during compaction")
-            return True
-        return False
-
     async def _open(self):
-        auth = self.model._http.headers.get("Authorization")
-        self.ws = await connect(self.model.socket_url, proxy=None, compression=None,
-                                additional_headers={"Authorization": auth} if auth else {},
-                                open_timeout=6, close_timeout=1)
+        self.ws = await connect(self.model.url.geturl(), proxy=None, compression=None,
+                                additional_headers=self.model.headers, open_timeout=6, close_timeout=1)
         info = json.loads(await self.ws.recv())
         if info.get("type") != "ready" or info.get("version") != 1:
-            raise ResponseError("Unsupported Skydive gateway")
+            raise GatewayError("Unsupported Skydive gateway")
         self.limit, self.slots = info["limit"], info["slots"]
 
-    def stream(self, system, prompt, images, identities):
-        return _read_ahead(self._stream(system, prompt, images, identities))
+    def stream(self, system, prompt, images, *, prefix, identities=()):
+        return _read_ahead(self._stream(system, prompt, images, prefix, identities))
 
-    async def _stream(self, system, prompt, images, identities):
+    async def _stream(self, system, prompt, images, prefix, identities):
         self.usage = {}
-        self.diagnostics = {"backend": "session", "text_source": "none"}
+        self.diagnostics = {"backend": "session", "text_source": "none", "event_types": {}}
         start = monotonic()
         try:
             async with asyncio.timeout(self.model.timeout):
                 if self.ws is None:
                     await self._open()
                 fresh = not self.used
-                prefix = self.memory.context() if fresh else self.memory.since(self.cursor)
-                cursor = self.memory.cursor()
                 # Only reuse a live image in the same slot, with the same source,
                 # geometry and bytes. Recalled historical images are always sent.
                 current = tuple(zip(identities, images))
@@ -129,6 +148,9 @@ class ActionSession:
                                                    prefix=prefix, prompt=prompt, images=payload), ensure_ascii=False))
                 while True:
                     event = json.loads(await self.ws.recv())
+                    if event["type"] in {"delta", "end", "full"}:
+                        counts = self.diagnostics["event_types"]
+                        counts[event["type"]] = counts.get(event["type"], 0) + 1
                     elapsed = round((monotonic() - start) * 1000)
                     self.diagnostics.setdefault("first_event_ms", elapsed)
                     if event["type"] == "delta":
@@ -137,16 +159,64 @@ class ActionSession:
                         yield event["text"]
                     elif event["type"] == "end":
                         self.used = event["context_tokens"]
-                        self.previous, self.cursor = current, cursor
+                        self.previous = current
                         self.usage = {key: event[key] for key in ("input_tokens", "output_tokens")}
                         self.diagnostics.update(context_tokens=self.used, render_ms=event["render_ms"])
                         return
                     elif event["type"] == "full" and "ttft_ms" not in self.diagnostics:
                         if fresh:
-                            raise ResponseError("Initial observation exceeds the model context")
+                            raise GatewayError("Initial observation exceeds the model context")
                         raise WindowFull()
                     else:
-                        raise ResponseError("Unexpected gateway event")
+                        raise GatewayError("Unexpected gateway event")
         except (TimeoutError, OSError, WebSocketException, ValueError, KeyError) as error:
-            raise ResponseError("Persistent inference failed. Check /v1/skydive and the vLLM gateway log "
+            raise GatewayError("Persistent inference failed. Check /v1/skydive and the vLLM gateway log "
                                 f"({type(error).__name__})") from None
+
+
+class ActionSession:
+    """Append receipts to a live window and publish summaries between batches."""
+
+    def __init__(self, model, memory, summary_rules):
+        self.model = model
+        self.memory = memory
+        self.summary_rules = summary_rules
+        self.window = model.window()
+        self.cursor = 0
+        self.rollover = None
+
+    def stream(self, system, prompt, images, identities):
+        prefix = self.memory.since(self.cursor) if self.window.used else self.memory.context()
+        # Commands can be acknowledged before the model finishes generating.
+        self.cursor = self.memory.cursor()
+        return self.window.stream(system, prompt, images, prefix=prefix, identities=identities)
+
+    async def aclose(self):
+        if self.rollover:
+            self.rollover.cancel()
+            await asyncio.gather(self.rollover, return_exceptions=True)
+        await self.window.aclose()
+
+    async def _checkpoint(self, summaries):
+        async def summarize(history):
+            return await self.model.complete(self.summary_rules, history, metrics=summaries)
+
+        return await self.memory.prepare_rollover(summarize)
+
+    async def boundary(self, summaries, *, full=False):
+        """Run at most one summarizer. Single-slot engines must first release KV."""
+        w = self.window
+        if self.rollover is None and (full or w.used and w.used >= w.limit * self.model.watermark):
+            if w.slots < 2:
+                await w.aclose()
+                full = True
+            self.rollover = asyncio.create_task(self._checkpoint(summaries))
+            await asyncio.sleep(0)
+        if self.rollover and (full or self.rollover.done()):
+            await w.aclose()
+            checkpoint = await self.rollover
+            self.rollover = None
+            if not self.memory.publish(*checkpoint):
+                raise GatewayError("Instruction changed during compaction")
+            return True
+        return False

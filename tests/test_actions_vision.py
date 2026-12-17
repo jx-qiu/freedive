@@ -1,6 +1,5 @@
 """Pure command and image tests. All frames are generated in memory."""
 
-import re
 import unittest
 import weakref
 from unittest.mock import patch
@@ -9,7 +8,7 @@ from math import ceil
 
 from PIL import Image
 
-from agent.actions import TURN_PATTERN, native_line, parse
+from agent.actions import native_line, parse
 from agent.vision import Frame, Keyframes, Screen, View, action_views, fit
 
 
@@ -188,24 +187,18 @@ class CommandTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     native_line(action)
 
-    def test_turn_grammar_enforces_json_escapes_in_evidence_and_actions(self):
-        grammar = re.compile(TURN_PATTERN)
+    def test_action_parser_enforces_json_escapes(self):
         valid = r'"\"\\\/\b\f\n\r\t\u00Af 中文"'
-        self.assertIsNotNone(grammar.fullmatch(f"seen {valid}\nnote {valid}"))
+        self.assertTrue(parse(f"note {valid}", self.view).args[0])
         for invalid in (r'"\q"', r'"\x20"', r'"\u123"', r'"\uZZZZ"', '"raw\ttab"'):
             with self.subTest(value=invalid):
-                self.assertIsNone(grammar.fullmatch(f"seen {invalid}\npress tab"))
-                self.assertIsNone(grammar.fullmatch(f'seen "ok"\nnote {invalid}'))
                 with self.assertRaises(ValueError):
                     parse(f"note {invalid}", self.view)
 
-    def test_history_bounds_match_the_turn_grammar(self):
-        grammar = re.compile(TURN_PATTERN)
+    def test_history_bounds(self):
         for args in ("1", "10 1", "29", "30 999999999999999999"):
-            self.assertIsNotNone(grammar.fullmatch(f'seen "ok"\nhistory {args}'))
             self.assertEqual(parse(f"history {args}", self.view).args, tuple(map(int, args.split())))
         for args in ("0", "31", "1 0", "1 1000000000000000000"):
-            self.assertIsNone(grammar.fullmatch(f'seen "ok"\nhistory {args}'))
             with self.assertRaises(ValueError):
                 parse(f"history {args}", self.view)
 

@@ -9,11 +9,13 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from websockets.asyncio.server import serve
+
 from agent import __main__ as cli
 from agent.loop import PLAN, REVIEW
 from agent.memory import Memory
 from agent.vision import Screen
-from tests.test_loop import jpeg
+from tests.test_loop import Model, jpeg
 
 
 class VirtualDesktop(Screen):
@@ -38,12 +40,12 @@ class VirtualDesktop(Screen):
 
 
 class SessionTests(unittest.IsolatedAsyncioTestCase):
-    usage = {}
-
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.state = Path(tmp.name)
+        self.model = Model()
+        self.model.stream = self.stream
         self.reader = asyncio.StreamReader()
         self.desktops = []
         self.pending = asyncio.Queue()
@@ -78,7 +80,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
     def test_turn_limit_and_override(self):
         self.assertEqual(self.args.turns, 1000)
         self.assertFalse(self.args.plan)
-        args = cli.options(["--base-url", "https://gateway.invalid/v1", "--model", "test", "--turns", "7", "--plan"])
+        args = cli.options(["--base-url", "http://localhost:8000/v1", "--model", "test", "--turns", "7", "--plan"])
         self.assertTrue(args.plan)
         self.assertEqual(args.turns, 7)
 
@@ -87,7 +89,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
 
     async def start(self):
         self.task = asyncio.create_task(cli.session(
-            self.args, self, self.state, self.reader, self.logs.put_nowait))
+            self.args, self.model, self.state, self.reader, self.logs.put_nowait))
 
         async def cleanup():
             self.task.cancel()
@@ -130,7 +132,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("previous request: 改用 TextEdit。", m.history(10))
         metrics = (self.state / "metrics.jsonl").read_text().splitlines()
         self.assertEqual([json.loads(line)["turn"] for line in metrics], [1, 2])
-        self.assertEqual({json.loads(line)["reasoning_effort"] for line in metrics}, {self.args.reasoning})
+        self.assertEqual({json.loads(line)["reasoning_effort"] for line in metrics}, {"none"})
 
     async def test_native_escape_and_stop_require_explicit_new_input(self):
         self.args.task = "Review the window"
@@ -158,35 +160,33 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.dict(os.environ, SKYDIVE_API_KEY="test-key"))
         self.args.task = "private goal"
 
-        async def events(client, url, body, diagnostics):
-            if body["instructions"] == PLAN:
-                yield {"type": "response.completed", "response": {}}
-                return
-            screen = self.desktops[-1]
-            yield {"type": "response.created"}
-            if screen.current.seq == 1:
-                screen.push(2, jpeg("black"))
-                yield {"type": "response.completed", "response": {"usage": {"output_tokens": 0}}}
-            else:
-                yield {"type": "response.output_text.done", "text": 'type "private text"'}
-                yield {"type": "response.incomplete", "response": {
-                    "usage": {"output_tokens": 7}, "incomplete_details": {"reason": "max_output_tokens"}}}
+        async def handler(ws):
+            self.assertEqual(ws.request.path, "/v1/skydive")
+            await ws.send(json.dumps(dict(type="ready", version=1, limit=10000, slots=2)))
+            await ws.recv()
+            self.desktops[-1].push(2, jpeg("black"))
+            await ws.send(json.dumps(dict(type="end", input_tokens=50, output_tokens=1,
+                                          context_tokens=50, render_ms=0)))
+            await ws.recv()
+            await ws.send(json.dumps(dict(type="delta", text='type "private text"')))
+            await ws.close(code=1011, reason="private server details")
 
-        with patch("agent.responses._events", events), self.assertRaisesRegex(RuntimeError, "output token limit"):
+        server = await self.enterAsyncContext(serve(handler, "127.0.0.1", 0))
+        self.args.base_url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/v1/responses"
+        with self.assertRaisesRegex(RuntimeError, "Persistent inference failed"):
             await cli.main(self.args)
         self.assertEqual(self.desktops[0].actions, [])
         raw = (self.state / ".state" / "metrics.jsonl").read_text()
         self.assertNotIn("private", raw)
         self.assertNotIn("test-key", raw)
         empty, failed = map(json.loads, raw.splitlines())
-        self.assertEqual((empty["frame"], empty["status"], empty["usage"]["output_tokens"]), (1, "empty", 0))
-        self.assertEqual(empty["event_types"], {"response.created": 1, "response.completed": 1})
-        self.assertEqual((failed["frame"], failed["status"], failed["usage"]["output_tokens"]), (2, "failed", 7))
-        self.assertEqual(failed["event_types"], {"response.created": 1, "response.output_text.done": 1,
-                                                 "response.incomplete": 1})
+        self.assertEqual((empty["frame"], empty["status"], empty["usage"]["output_tokens"]), (1, "empty", 1))
+        self.assertEqual(empty["event_types"], {"end": 1})
+        self.assertEqual((failed["frame"], failed["status"], failed["usage"]), (2, "failed", {}))
+        self.assertEqual(failed["event_types"], {"delta": 1})
 
     async def test_missing_or_empty_key_starts_session_without_authorization(self):
-        self.args.base_url = "https://gateway.invalid/v1"
+        self.args.base_url = "http://localhost:8000/v1"
         self.args.task = "Read title"
         self.enterContext(patch.object(cli, "ROOT", self.state))
         self.enterContext(patch.object(cli.sys.stdin, "isatty", return_value=False))
@@ -196,15 +196,15 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
                 await cli.main(self.args)
                 session.assert_awaited_once()
                 model = session.await_args.args[1]
-                self.assertNotIn("Authorization", model._http.headers)
+                self.assertNotIn("Authorization", model.headers)
 
     async def test_select_existing_key_variable_for_noninteractive_preview(self):
         self.enterContext(patch.object(cli, "ROOT", self.state))
         self.enterContext(patch.object(cli.sys.stdin, "isatty", return_value=False))
         self.enterContext(patch.dict(os.environ, SKYDIVE_API_KEY="unused",
                                      SKYDIVE_API_KEY_ENV="TOKENLINK_API_KEY", TOKENLINK_API_KEY="local-test"))
-        options = ["--base-url", "https://gateway.invalid/v1", "--model", "test", "--task", "Read title"]
-        with patch.object(cli, "session"), patch.object(cli, "Responses", wraps=cli.Responses) as create:
+        options = ["--base-url", "http://localhost:8000/v1", "--model", "test", "--task", "Read title"]
+        with patch.object(cli, "session"), patch.object(cli, "SessionModel", wraps=cli.SessionModel) as create:
             await cli.main(cli.options(options))
             self.assertEqual(create.call_args.args[2], "local-test")
         self.assertEqual(cli.options(options + ["--api-key-env", "OTHER_KEY"]).api_key_env, "OTHER_KEY")
@@ -216,7 +216,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(cli.sys, "stdin", terminal))
         self.enterContext(patch.object(cli, "ROOT", self.state))
         self.enterContext(patch.dict(os.environ, SKYDIVE_API_KEY=""))
-        self.enterContext(patch.object(cli.Responses, "stream", self.stream))
+        self.enterContext(patch.object(cli.SessionModel, "window", return_value=self.model))
         runner = asyncio.create_task(cli.main(self.args))
         try:
             os.write(master, b"Read the title\n")

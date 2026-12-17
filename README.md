@@ -18,7 +18,7 @@ The [operator prompt](agent/actions.py) tells the model to handle routine decisi
 
 Run these commands from the project folder in a logged-in macOS desktop session. Setup uses Swift 6 Command Line Tools, Git, Make, and uv with Python 3.13. The first build downloads the pinned native client and Python dependencies.
 
-Export `SKYDIVE_API_KEY` only if your endpoint requires authentication. If your key already has another variable name, [select it once](#configuration) in `local.mk`. Live and preview sessions never prompt for a key.
+Use a local or forwarded vLLM server running the [Skydive gateway](docs/sessions.md). Export `SKYDIVE_API_KEY` only if your endpoint requires authentication. If your key already has another variable name, [select it once](#configuration) in `local.mk`. Live and preview sessions never prompt for a key.
 
 ```sh
 make doctor
@@ -64,20 +64,16 @@ SKYDIVE_API_KEY_ENV = TOKENLINK_API_KEY
 
 Use only the variable name here. Keep the key itself in your environment. When using Python directly, pass `--api-key-env TOKENLINK_API_KEY` or export `SKYDIVE_API_KEY_ENV=TOKENLINK_API_KEY`. If the selected variable is unset or empty, the client omits the `Authorization` header. Servers that require credentials can reject the request.
 
-Set the following in your shell to override `local.mk` or to use the Python CLI directly. Use a vision-capable model with a streaming Responses API endpoint. The example values are placeholders.
+All inference goes through the [persistent vLLM gateway](docs/sessions.md). Set the served model and forwarded address in `local.mk` or export them in your shell. For example, to use the CLI directly in preview mode, run
 
 ```sh
-export SKYDIVE_BASE_URL='https://your-provider.example/v1'
-export SKYDIVE_MODEL='your-vision-model'
+export SKYDIVE_BASE_URL=http://127.0.0.1:8000/v1
+export SKYDIVE_MODEL=DeepSeek-V4.1-Flash-1214
 make setup
-.venv/bin/python -m agent --execute --task 'Open TextEdit and write a haiku in a new document.'
+.venv/bin/python -m agent --task 'Open TextEdit and write a haiku in a new document.'
 ```
 
-The endpoint can end in `/v1` or `/responses`. The client requires HTTPS outside loopback. The default Responses backend reuses an HTTPX client across visual turns, summaries, and follow-ups. It verifies TLS with the system trust store, ignores proxy settings, declines redirects, and sends `store: false`. The provider's retention policy still applies.
-
-For a forwarded DeepSeek server with the [persistent vLLM gateway](docs/sessions.md), run `SKYDIVE_BACKEND=session make live` or pass `--backend session`. This keeps action turns in one engine request and summarizes older events in the background. It requires a loopback endpoint and `--reasoning none`. The same server can still handle ordinary Responses requests.
-
-The client defaults to `reasoning.effort=none` on visual turns and memory summaries. The tested TokenLink `hy4-high-tps` deployment accepted `none` and rejected `adaptive` and `auto`. [DeepSeek's Responses API](https://api-docs.deepseek.com/api/create-response/) documents `none`, `low`, `high` and `max` for V4.1 Flash. Leave the default in place for that model. For an endpoint with native adaptive reasoning, set `SKYDIVE_REASONING=adaptive` or pass `--reasoning adaptive`. The client sends that setting directly.
+The client connects to `/v1/skydive` over WebSocket on loopback. You can also provide the full WebSocket URL. An existing base URL ending in `/v1/responses` resolves to the same gateway. A forwarded server receives your images on the remote machine. If the gateway is unavailable, the instruction stops.
 
 - Omit `--execute` for preview. Omit `--task` to wait for the first terminal prompt. A noninteractive invocation runs one instruction and needs `--task`.
 - Pass `--task-id ID` with a previously printed session ID to continue with its history and files. Enter a new prompt as usual. A restart preserves text memory and observes the current desktop.
@@ -95,19 +91,7 @@ When an interaction leaves the window largely unchanged, the client can also use
 
 The [action language](agent/actions.py) includes right clicks, dragging, relative movement and timed input. For example, `drag 2 310 400 to 2 310 200` drags within the keyboard window, `scroll 2 down` scrolls from its center and `hold shift+right 300` holds the chord for 300 ms. A key or button hold lasts at most five seconds. Cancellation releases held input. Both ends of a drag are checked before starting.
 
-Streamed text takes precedence. If the provider sends text only in a final event, the planner uses it once after successful completion. If a completed response is blank, the planner retries up to twice with a newer frame and refreshed app state. Each attempt counts toward the turn and time limits, including in preview. A refusal, an incomplete response or a transport failure ends the instruction without an automatic retry.
-
-### Local vLLM
-
-For an unauthenticated server forwarded to localhost, start a session with the following command. The environment changes apply only to this invocation. A forwarded server still receives your images on the remote machine.
-
-```sh
-env -u SKYDIVE_API_KEY -u SKYDIVE_API_KEY_ENV \
-  SKYDIVE_BASE_URL=http://localhost:8000/v1/responses \
-  SKYDIVE_MODEL=DeepSeek-V4.1-Flash-1214 SKYDIVE_REASONING=none make live
-```
-
-On loopback the CLI checks the adjacent `/models` endpoint once. If the configured model advertises `owned_by: vllm`, the startup line shows `vLLM action grammar`. The client disables tool calls and requests temperature zero. Only action requests use constrained decoding to enforce batch size and observation boundaries. The agent still validates arguments locally.
+The planner dispatches complete lines as they arrive and waits for a successful end event before using a final fragment. If a completed stream update is blank, it retries up to twice with a newer frame and refreshed app state. Each attempt counts toward the turn and time limits, including in preview. A transport failure ends the instruction without replaying commands.
 
 ## Writing and running code
 
@@ -117,7 +101,7 @@ Live commands run with the permissions of that shell. Terminal output is visible
 
 ## How the agent sees the desktop
 
-During an instruction, ScreenCaptureKit continuously streams the display to the local agent over a loopback WebSocket, at up to 30 fps. Consecutive byte-identical JPEGs reuse the decoded image, its normal view and the latest inspection. Each capture still has its own sequence number and timestamp. Each visual Responses request automatically includes the newest eligible frame. The model never has to request a screenshot. Only selected images go to the provider. New frames continue to arrive locally while the model generates a response.
+During an instruction, ScreenCaptureKit continuously streams the display to the local agent over a loopback WebSocket, at up to 30 fps. Consecutive byte-identical JPEGs reuse the decoded image, its normal view and the latest inspection. Each capture still has its own sequence number and timestamp. Each action turn samples the newest eligible frame. If a live image and its target and geometry are unchanged, the agent sends a short text marker for that slot. The model never has to request a screenshot. Only selected images go to the provider. New frames continue to arrive locally while the model generates a response.
 
 Each visual turn gets a fresh [desktop snapshot](native/DesktopObservation.swift) alongside the image. The agent's `keyboard_target` starts empty and can differ from the user's frontmost app. Visibility distinguishes visible, covered, hidden, on another display, no window on display and unknown.
 
@@ -141,7 +125,7 @@ After input, if the keyboard window stays the same, the client samples it until 
 
 By default the agent acts on the first observation. Pass `--plan` to request a short advisory plan from the same model before the first observation. Only the action stream can send desktop input.
 
-The model can optionally start a visual turn with a short `seen` statement to carry facts across screen changes. These reports share the task memory budget with action acknowledgments and any matching control names. The agent skips identical successive reports. Repeated notes and runs of the same acknowledged action are condensed in the prompt. The database retains each action and note.
+The model can optionally start a visual turn with a short `seen` statement to carry facts across screen changes. These reports share the task memory budget with action acknowledgments and any matching control names. The agent skips identical successive reports. The agent groups repeated notes and acknowledgments when rebuilding a context window. The database retains each action and note.
 
 The agent keeps up to four past views in memory for the current instruction. When a window changes substantially or the target switches, it saves the preceding normal window view, or the display if no window was available. The model sees the available turn numbers. `recall 5` adds the saved view from turn 5 to the next observation for comparison. Only current images accept commands. Historical JPEGs never enter SQLite.
 
@@ -154,18 +138,17 @@ The reviewer receives neither the proposed plan nor previous review feedback. It
 - [Vision](agent/vision.py) budgets images in tiles of 32 × 32 pixels. The display receives up to 768 tiles alone or 384 beside a keyboard window. The window receives up to 768 tiles when visible and 1,024 otherwise. An explicit inspection can use up to 2,048 tiles for one turn. Provider token counts can differ from these tile counts.
 - [Planner](agent/loop.py) parses complete [action lines](agent/actions.py) as they arrive. It checks the latest image before dispatch and waits for a native acknowledgment. App switches, clicks and focus changes end the action batch. The next turn uses a fresh observation before typing continues. A final fragment is usable only after successful response completion.
 - [Memory](agent/memory.py) pins the latest user goal. Virtual files, notes and paged history remain available across windows. The default text budget is 12,000 estimated tokens at three UTF-8 bytes each, excluding instructions, turn metadata, images and output.
-- [Responses](agent/responses.py) starts a fresh request at each observation. Goal and history precede images and changing observation data, allowing a provider to reuse matching prefixes. At 75% estimated text occupancy or 64 active events, the same model summarizes older events in a text-only call. Up to 16 recent events survive within a quarter of the budget.
 - [Persistent sessions](agent/persistent.py) append observations at action boundaries. The [gateway](gateway/skydive_gateway.py) keeps the request open inside vLLM. With two available slots, summarization can overlap actions starting at 80% of the model context. The next window receives a fresh observation and a compact text history. See [setup and measured results](docs/sessions.md).
 
-The [independent research notes](https://github.com/leezhuuuuu/skydive-research/blob/main/docs/02-architecture/model-and-inference.md) inspired the visual budgets and memory design. Both backends leave KV cache management to the server and update images between generations.
+The [independent research notes](https://github.com/leezhuuuuu/skydive-research/blob/main/docs/02-architecture/model-and-inference.md) inspired the visual budgets and memory design. The gateway leaves KV cache management to vLLM. Each plan, summary and completion review uses a separate stream so its output cannot dispatch desktop input.
 
 ## Tests and local state
 
 Each completed, empty or failed action turn in `.state/metrics.jsonl` records its status, text source, recognized event counts and available token usage. The `planning`, `summaries` and `review` entries cover extra calls. Diagnostics omit prompts, images, raw events and exception messages.
 
 - `capture` records display wait, window snapshot, settling and OCR times. Display capture and window capture completion use the same native session clock. `window_minus_display_ms` is positive when the window timestamp is later.
-- `prefix_bytes` measures the task text before images. Check `usage.input_tokens_details.cached_tokens` for actual cache reuse when the provider reports it.
-- `ttft_ms` measures time to usable text including network, queuing and any hidden reasoning. `stream_span_ms` measures the first through last text deltas. A bounded reader continues during input acknowledgments. Exact server timings appear as `server_prefill_ms` and `server_decode_ms` only when supplied as numeric durations in the HTTP `Server-Timing` header.
+- `prefix_bytes` measures the text history appended before images. `context_before` and `context_tokens` give the window occupancy before and after the turn. `images_sent` and `jpeg_bytes_sent` count the uploaded images.
+- `ttft_ms` includes network and queue time. `stream_span_ms` measures the first through last text deltas. A bounded reader continues during input acknowledgments. `render_ms` measures the gateway's input rendering time.
 - `actions` records each physical command's verb, start and elapsed time, including window validation, send and acknowledgment wait when applicable. These times can overlap model output.
 
 `make test` covers steering during a partial response, desktop observations, native command boundaries, interruption, compaction, and a 100-step memory test. `make pointer-test` exercises window visibility, Swift event routing, independent pointer movement and double Escape using synthetic windows and a recording backend. `make check` includes both suites, the [AppKit directory](tests/demo.py) and native dry-run commands using synthetic gray frames. These checks do not drive other apps or transmit desktop screenshots.

@@ -8,6 +8,10 @@ from unittest.mock import AsyncMock
 from agent.memory import Memory
 
 
+async def rotate(memory, summarize):
+    return memory.publish(*await memory.prepare_rollover(summarize))
+
+
 class MemoryTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -29,11 +33,9 @@ class MemoryTests(unittest.IsolatedAsyncioTestCase):
             prompts.append(text)
             return f"Processed batch {len(prompts)}"
 
-        self.assertFalse(await m.compact_if_needed(summarize))
-        self.assertEqual(prompts, [])
         for step in range(100):
             m.record("receipt", f"page {step:03}: completed and verified")
-            rolled = await m.compact_if_needed(summarize)
+            rolled = (step + 1) % 20 == 0 and await rotate(m, summarize)
             context = m.context()
             self.assertLessEqual(len(context.encode()), 512 * 3)
             self.assertIn(m.goal, context)
@@ -52,12 +54,13 @@ class MemoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("page 000:", context)
         self.assertEqual(len(m.history(3).splitlines()), 3)
         self.assertLess(m.history(3).index("page 097:"), m.history(3).index("page 099:"))
+        m_cursor = m.cursor()
         m.close()
         resumed = self.memory()
         self.assertEqual(resumed.context(), context)
         self.assertEqual(resumed.window_index, len(prompts))
         self.assertEqual(resumed.read("report/rows.csv"), "page,status")
-        self.assertFalse(await resumed.compact_if_needed(summarize))
+        self.assertEqual(resumed.cursor(), m_cursor)
         # Reopen with a larger recall budget to retrieve the raw first event.
         self.assertIn("page 000:", self.memory(budget=4096).history(101))
 
@@ -98,7 +101,7 @@ class MemoryTests(unittest.IsolatedAsyncioTestCase):
         for index in range(70):
             resumed.record("step", f"processed row {index}")
         summarize = AsyncMock(return_value="Earlier rows processed.")
-        self.assertTrue(await resumed.compact_if_needed(summarize))
+        self.assertTrue(await rotate(resumed, summarize))
         self.assertTrue(resumed.context().startswith("Goal: 改用 TextEdit。\n"))
         self.assertLessEqual(len(resumed.context().encode()), 512 * 3)
         history = resumed.history(3, before=4)
@@ -127,7 +130,7 @@ class MemoryTests(unittest.IsolatedAsyncioTestCase):
             self.memory(goal="Stop at row 64.")
             return "Now continue to row 65."
 
-        self.assertFalse(await m.compact_if_needed(summarize))
+        self.assertFalse(await rotate(m, summarize))
         self.assertEqual(m.window_index, 0)
         self.assertTrue(m.context().startswith("Goal: Stop at row 64.\n"))
         self.assertNotIn("continue to row 65", m.context())
@@ -152,10 +155,9 @@ class MemoryTests(unittest.IsolatedAsyncioTestCase):
         summarize = AsyncMock(return_value="Checkpoints 0 through 47")
         for index in range(63):
             m.record("ok", f"item #{index:02}")
-        self.assertFalse(await m.compact_if_needed(summarize))
         self.assertIn("item #00", m.context())
         m.record("ok", "item #63")
-        self.assertTrue(await m.compact_if_needed(summarize))
+        self.assertTrue(await rotate(m, summarize))
         prompt = summarize.await_args.args[0]
         for index in range(64):
             item = f"item #{index:02}"
@@ -173,7 +175,7 @@ class MemoryTests(unittest.IsolatedAsyncioTestCase):
             first.record("result", f"{index} first task succeeded" * 3)
             second.record("result", f"{index} confidential")
         summarize = AsyncMock(return_value="A only")
-        self.assertTrue(await first.compact_if_needed(summarize))
+        self.assertTrue(await rotate(first, summarize))
         self.assertNotIn("confidential", first.context())
         for call in summarize.await_args_list:
             self.assertNotIn("confidential", call.args[0])
@@ -189,7 +191,7 @@ class MemoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(m.read("big"), big)
         self.assertLessEqual(len(m.context().encode()), 768)
         summarize = AsyncMock(return_value=big)
-        self.assertTrue(await m.compact_if_needed(summarize))
+        self.assertTrue(await rotate(m, summarize))
         for call in summarize.await_args_list:
             self.assertLessEqual(len(call.args[0].encode()), 768)
         self.assertLessEqual(len(m.context().encode()), 768)
@@ -204,7 +206,7 @@ class MemoryTests(unittest.IsolatedAsyncioTestCase):
         for _ in range(64):
             memory.record("action", "Checked")
         with self.assertRaises(TypeError):
-            await memory.compact_if_needed(AsyncMock(side_effect=TypeError("bug")))
+            await rotate(memory, AsyncMock(side_effect=TypeError("bug")))
         self.assertEqual(memory.window_index, 0)
 
     async def test_failed_or_blank_summaries_keep_goal_and_recent_receipts(self):
@@ -215,12 +217,12 @@ class MemoryTests(unittest.IsolatedAsyncioTestCase):
             m = self.memory(name, recent=2)
             for i in range(20):
                 m.record("action", f"operation {i} " + "x" * 40)
-            self.assertTrue(await m.compact_if_needed(summarize))
+            self.assertTrue(await rotate(m, summarize))
             self.assertIn("Summary", m.context())
             self.assertIn(m.goal, m.context())
             self.assertIn("operation 19 ", m.context())
             self.assertNotIn("private exception", m.context())
-            self.assertFalse(await m.compact_if_needed(summarize))
+            self.assertEqual(m.window_index, 1)
 
     async def test_cancellation_and_events_during_inference(self):
         m = self.memory()
@@ -228,7 +230,7 @@ class MemoryTests(unittest.IsolatedAsyncioTestCase):
             m.record("receipt", f"row {i} " + "-" * 42)
         before = m.context()
         with self.assertRaises(asyncio.CancelledError):
-            await m.compact_if_needed(AsyncMock(side_effect=asyncio.CancelledError))
+            await rotate(m, AsyncMock(side_effect=asyncio.CancelledError))
         self.assertEqual(m.context(), before)
         self.assertEqual(m.window_index, 0)
 
@@ -237,6 +239,6 @@ class MemoryTests(unittest.IsolatedAsyncioTestCase):
             self.memory().record("receipt", "new receipt")
             return "progress"
 
-        self.assertTrue(await m.compact_if_needed(summarize))
+        self.assertTrue(await rotate(m, summarize))
         self.assertIn("new receipt", m.context())
         self.assertEqual(m.window_index, 1)

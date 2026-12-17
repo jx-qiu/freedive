@@ -6,7 +6,7 @@ text documents under .build. The runner never selects existing user documents.
 """
 import argparse
 import asyncio
-from contextlib import aclosing, closing, nullcontext
+from contextlib import closing, nullcontext
 import json
 import os
 from pathlib import Path
@@ -19,7 +19,6 @@ from agent.desktop import Desktop
 from agent.loop import Agent
 from agent.memory import Memory
 from agent.persistent import SessionModel
-from agent.responses import Responses
 from agent.vision import View
 from . import desk, file_tasks, studio, workspace
 from .workspace import TASKS, Workspace
@@ -42,9 +41,7 @@ def options(argv=None, *, headless=False):
         parser.add_argument("--execute", action="store_true", required=True, help="authorize live Safari and TextEdit input")
     parser.add_argument("--base-url", default=os.getenv("SKYDIVE_BASE_URL"))
     parser.add_argument("--model", default=os.getenv("SKYDIVE_MODEL"))
-    parser.add_argument("--backend", choices=("responses", "session"), default="responses")
     parser.add_argument("--api-key-env", default=os.getenv("SKYDIVE_API_KEY_ENV") or "SKYDIVE_API_KEY")
-    parser.add_argument("--reasoning", choices=("none", "adaptive"), default=os.getenv("SKYDIVE_REASONING") or "none")
     parser.add_argument("--turns", type=int, default=24)
     parser.add_argument("--seed", type=int, default=17, help="layout and data seed for generated tasks")
     parser.add_argument("--trace", action="store_true", help="show agent progress, actions and rejected attempts")
@@ -245,7 +242,7 @@ async def run_skydive(screen, model, name, prompt, args):
                       "model_stop" if str(error).startswith("Model requested") else type(error).__name__)
         if args.trace:
             for row in agent.metrics:
-                print(json.dumps({"backend": args.backend, "case": name, "metrics": row}), flush=True)
+                print(json.dumps({"case": name, "metrics": row}), flush=True)
         return status, len(agent.metrics), bool(answer), answer
 
 
@@ -327,16 +324,14 @@ async def run_cases(screen, model, args, *, browser_errors=(), runner=run_skydiv
 
 
 def inference_client(args):
-    client = SessionModel if args.backend == "session" else Responses
-    return client(args.base_url, args.model, os.getenv(args.api_key_env), reasoning=args.reasoning)
+    return SessionModel(args.base_url, args.model, os.getenv(args.api_key_env))
 
 
 async def main(args):
-    async with aclosing(inference_client(args)) as model:
-        await model.detect_vllm()
-        print("Live desktop evaluation. Sending desktop images to", model.url.hostname, flush=True)
-        async with Safari(execute=args.execute) as screen:
-            return await run_cases(screen, model, args)
+    model = inference_client(args)
+    print("Live desktop evaluation. Sending desktop images to", model.url.hostname, flush=True)
+    async with Safari(execute=args.execute) as screen:
+        return await run_cases(screen, model, args)
 
 
 if __name__ == "__main__":

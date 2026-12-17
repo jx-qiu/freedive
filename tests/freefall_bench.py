@@ -6,6 +6,7 @@ Playwright dependency. See docs/freefall.md for the tested configuration.
 import asyncio
 from contextlib import closing
 from io import BytesIO
+import os
 from urllib.parse import urlsplit
 
 from PIL import Image
@@ -165,7 +166,7 @@ def configuration(args):
     url = args.base_url.rstrip("/").removesuffix("/responses")
     if urlsplit(url).hostname not in {"localhost", "127.0.0.1", "::1"}:
         raise ValueError("This comparison uses a loopback vLLM endpoint")
-    cfg = Config(provider="vllm:" + args.model, decider="local", reasoning_effort=args.reasoning,
+    cfg = Config(provider="vllm:" + args.model, decider="local", reasoning_effort=os.getenv("SKYDIVE_REASONING") or "none",
                  max_turns=args.turns, max_seconds=args.timeout, dry_run=False)
     cfg.base_urls["vllm"] = url
     cfg.key_envs["vllm"] = [args.api_key_env]

@@ -63,16 +63,17 @@ The [native adapter](../tests/freefall_native.py) uses Freefall's stock Python p
 
 ## Reproduce
 
-On Apple silicon, follow [WebKit setup](benchmarks.md#optional-webkit-control) and start the forward to the vision-capable vLLM deployment. Use a clean upstream source directory separate from the patched Swift checkout. These commands use the repository's Python environment and its optional Playwright installation. Skip the clone and checkout if the pinned sources are already extracted at `.build/upstream/src`. Use the benchmark revision for the corrected answer handling.
+On Apple silicon, follow [WebKit setup](benchmarks.md#optional-webkit-control) and start the forward to the [vLLM gateway](sessions.md). Use a clean upstream source directory separate from the patched Swift checkout. These commands use the repository's Python environment and its optional Playwright installation. Skip the clone and checkout if the pinned sources are already extracted at `.build/upstream/src`. Use the benchmark revision for the corrected answer handling.
 
 ```sh
 rev=4ddb9ab5ba59b7576f63ae4d8a7423344bd25bee
 git clone --no-checkout https://github.com/walidboulanouar/freefall.git .build/upstream
 git -C .build/upstream checkout --detach "$rev"
+uv pip install --python .venv/bin/python httpx==0.29.0
 export PYTHONPATH="$PWD/.build/upstream/src:$PWD/.build/suite/pw:$PWD"
 export PLAYWRIGHT_BROWSERS_PATH="$PWD/.build/suite/browsers"
-export SKYDIVE_BASE_URL=http://127.0.0.1:8000/v1/responses
-export SKYDIVE_MODEL=DeepSeek-V4.1-Flash-1214 SKYDIVE_REASONING=none
+export SKYDIVE_BASE_URL=http://127.0.0.1:8000/v1
+export SKYDIVE_MODEL=DeepSeek-V4.1-Flash-1214
 unset SKYDIVE_API_KEY SKYDIVE_API_KEY_ENV FREEFALL_VLLM_BASE_URL
 .venv/bin/python -m unittest tests.test_freefall_bench
 for runner in freefall_bench headless; do

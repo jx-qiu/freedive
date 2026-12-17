@@ -1,13 +1,13 @@
 """Offline end-to-end exercise of the streaming planner against AppKit."""
 import asyncio
 import base64
-from contextlib import aclosing, closing
+from contextlib import closing
 import json
 from agent.actions import Command, native_line
 from agent.desktop import ROOT, _launch, _reap
 from agent.loop import Agent
 from agent.memory import Memory
-from agent.responses import Responses
+from agent.persistent import SessionModel
 from agent.vision import Frame, Screen
 from .demo_server import demo_server
 
@@ -72,12 +72,9 @@ class Fixture(Screen):
 
 
 async def main():
-    print("Offline · scripted Responses endpoint · only the test window")
-    async with (
-        demo_server() as url,
-        Fixture() as screen,
-        aclosing(Responses(url, "fixture-script", "local-only")) as model,
-    ):
+    print("Offline · scripted vLLM gateway · only the test window")
+    async with demo_server() as url, Fixture() as screen:
+        model = SessionModel(url, "fixture-script")
         with closing(Memory(":memory:", "demo", GOAL, budget=160)) as memory:
             async with asyncio.timeout(30):
                 await Agent(screen, model, memory).run()

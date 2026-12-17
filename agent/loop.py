@@ -1,12 +1,12 @@
-"""One desktop agent with per-turn Responses or a resumable vLLM context."""
+"""One desktop agent with a resumable vLLM context."""
 import asyncio
 from contextlib import aclosing, contextmanager
 import json
 from time import monotonic
 
-from .actions import MAX_ACTIONS, OUTPUT_RULES, PHYSICAL, SYSTEM, TURN_PATTERN, TextClick, parse
+from .actions import MAX_ACTIONS, OUTPUT_RULES, PHYSICAL, SYSTEM, TextClick, parse
 from .desktop import locate_text
-from .persistent import ActionSession, SessionModel, WindowFull
+from .persistent import ActionSession, WindowFull
 from .vision import Keyframes, View, action_views
 
 DEFAULT_TURNS = 1000
@@ -117,7 +117,7 @@ class Agent:
         self.screen = screen
         self.model = model
         self.memory = memory
-        self.session = ActionSession(model, memory, SUMMARY) if isinstance(model, SessionModel) else None
+        self.session = ActionSession(model, memory, SUMMARY)
         self.max_turns = max_turns
         self.plan = plan
         self.log = log
@@ -143,8 +143,7 @@ class Agent:
             for task in (plan, stop):
                 task.cancel()
             await asyncio.gather(plan, stop, return_exceptions=True)
-            if self.session:
-                await self.session.aclose()
+            await self.session.aclose()
 
     async def _plan(self):
         empty = 0
@@ -177,14 +176,14 @@ class Agent:
         self.memory.record("feedback", reason)
 
     @contextmanager
-    def _measure(self, records, source=None, **entry):
-        source = source or self.model
+    def _measure_turn(self, **entry):
+        source = self.session.window
         start = monotonic()
 
         def record(status):
             entry.update(status=status, elapsed_ms=round((monotonic() - start) * 1000),
-                         usage=source.usage, **getattr(source, "diagnostics", {}))
-            records.append(entry)
+                         usage=source.usage, **source.diagnostics)
+            self.metrics.append(entry)
 
         try:
             yield start, entry
@@ -203,24 +202,14 @@ class Agent:
         summaries = []
         planning = []
 
-        async def summarize(history):
-            with self._measure(summaries):
-                return "".join([s async for s in self.model.stream(SUMMARY, history, max_output_tokens=2048)])
-
-        if self.session:
-            changed = await self.session.boundary(summaries)
-        else:
-            changed = await self.memory.compact_if_needed(summarize)
-        if changed:
+        if await self.session.boundary(summaries):
             self.log(f"  Compacted history into window {self.memory.window_index}")
 
         if turn == 1 and self.plan:
             self.log("Planning")
-            with self._measure(planning):
-                stream = self.model.stream(PLAN, self.memory.context(), max_output_tokens=768)
-                plan = "".join([part async for part in stream]).strip()[:2048]
-                if plan:
-                    self.guidance = f"Proposed steps (adapt to observations):\n{plan}\n"
+            plan = await self.model.complete(PLAN, self.memory.context(), metrics=planning)
+            if plan:
+                self.guidance = f"Proposed steps (adapt to observations):\n{plan[:2048]}\n"
 
         requested = monotonic()
         prior_window = self.screen.keyboard_window if turn > 1 else None
@@ -266,8 +255,6 @@ class Agent:
         if self.last_input is not None:
             context += f"Last desktop input was {monotonic() - self.last_input:.1f} seconds ago.\n"
         earlier = past_labels(prior_window, window) if second and second.frame is window and not second.is_crop else ""
-        prefix = "" if self.session else self.memory.context() + "\n"
-        prefix_bytes = len(prefix.encode())
         age_ms = frame.age_ms
         timing = f"Frame age at request ~{age_ms} ms."
         capture = dict(self.screen.observation_metrics, display_encode_ms=frame.encoding_ms,
@@ -283,21 +270,17 @@ class Agent:
         self.log(f"Turn {turn} · frame {frame.seq} · {width}×{height} full screen · "
                  f"waited {wait_ms} ms · ~{age_ms} ms old")
 
-        with self._measure(self.metrics, source=self.session, turn=turn, frame=frame.seq, width=width, height=height,
-                           text_bytes=prefix_bytes + len(prompt.encode()), jpeg_bytes=sum(map(len, images)),
-                           prefix_bytes=prefix_bytes, capture=capture, actions=[],
+        with self._measure_turn(turn=turn, frame=frame.seq, width=width, height=height,
+                           jpeg_bytes=sum(map(len, images)),
+                           capture=capture, actions=[],
                            second_size=second.size if second else None, recalled_turn=recalled[0] if recalled else None,
                            images=len(images), frame_age_ms=age_ms, frame_wait_ms=wait_ms,
                            has_target=bool(desktop and desktop.get("keyboard_target")),
                            target_visibility=desktop.get("target_visibility") if desktop else None,
                            window=self.memory.window_index, first_action_ms=None,
                            planning=planning, summaries=summaries) as (start, metric):
-            if self.session:
-                identities = [(v.frame.window_id, v.box, v.size) for v in (view, second) if v]
-                stream = self.session.stream(SYSTEM, prompt, images, identities)
-            else:
-                stream = self.model.stream(SYSTEM, prompt, images, max_output_tokens=4096, pattern=TURN_PATTERN,
-                                           prefix=prefix)
+            identities = [(v.frame.window_id, v.box, v.size) for v in (view, second) if v]
+            stream = self.session.stream(SYSTEM, prompt, images, identities)
             async with aclosing(lines(stream)) as commands:
                 try:
                     done, count = await self._dispatch(commands, view, second, start, metric)
@@ -313,9 +296,6 @@ class Agent:
         tokens = f" · {usage['input_tokens']} input tokens" if "input_tokens" in usage else ""
         if "output_tokens" in usage:
             tokens += f" · {usage['output_tokens']} output tokens"
-        reasoning = usage.get("output_tokens_details", {}).get("reasoning_tokens")
-        if reasoning is not None:
-            tokens += f" ({reasoning} reasoning)"
         latency = f" · first action {first_action} ms" if first_action is not None else ""
         self.log(f"  {metric['elapsed_ms']} ms{latency}{tokens}")
         if done:
@@ -324,9 +304,8 @@ class Agent:
                 return None
             if not self.screen.dry_run:
                 self.log("Checking completion")
-                if self.session:
-                    # The review uses independent evidence and may need our slot.
-                    await self.session.release()
+                # Independent review needs its own context and may need our slot.
+                await self.session.window.aclose()
                 images = live_images
                 # The main display may change independently of a covered target.
                 # Recheck the whole window even if the last turn used a detail crop.
@@ -347,10 +326,8 @@ class Agent:
                 # Neither the plan nor the previous review is evidence.
                 evidence = f"{earlier}{context}{extra}Proposed completion: {done}"
                 metric["review"] = []
-                with self._measure(metric["review"], images=len(images), jpeg_bytes=sum(map(len, images))):
-                    stream = self.model.stream(REVIEW, evidence, images, max_output_tokens=256,
-                                               prefix=self.memory.context() + "\n")
-                    review = "".join([part async for part in stream]).strip()
+                review = await self.model.complete(REVIEW, evidence, images, prefix=self.memory.context() + "\n",
+                                                   metrics=metric["review"])
                 findings, _, verdict = review.rpartition("\n")
                 if not findings or verdict.strip() != "OK":
                     self.log("  Checking the outstanding requirements again")

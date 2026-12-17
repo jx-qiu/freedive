@@ -1,4 +1,2 @@
-httpx==0.29.0
 Pillow==13.0.0
-truststore==0.10.5
 websockets==17.4

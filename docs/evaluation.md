@@ -6,13 +6,13 @@ The [task definitions and scoring rules](../tests/workspace.py) run against a [l
 
 ## Reproduce
 
-Run from the project root with the forwarded vision model available. The following command sends real display and window images to the configured endpoint. A localhost forward may lead to a remote machine. Hide sensitive content first and leave the test window alone. The test can activate Safari for gestures.
+Run from the project root with the forwarded [vLLM gateway](sessions.md) available. The following command sends real display and window images to the configured endpoint. A localhost forward may lead to a remote machine. Hide sensitive content first and leave the test window alone. The test can activate Safari for gestures.
 
 ```sh
 make setup
 env -u SKYDIVE_API_KEY -u SKYDIVE_API_KEY_ENV \
-  SKYDIVE_BASE_URL=http://localhost:8000/v1/responses \
-  SKYDIVE_MODEL=DeepSeek-V4.1-Flash-1214 SKYDIVE_REASONING=none \
+  SKYDIVE_BASE_URL=http://localhost:8000/v1 \
+  SKYDIVE_MODEL=DeepSeek-V4.1-Flash-1214 \
   SKYDIVE_FOREGROUND=1 .venv/bin/python -m tests.live_workspace --execute --turns 24 --trace \
   focus complete filter sort reorder create details handoff triage copy compare adjust rollup
 ```

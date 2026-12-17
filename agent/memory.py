@@ -4,7 +4,7 @@ The prompt budget estimates three UTF-8 bytes per token. It applies to the
 memory block only, excluding model instructions, current images and output.
 """
 
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Iterator
 from itertools import groupby
 from pathlib import Path
 import sqlite3
@@ -234,43 +234,3 @@ class Memory:
                 UPDATE tasks SET summary=?, through=?, window_index=window_index+1
                 WHERE task=? AND window_index=? AND goal=?
             """, (summary, through, self.task_id, window, goal)).rowcount)
-
-    async def compact_if_needed(self, summarize: Callable[[str], Awaitable[str]]) -> bool:
-        """Roll over at 75% occupancy or after many small events.
-
-        Process a backlog in bounded batches. No SQLite transaction is open
-        during inference. New events stay beyond the checkpoint being saved.
-        """
-        changed = False
-        newest = self._db.execute("SELECT max(id) FROM events WHERE task=?", (self.task_id,)).fetchone()[0]
-        if newest is None:
-            return False
-        max_events = max(64, self._recent * 4)
-        max_bytes = self._limit * 3 // 4
-        while True:
-            window, through, summary, goal = self._state()
-            header = self._header(window, through, summary, goal)
-            size = _size(header)
-            batch = []
-            for event in self._events(through, newest, newest_first=False):
-                batch.append(event)
-                size += _size(event[1])
-                if len(batch) == 1 and self._recent:
-                    continue
-                if size >= max_bytes or len(batch) >= max_events:
-                    break
-            else:
-                return changed
-            # Reserve at most a quarter of the next window for the raw tail.
-            keep = self._limit // 4
-            for _ in range(min(self._recent, len(batch) - 1)):
-                keep -= _size(batch[-1][1])
-                if keep < 0:
-                    break
-                batch.pop()
-            end = batch[-1][0]
-            lines = "".join(line for _, line in batch)
-            result = await self._summarize(summarize, header, summary, lines)
-            if not self.publish(result, end, window, goal):
-                return changed
-            changed = True

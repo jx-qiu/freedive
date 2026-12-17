@@ -5,7 +5,6 @@ python -m tests.headless --trace --seed 17 [focus studio-pick ...].
 Only synthetic page pixels are sent to the configured vision model.
 """
 import asyncio
-from contextlib import aclosing
 from dataclasses import replace
 
 from agent.vision import Screen
@@ -107,10 +106,9 @@ async def run_webkit(model, args, runner=run_skydive):
 
 
 async def main(args):
-    async with aclosing(inference_client(args)) as model:
-        await model.detect_vllm()
-        print("Headless WebKit fixture images to", model.url.hostname, flush=True)
-        return await run_webkit(model, args)
+    model = inference_client(args)
+    print("Headless WebKit fixture images to", model.url.hostname, flush=True)
+    return await run_webkit(model, args)
 
 
 if __name__ == "__main__":

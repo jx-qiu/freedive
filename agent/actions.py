@@ -79,7 +79,7 @@ OUTPUT_RULES = ('Output command lines only. '
                 'If the goal is verified, return done "observed result". '
                 f'Otherwise group up to {MAX_ACTIONS} actions that need no intervening observation.')
 
-# Use the same syntax for local parsing and the vLLM grammar.
+# Validate action arguments before dispatch.
 _HOLD_MS = r'([1-9][0-9]{0,2}|[1-4][0-9]{3}|5000)'
 _WAIT_MS = r'([1-9][0-9]{0,2}|1[0-9]{3}|2000)'
 _HISTORY = r'([1-9]|[12][0-9]|30)( [1-9][0-9]{0,17})?'
@@ -105,21 +105,6 @@ _CMD_NAMES = '|'.join(re.escape(k) for k in _NAMED_KEYS.split() if k not in {"ta
 _CMD_KEY = rf'([a-pr-z0-9]|f([1-9]|1[0-2])|{_CMD_NAMES})'
 _PRESS = rf'(cmd|ctrl|option|shift|{_MODS}{_KEY}|cmd\+{_MODS}{_CMD_KEY})'
 _HELD_KEYS = rf'({_PRESS}|{_MODS}{_KEY}(\+{_KEY}){{1,2}}) {_HOLD_MS}'
-
-# A prefix can only contain actions that leave the observation usable.
-# Constrain generation at the same boundaries enforced by Command.ends_turn.
-_STRING = r'"([^"\\\x00-\x1f]|\\(["\\/bfnrt]|u[0-9a-fA-F]{4}))+"'
-_CONTINUE = (rf'(type|note) {_STRING}|(write|append) {_STRING} {_STRING}'
-             rf'|move [12] {_XY}|press ({"|".join(map(re.escape, _EDIT_KEYS))})')
-_IMAGE_FINAL = '|'.join(
-    f'{verb} {image} {args.replace("IMAGE", image)}'
-    for verb, args in _IMAGE_ARGS.items() if verb != "move"
-    for image in (("1", "2") if "IMAGE" in args else ("[12]",))
-)
-_FINAL = (rf'(open|read) {_STRING}|click [12] {_STRING}|press {_PRESS}|hold {_HELD_KEYS}|{_IMAGE_FINAL}'
-          rf'|wait {_WAIT_MS}|history {_HISTORY}|recall {_TURN}')
-BATCH_PATTERN = rf'(done|stop) {_STRING}|(({_CONTINUE})\n){{0,{MAX_ACTIONS - 1}}}({_CONTINUE}|{_FINAL})'
-TURN_PATTERN = rf'(seen {_STRING}\n)?({BATCH_PATTERN})'
 
 _SHORTCUT = re.compile(r"(?:(?:cmd|command|ctrl|shift|alt|option)\+){1,3}[a-z0-9]{1,12}", re.I)
 

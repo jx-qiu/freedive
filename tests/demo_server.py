@@ -1,11 +1,13 @@
-"""Scripted loopback Responses endpoint for the AppKit directory demo. No model."""
+"""Scripted loopback gateway for the AppKit directory demo. No model."""
 
 import asyncio
 import base64
 import io
 import json
 import secrets
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager
+
+from websockets.asyncio.server import serve
 
 from PIL import Image, ImageChops
 
@@ -18,21 +20,18 @@ class _Search:
         self.before = None
 
     def commands(self, request):
-        message, = request["input"]
-        images = [part for part in message["content"] if part["type"] == "input_image"]
-        prompt = "".join(part["text"] for part in message["content"] if part["type"] == "input_text")
-        if request["instructions"] == PLAN:
+        prompt = request["prefix"] + request["prompt"]
+        if request["system"] == PLAN:
             return ["Search the directory, then check the filtered results."]
-        if request["instructions"] == REVIEW:
+        if request["system"] == REVIEW:
             return ["The directory results changed after submission.", "OK"]
-        if not images:
+        if not request["images"]:
             return ["Query saved. Check the heading after submitting."]
 
-        part, = images
-        url = part["image_url"]
-        if part["type"] != "input_image" or not url.startswith("data:image/jpeg;base64,"):
-            raise ValueError("Expected an inline JPEG")
-        data = base64.b64decode(url.split(",", 1)[1], validate=True)
+        encoded, = request["images"]
+        if encoded is not None:
+            self.frame = base64.b64decode(encoded, validate=True)
+        data = self.frame
         with Image.open(io.BytesIO(data), formats=["JPEG"]) as image:
             w, h = image.size
             if not (1 <= w <= 4096 and 1 <= h <= 4096):
@@ -65,52 +64,29 @@ class _Search:
         return ['done "Results for Jev"']
 
 
-async def _stream(writer, commands):
-    writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n")
-
-    async def emit(kind, **fields):
-        data = json.dumps({"type": kind, **fields})
-        writer.write(f"event: {kind}\ndata: {data}\n\n".encode())
-        await writer.drain()
-
-    for i, line in enumerate(commands):
-        if i:
-            await asyncio.sleep(0.15)
-        cut = len(line) // 2
-        await emit("response.output_text.delta", delta=line[:cut])
-        await asyncio.sleep(0.05)
-        await emit("response.output_text.delta", delta=line[cut:] + "\n")
-    await asyncio.sleep(0.25)
-    await emit("response.completed", response={"status": "completed", "usage": {}})
-
-
 @asynccontextmanager
 async def demo_server():
-    """Serve one scripted search on a private, ephemeral loopback URL."""
+    """Use a small synthetic context to exercise a rollover mid-search."""
     path = f"/{secrets.token_hex(16)}/v1"
     search = _Search()
 
-    async def serve(reader, writer):
-        try:
-            async with asyncio.timeout(10):
-                headers = (await reader.readuntil(b"\r\n\r\n")).decode("latin1").splitlines()
-                if headers[0] != f"POST {path}/responses HTTP/1.1":
-                    writer.write(b"HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n")
-                    return
-                size = next(int(s.split(":", 1)[1]) for s in headers if s.lower().startswith("content-length:"))
-                if not 0 < size <= 8 * 1024 * 1024:
-                    raise ValueError("Invalid body size")
-                commands = search.commands(json.loads(await reader.readexactly(size)))
-        except (ValueError, KeyError, IndexError, TypeError, StopIteration, OSError, EOFError, asyncio.LimitOverrunError):
-            writer.write(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\nInvalid fixture request")
-        else:
-            with suppress(ConnectionError):
-                await _stream(writer, commands)
-        finally:
-            writer.close()
-            with suppress(ConnectionError):
-                await writer.wait_closed()
+    async def handler(socket):
+        if socket.request.path != path + "/skydive":
+            await socket.close(code=1008)
+            return
+        await socket.send(json.dumps(dict(type="ready", version=1, limit=100, slots=1)))
+        used = 0
+        async for message in socket:
+            commands = search.commands(json.loads(message))
+            for line in commands:
+                cut = len(line) // 2
+                for part in (line[:cut], line[cut:] + "\n"):
+                    await socket.send(json.dumps(dict(type="delta", text=part)))
+                    await asyncio.sleep(.05)
+            used += 44
+            await socket.send(json.dumps(dict(type="end", context_tokens=used, input_tokens=40,
+                                              output_tokens=5, render_ms=0)))
 
-    async with await asyncio.start_server(serve, "127.0.0.1", 0) as server:
+    async with serve(handler, "127.0.0.1", 0, max_size=8 << 20) as server:
         port = server.sockets[0].getsockname()[1]
-        yield f"http://127.0.0.1:{port}{path}"
+        yield f"ws://127.0.0.1:{port}{path}/skydive"

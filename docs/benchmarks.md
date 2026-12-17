@@ -24,13 +24,13 @@ The design borrows separate dimensions from broader evaluations. [ScreenSpot-Pro
 
 ## Reproduce
 
-Use a clean macOS desktop or a dedicated account. The [runner](../tests/live_workspace.py) opens real Safari and TextEdit windows and sends display and window images to the chosen model. A loopback URL can be a forward to another machine. Hide sensitive information first. Foreground mode may take keyboard focus. Leave the desktop alone during a run.
+Start the [vLLM gateway](sessions.md) first. Use a clean macOS desktop or a dedicated account. The [runner](../tests/live_workspace.py) opens real Safari and TextEdit windows and sends display and window images to the chosen model. A loopback URL can be a forward to another machine. Hide sensitive information first. Foreground mode may take keyboard focus. Leave the desktop alone during a run.
 
 ```sh
 make setup
 env -u SKYDIVE_API_KEY -u SKYDIVE_API_KEY_ENV \
-  SKYDIVE_BASE_URL=http://localhost:8000/v1/responses \
-  SKYDIVE_MODEL=DeepSeek-V4.1-Flash-1214 SKYDIVE_REASONING=none \
+  SKYDIVE_BASE_URL=http://localhost:8000/v1 \
+  SKYDIVE_MODEL=DeepSeek-V4.1-Flash-1214 \
   SKYDIVE_FOREGROUND=1 .venv/bin/python -m tests.live_workspace \
   --execute --turns 24 --timeout 120 --seed 17
 ```
@@ -55,24 +55,15 @@ uv pip install --target .build/suite/pw playwright==1.66.0
 export PYTHONPATH="$PWD/.build/suite/pw:$PWD"
 export PLAYWRIGHT_BROWSERS_PATH="$PWD/.build/suite/browsers"
 .venv/bin/python -m playwright install webkit
-export SKYDIVE_BASE_URL=http://localhost:8000/v1/responses
+export SKYDIVE_BASE_URL=http://localhost:8000/v1
 export SKYDIVE_MODEL=DeepSeek-V4.1-Flash-1214
 env -u SKYDIVE_API_KEY -u SKYDIVE_API_KEY_ENV \
-  .venv/bin/python -m tests.headless --seed 17 --turns 24 --timeout 120 --reasoning none
+  .venv/bin/python -m tests.headless --seed 17 --turns 24 --timeout 120
 ```
 
 Only the 24 web cases run. Each gets a fresh WebKit context restricted to its fixture on loopback. There is no desktop capture. Both images show the same 1280 × 800 page at the agent's usual two resolutions. There are no Accessibility labels or HTML hints. A model-requested text click can still use local OCR. Either image can receive pointer commands. Keyboard input goes to WebKit, with text inserted directly. The adapter waits 80 ms before sampling. These differences rule out directly comparing headless scores with native scores or isolating the effect of Accessibility alone.
 
-Use a separate checkout of the agent code for the earlier policy while retaining the same harness. For the measured baseline the Python files came from `bb19f05`. To reproduce with the current harness after the previous commands, run the following from the repository root.
-
-```sh
-baseline=$(mktemp -d "$PWD/.build/benchmark.XXXXXXXX")
-git archive bb19f05 agent | tar -x -C "$baseline"
-mkdir "$baseline/.build"
-ln -s "$PWD/.build/text-point" "$baseline/.build/text-point"
-env -u SKYDIVE_API_KEY -u SKYDIVE_API_KEY_ENV PYTHONPATH="$baseline:$PYTHONPATH" \
-  .venv/bin/python -P -m tests.headless --seed 17 --turns 24 --timeout 120 --reasoning none
-```
+For the historical comparison below, the earlier agent was `bb19f05`. The last runner that accepts the Responses backend is in `6b6528e`. Use a matching historical runner and dependencies to reproduce earlier measurements.
 
 ## Scoring
 

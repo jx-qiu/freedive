@@ -10,6 +10,7 @@ from PIL import Image
 
 from agent.loop import Agent, PLAN, REVIEW, SUMMARY, SYSTEM, past_labels
 from agent.memory import Memory
+from agent.persistent import SessionModel
 from agent.vision import Frame, Screen
 
 
@@ -22,10 +23,21 @@ def jpeg(color="white", patch=None):
     return buf.getvalue()
 
 
-class Model:
+class Model(SessionModel):
     """A script entry can also change the screen or raise a transport error."""
 
     usage = {}
+    diagnostics = {}
+    used = 0
+    limit = 100
+    slots = 1
+    watermark = .8
+
+    def window(self):
+        return self
+
+    async def aclose(self):
+        self.used = 0
 
     def __init__(self, *turns, plan="", reviews=()):
         self.turns = iter(turns)
@@ -35,10 +47,10 @@ class Model:
         self.requests = []
         self.closed = 0
 
-    async def stream(self, system, prompt, images=(), *, max_output_tokens, pattern=None, prefix=""):
+    async def stream(self, system, prompt, images=(), *, prefix, identities=()):
         prompt = prefix + prompt
         if system in (PLAN, REVIEW):
-            self.checks.append((system, prompt, images, pattern))
+            self.checks.append((system, prompt, images))
             yield self.plan if system == PLAN else next(self.reviews, "The result is visible.\nOK")
             return
         self.requests.append((system, prompt, images))
@@ -116,7 +128,7 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_changing_goal_and_app_only_changes_the_supplied_data(self):
         # Hold observations and model replies fixed. Compare the actual planning,
-        # action and review requests, including grammar and image selection.
+        # action and review requests, including image selection.
         async def requests(goal, app):
             self.screen.keyboard_window = Frame.decode(1, jpeg(), window_id=27)
             self.screen.observe = AsyncMock(return_value=(self.screen.current, {"keyboard_target": app}))
@@ -198,9 +210,8 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(f"Goal: {self.memory.goal}", model.checks[0][1])
         self.assertIn("previous request: Review the list.", model.checks[0][1])
         self.assertEqual(model.checks[0][2], ())
-        for _, prompt, images, pattern in model.checks[1:]:
+        for _, prompt, images in model.checks[1:]:
             self.assertNotIn(proposal, prompt)
-            self.assertIsNone(pattern)
             self.assertEqual(len(images), 1)
         self.assertIn("acked: click 1 40 20", model.checks[-1][1])
         self.assertNotIn("reported: Selected", self.memory.history(10))
@@ -388,7 +399,7 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         self.screen.observe = observe
         model = Model(['done "Saved"\n', lambda: self.screen.push(2, jpeg("black"))])
         self.assertEqual(await self.agent(model).run(), "Saved")
-        _, prompt, images, _ = model.checks[-1]
+        _, prompt, images = model.checks[-1]
         self.assertEqual(images[1], new.source)
         self.assertIn('TextField focused "Title"', prompt)
         self.assertIn("160 100 ScrollArea at bottom", prompt)
@@ -425,7 +436,7 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
                 agent = self.agent(model)
                 await agent.run()
                 self.assertEqual(len(model.requests[1][2]), 2)
-                _, prompt, images, _ = model.checks[-1]
+                _, prompt, images = model.checks[-1]
                 self.assertEqual(images[1:], (last.source, first.source))
                 self.assertIn("Image 3: earlier view of the same window. Image 2 is current.", prompt)
                 self.assertEqual(agent.metrics[-1]["review"][0]["images"], 3)
@@ -434,7 +445,7 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
             windows = iter([first, target, target])
             model = Model(["scroll 2 down"], ['done "Read"'])
             await self.agent(model).run()
-            _, prompt, images, _ = model.checks[-1]
+            _, prompt, images = model.checks[-1]
             self.assertEqual(images[1:], (target.source,))
             self.assertNotIn("Image 3", prompt)
 
@@ -540,12 +551,12 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(image.getpixel((0, 0)), (0, 0, 0))
 
     async def test_continue_after_compaction_with_notes_file_and_summary(self):
-        # The first action turn adds three events, triggering the 64-event
-        # checkpoint before the second action turn.
+        # Simulate a gateway reaching the watermark after one action batch.
         for i in range(61):
             self.memory.record("receipt", f"Checked row {i}")
         model = Model(
-            ['note "Only blue entries"\nwrite "rows" "blue"\n', 'append "rows" "-42"'],
+            ['note "Only blue entries"\nwrite "rows" "blue"\n', 'append "rows" "-42"',
+             lambda: setattr(model, "used", 85)],
             ["Rows 0 to 60 ", "checked."],
             ['read "rows"'],
             ['done "Reviewed blue-42"'],

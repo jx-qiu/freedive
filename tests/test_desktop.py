@@ -84,8 +84,7 @@ async def connected(execute=False):
             yield screen, ws, await screen.latest(timeout=2)
 
 
-class Planner:
-    usage = {}
+class Planner(Model):
 
     def __init__(self, block=False):
         self.block = block
