@@ -45,7 +45,6 @@ class VirtualDesktop(Screen):
         self.waiting_for_unlock.set()
         await self.unlock.wait()
         self.current = self.keyboard_window = None
-        self.ack_seq = -1
         self.locked.clear()
         self.push(1, jpeg("blue"))
 
@@ -141,7 +140,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.latest_image, jpeg("blue"))
         self.assertIn("Goal: Check the result", prompt)
         self.assertIn("Turn 2/3", prompt)
-        self.assertIn("acked: click 1 20 30", prompt)
+        self.assertIn("sent: click 1 20 30", prompt)
         self.assertNotIn("unfinished", prompt)
         tokens.put_nowait("done Verified")
         tokens.put_nowait(None)
@@ -163,7 +162,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         screen.unlock.set()
         prompt, _, _ = await self.request()
         self.assertIn("Turn 2/2", prompt)
-        self.assertIn("acked: type draft", prompt)
+        self.assertIn("sent: type draft", prompt)
         self.assertEqual(screen.actions, ["type draft"])
         self.enter("/quit")
         await asyncio.wait_for(self.task, 2)
@@ -206,8 +205,8 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         tokens.put_nowait("open TextEdit\npress enter\n")
         tokens.put_nowait(None)
         third, tokens, _ = await self.request()
-        self.assertIn("acked: open TextEdit", third)
-        self.assertEqual(self.desktops[1].actions, ["open TextEdit"])
+        self.assertIn("sent: open TextEdit", third)
+        self.assertEqual(self.desktops[1].actions, ["open TextEdit", "press enter"])
         tokens.put_nowait("done TextEdit ready")
         tokens.put_nowait(None)
         await asyncio.wait_for(self.desktops[1].closed.wait(), 2)

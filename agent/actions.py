@@ -6,7 +6,7 @@ import re
 from .vision import View
 
 MAX_ACTIONS = 6
-_EDIT_KEYS = ("cmd+a", "cmd+c", "cmd+v", "cmd+z", "backspace", "left", "right", "up", "down")
+_BUTTONS = {"mouse1": "left", "mouse2": "right", "mouse3": "middle"}
 _NAMED_KEYS = ("enter tab space escape backspace forwarddelete left right up down "
                "home end pageup pagedown minus equal comma period slash backslash semicolon quote backtick [ ]")
 _NO_CMD = ("q", "tab", "space", "escape", "backtick")
@@ -23,8 +23,9 @@ instruction prompt. Check the destination before typing.
 Return 1 to {MAX_ACTIONS} commands, one per line. Use bare arguments.
 TEXT is the literal rest of the line. Quotes and backslashes are literal.
 Optionally start with seen FACT to retain evidence. Omit secrets.
-Batch predictable actions on the same target. End the batch whenever you
-need to see the result. You get a fresh observation after each batch.
+Send predictable actions together. End your output to see the latest frame.
+Inputs run in order while you observe and decide. Frames can predate inputs.
+Check results visually before repeating an action or claiming success.
 
 Actions
 open APP NAME
@@ -34,8 +35,10 @@ right N X Y
 drag N X Y to N X2 Y2
 hold N X Y left|right MS
 move N X Y
-delta N X Y DX DY
-scroll N DIRECTION [X Y DISTANCE]
+delta DX DY
+scroll DX DY
+down KEY
+up KEY
 type TEXT
 press KEY
 hold KEY MS
@@ -50,8 +53,8 @@ history COUNT [BEFORE_ID]
 done RESULT
 stop BLOCKER
 
-Actions labeled acked have already been dispatched. open launches or selects
-an app for background input. Clicks also set keyboard_target. This app
+open launches or selects an app for background input.
+Clicks also set keyboard_target. This app
 receives type and press even if covered or different from frontmost_app.
 type inserts one printable line after the first space. Use press enter for Return.
 Write keys without quotes, e.g. press shift+left or hold space 300.
@@ -60,13 +63,18 @@ Join modifiers and key with + in order cmd ctrl option shift KEY.
 Do not combine cmd with any of {" ".join(_NO_CMD)}.
 hold sustains keys or a mouse button for 1 to 5000 ms then releases.
 Without cmd, hold can combine up to three keys.
-Only move, type, note, write, append and these presses can precede another command:
-{" ".join(_EDIT_KEYS)}
+down and up press and release a single key or mouse1 (left), mouse2 (right),
+mouse3 (middle). Multiple keys and one button can stay down across turns.
+Release before changing apps. Move first to set the agent cursor.
+Move with a button down to drag. cursor is the last requested position N X Y.
+held lists inputs currently down. pending counts unfinished commands.
+sent records attempts. On input_errors the client drops dependent actions
+and releases held inputs. Check the current state before continuing.
 N is a bare integer selecting a current image, either 1 or 2. Each image has its own pixel
 coordinates measured from its top left. Choose points in the selected image.
-Repeat the same image number at both ends of a drag. delta sends relative movement from X Y.
-Scroll up, down, left or right at image center, or supply X Y and a positive distance.
-Positive DX is right and positive DY is down.
+Repeat the same image number at both ends of a drag.
+delta moves relative to the cursor. scroll turns the wheel there.
+Positive DX is right and positive DY is down. Use zero for the other axis.
 Observations can lag. Use wait for a pending change (1 to 2000 ms). Use inspect for detail.
 Use recall to compare a listed past view on the next turn. Past views are read-only.
 write, append and read use one-word virtual file names in task memory.
@@ -91,12 +99,9 @@ _IMAGE_ARGS = {
     "move": _XY, "click": _XY, "double": _XY, "right": _XY,
     "hold": rf'{_XY} (left|right) {_HOLD_MS}',
     "drag": rf'{_XY} to IMAGE {_XY}', "inspect": rf'{_XY} {_XY}',
-    "scroll": rf'(up|down|left|right)( {_XY} [1-9][0-9]{{0,3}})?',
-    "delta": rf'{_XY} {_DELTA} {_DELTA}',
 }
-_POINTER = _IMAGE_ARGS.keys() - {"inspect"}
-PHYSICAL = _POINTER | {"open", "type", "press"}
-_END_TURN = (_POINTER - {"move"}) | {"open", "done", "stop", "wait", "inspect", "history", "read", "recall"}
+_POINTER = (_IMAGE_ARGS.keys() - {"inspect"}) | {"scroll", "delta"}
+PHYSICAL = _POINTER | {"open", "type", "press", "down", "up"}
 
 _MODS = r'(ctrl\+)?(option\+)?(shift\+)?'
 _NAMES = '|'.join(map(re.escape, _NAMED_KEYS.split()))
@@ -129,20 +134,36 @@ class Command:
 
     @property
     def point(self):
-        return self.args[:2] if self.verb in _POINTER else None
+        if self.verb in _POINTER or (self.verb == "down" and len(self.args) == 3):
+            return self.args[:2]
+        return None
 
     @property
     def destination(self):
         return self.args[2:] if self.verb == "drag" else None
 
-    @property
-    def ends_turn(self) -> bool:
-        return self.verb in _END_TURN or (
-            self.verb == "press" and (len(self.args) > 1 or self.args[0] not in _EDIT_KEYS)
-        )
+
+@dataclass(frozen=True)
+class Cursor:
+    """Requested pointer in the native grid, independent of view scaling and crops."""
+    window_id: int | None
+    size: tuple[int, int]
+    point: tuple[int, int]
+
+    def locate(self, first, second):
+        x, y = self.point
+        for index, view in ((2, second), (1, first)):
+            if not view or view.frame.window_id != self.window_id or view.frame.pixels.size != self.size:
+                continue
+            l, t, r, b = view.box
+            if l <= x < r and t <= y < b:
+                # Project pixel centers, matching View.point for fractional scales.
+                w, h = view.size
+                return index, view, int((x - l + .5) * w / (r - l)), int((y - t + .5) * h / (b - t))
+        return None
 
 
-def parse(line: str, view: View, second: View | None = None) -> Command:
+def parse(line: str, view: View, second: View | None = None, cursor: Cursor | None = None) -> Command:
     if not line or len(line) > 4096 or not line.isprintable():
         raise ValueError("Invalid command line")
     verb, _, rest = line.partition(" ")
@@ -157,6 +178,30 @@ def parse(line: str, view: View, second: View | None = None) -> Command:
         return Command(verb, (name, text), line)
     rest = rest.strip()
     window_id = None
+    if verb == "up" or (verb == "down" and rest not in _BUTTONS):
+        key = rest if rest in _BUTTONS else _chord(rest, held=False)
+        if "+" in key:
+            raise ValueError("Use one key per down or up")
+        return Command(verb, (key,), f"{verb} {key}")
+    if verb in {"delta", "scroll", "down"}:
+        location = cursor and cursor.locate(view, second)
+        if not location:
+            raise ValueError("Set the cursor with move N X Y first")
+        _, target, _, _ = location
+        x, y = cursor.point
+        if verb == "down":
+            return Command(verb, (x, y, _BUTTONS[rest]), line, cursor.window_id)
+        if not re.fullmatch(rf"{_DELTA} {_DELTA}", rest):
+            raise ValueError(f"Use {verb} DX DY")
+        dx, dy = map(int, rest.split())
+        if verb == "delta":
+            l, t, r, b = target.box
+            dx, dy = round(dx * (r - l) / target.size[0]), round(dy * (b - t) / target.size[1])
+            if max(abs(dx), abs(dy)) > 4096:
+                raise ValueError("Relative movement exceeds 4096 source pixels")
+            x = min(max(x + dx, 0), cursor.size[0] - 1)
+            y = min(max(y + dy, 0), cursor.size[1] - 1)
+        return Command(verb, (x, y, dx, dy), line, cursor.window_id)
     if verb == "press":
         key = _chord(rest, held=False)
         return Command("press", (key,), f"press {key}")
@@ -175,12 +220,6 @@ def parse(line: str, view: View, second: View | None = None) -> Command:
         window_id = view.frame.window_id
         if not re.fullmatch(_IMAGE_ARGS[verb].replace("IMAGE", image), rest):
             raise ValueError(f"Invalid arguments for {verb}")
-        if verb == "scroll":
-            direction, *point = rest.split()
-            dx, dy = {"up": (0, -1), "down": (0, 1), "left": (-1, 0), "right": (1, 0)}[direction]
-            w, h = view.size
-            x, y, distance = map(int, point) if point else (w // 2, h // 2, (w if dx else h) * 2 // 3)
-            return Command(verb, (*view.point(x, y), dx * distance, dy * distance), line, window_id)
         x, y, *tail = rest.split()
         if verb == "inspect":
             args = view.crop(int(x), int(y), *map(int, tail))
@@ -190,14 +229,6 @@ def parse(line: str, view: View, second: View | None = None) -> Command:
                 args += view.point(*map(int, tail[2:]))
             elif verb == "hold":
                 args += (tail[0], int(tail[1]))
-            elif verb == "delta":
-                # Relative motion scales like a point, without the crop offset.
-                l, t, r, b = view.box
-                dx, dy = map(int, tail)
-                motion = round(dx * (r - l) / view.size[0]), round(dy * (b - t) / view.size[1])
-                if max(map(abs, motion)) > 4096:
-                    raise ValueError("Relative movement exceeds 4096 source pixels")
-                args += motion
     elif verb == "wait":
         if not re.fullmatch(_WAIT_MS, rest):
             raise ValueError("Wait must be 1 to 2000 ms")
@@ -233,7 +264,7 @@ def native_line(action: Command, sx: float = 1, sy: float = 1) -> str:
         x, y, *tail = action.args
         if verb == "right":
             verb, tail = "click", ["right"]
-        elif verb == "hold":
+        elif verb in {"hold", "down"}:
             verb = "hold mouse"
         elif verb == "drag":
             tail = [int(tail[0] * sx), int(tail[1] * sy)]
@@ -241,6 +272,10 @@ def native_line(action: Command, sx: float = 1, sy: float = 1) -> str:
             tail = [round(tail[0] * sx), round(tail[1] * sy)]
         prefix = f"window {action.window_id} " if action.window_id is not None else ""
         return prefix + " ".join(map(str, (verb, int(x * sx), int(y * sy), *tail)))
+    if action.verb in {"down", "up"}:
+        key, = action.args
+        name = "mouse " + _BUTTONS[key] if key in _BUTTONS else key
+        return ("hold " if action.verb == "down" else "release ") + name
     if action.verb in {"open", "type"}:
         return action.verb + " " + action.args[0]
     if action.verb == "press":

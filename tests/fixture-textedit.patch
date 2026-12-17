@@ -1,6 +1,6 @@
 --- a/.build/freefall/app/Sources/FreefallClient/Executor.swift
 +++ b/.build/freefall/app/Sources/FreefallClient/Executor.swift
-@@ -771,2 +771,14 @@
+@@ -820,2 +820,14 @@
          if mode == .guide { return fail(Self.guideRefusal) }
 +        // Fixture only. LaunchServices can select an unrelated TextEdit instance.
 +        if name.hasPrefix("TextEdit#") {

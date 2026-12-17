@@ -73,7 +73,7 @@ class SessionModel:
 
 
 async def _read_ahead(stream):
-    """Time model output independently of short waits for desktop acknowledgments."""
+    """Time model output independently of input dispatch."""
     pending = asyncio.Queue(maxsize=64)
 
     async def receive():
@@ -175,7 +175,7 @@ class InferenceWindow:
 
 
 class ActionSession:
-    """Append receipts to a live window and publish summaries between batches."""
+    """Append new observations to a live window and publish summaries between batches."""
 
     def __init__(self, model, memory, summary_rules):
         self.model = model
@@ -187,7 +187,7 @@ class ActionSession:
 
     def stream(self, system, prompt, images, identities):
         prefix = self.memory.since(self.cursor) if self.window.used else self.memory.context()
-        # Commands can be acknowledged before the model finishes generating.
+        # Commands can be dispatched before the model finishes generating.
         self.cursor = self.memory.cursor()
         return self.window.stream(system, prompt, images, prefix=prefix, identities=identities)
 

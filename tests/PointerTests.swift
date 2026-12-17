@@ -14,34 +14,26 @@ import Testing
         #expect(CommandParser.parseInput("press enter")?.command == .press(keys: ["return"]))
     }
 
-    @Test func windowSlotUsesFreshestPixelsAndIgnoresLateCallbacks() {
+    @Test func windowSlotReturnsLatestFrameWithoutWaitingForRedraw() {
         let frames = WindowSamples()
-        func push(_ time: Double, _ value: UInt8) {
-            frames.publish(WindowSample(jpeg: Data([value]), captured: time, source: "stream"))
+        func push(_ time: Double) {
+            frames.publish(WindowSample(jpeg: Data([1]), captured: time, source: "stream"))
         }
         var received = [Double]()
-        func read(_ after: Double?, _ now: Double) {
-            frames.read(after: after, now: now) { received.append($0?.captured ?? -1) }
+        func read(_ now: Double) {
+            frames.read(now: now) { received.append($0?.captured ?? -1) }
         }
-        push(0.98, 1)
-        push(1.0, 2)
-        push(0.99, 1)
-        read(nil, 1.01)
-        #expect(received == [1.0])
-        read(1.01, 1.02)
-        push(1.01, 3)   // exactly at the posting barrier
-        push(1.03, 2)   // the app hasn't repainted yet
-        #expect(received == [1.0])
-        push(1.04, 3)
-        #expect(received == [1.0, 1.04])
-        read(1.05, 1.06)
-        push(1.12, 3)   // a real unchanged frame after the grace period
-        #expect(received.last == 1.12)
-        read(nil, 2.0)  // an old sample cannot satisfy a revalidation
+        push(1.0)
+        push(0.99)
+        read(1.01)
+        read(1.02)
+        #expect(received == [1.0, 1.0])
+        read(1.12)  // stale source
+        push(1.11)
+        #expect(received == [1.0, 1.0, 1.11])
+        read(1.30)
         frames.expire()
-        frames.expire()
-        push(2.02, 4)
-        #expect(received == [1.0, 1.04, 1.12, -1])
+        #expect(received.last == -1)
     }
 
     @Test func applicationNamesNeverResolveToFolderAliases() {
@@ -281,6 +273,50 @@ import Testing
         }
     }
 
+    @Test func persistentInputsSurviveMovesTapsAndIndependentReleases() throws {
+        let poster = RecordingPoster()
+        let executor = FreefallClient.Executor(mode: .background, poster: poster)
+        executor.preferAX = false
+        executor.windowPID = { _ in 900001 }
+        let display = DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 300, heightPt: 100, scale: 1)
+        let mapping = Mapping(shotW: 300, shotH: 100, display: display)
+        func send(_ line: String) throws {
+            let cmd = try #require(CommandParser.parseInput(line)?.command)
+            #expect(executor.execute(cmd, mapping: mapping).ok)
+        }
+        try send("click 20 20")
+        try send("hold shift")
+        try send("hold w")
+        try send("hold mouse 20 20 left")
+        #expect(executor.held.keys == ["shift", "w"])
+        #expect(executor.held.button == .left)
+        poster.clear()
+        try send("move 23 24")
+        try send("delta 30 24 7 0")
+        try send("release mouse right")
+        #expect(executor.held.button == .left)
+        try send("press shift+a")
+        #expect(executor.held.keys == ["shift", "w"])
+        try send("release mouse left")
+        #expect(executor.held.button == nil)
+        #expect(poster.log.map(\.0.kind) == [.mouseDrag, .mouseDrag, .keyDown, .keyUp, .mouseUp])
+        #expect(poster.log.allSatisfy { $0.0.flags == Keys.flags(for: ["shift"]) })
+        #expect(poster.log[1].0.dx == 7)
+        try send("release w")
+        try send("release shift")
+        #expect(executor.held.isEmpty)
+        #expect(poster.log.allSatisfy { $0.1 == .process(900001) })
+
+        try send("hold cmd")
+        #expect(!executor.execute(.hold(key: "q"), mapping: mapping).ok)
+        try send("hold mouse 30 24 middle")
+        poster.clear()
+        executor.releaseAll()
+        #expect(executor.held.isEmpty && executor.pressedAt == nil)
+        #expect(poster.log.map(\.0.kind) == [.mouseDrag, .mouseUp, .keyUp])
+        #expect(poster.log.last?.0.key == "cmd")
+    }
+
     @Test func cancelledGesturesReleaseAtTheOriginalDestination() throws {
         final class StopPoster: EventPoster {
             var log: [(OSEvent, PostTarget)] = []
@@ -365,7 +401,7 @@ import Testing
         #expect(unset.target_visibility == nil)
         let data = try JSONEncoder().encode(covered)
         let fields = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
-        #expect(Set(fields.keys) == ["keyboard_target", "frontmost_app", "target_visibility", "visible_apps"])
+        #expect(Set(fields.keys) == ["keyboard_target", "frontmost_app", "target_visibility", "visible_apps", "held", "pending"])
         #expect(!String(decoding: data, as: UTF8.self).contains("Private title"))
     }
 
@@ -444,7 +480,48 @@ import Testing
         #expect(events == ["lock", "unlock", "lock", "unlock"])
     }
 
-    @MainActor @Test func acknowledgmentsKeepAccessibilityReadbackInTheClient() {
+    @MainActor @Test func observationsStayAvailableWithPendingInputAndFailureDropsTheTail() async {
+        var config = SessionConfig()
+        config.mode = .dryRun
+        config.captureEnabled = false
+        let session = ClientSession(config: config)
+        var state: JSONValue?
+        session.connection.sentTap = { env in
+            if env.type == "desktop.observation" { state = env.data }
+        }
+        func submit(_ line: String) {
+            session.handle(Envelope(type: EventType.commands, ts: 1, data: [
+                "cmds": [["cmd_id": .string(UUID().uuidString), "line": .string(line), "mode": "dry-run"]]
+            ]))
+        }
+        #expect(session.simulation.execute(.hold(key: "control"), mapping: nil).ok)
+        submit("wait 5000")
+        submit("press a")
+        session.handle(Envelope(type: "desktop.observe", ts: 2))
+        #expect(state?["held"] == .array([.string("ctrl")]))
+        #expect(state?["pending"] == .number(2))
+        session.halt(nack: nil)
+        #expect(session.queue.isEmpty && session.inFlight == nil && session.simulation.held.isEmpty)
+
+        #expect(session.simulation.execute(.hold(key: "w"), mapping: nil).ok)
+        let outcome: ExecOutcome = await withCheckedContinuation { continuation in
+            session.events.commandDone = { _, result in continuation.resume(returning: result) }
+            submit("press w")
+            submit("press b")
+        }
+        #expect(outcome.error == "key_already_down")
+        #expect(session.queue.isEmpty && session.simulation.held.isEmpty)
+        session.handle(Envelope(type: "desktop.observe", ts: 3, data: ["validation": true]))
+        submit("press c")
+        #expect(session.inFlight == nil)
+        session.handle(Envelope(type: "desktop.observe", ts: 4))
+        submit("wait 1000")
+        #expect(session.inFlight != nil)
+        for _ in 0..<13 { submit("press d") }
+        #expect(session.stopped && session.queue.isEmpty && session.inFlight == nil)
+    }
+
+    @MainActor @Test func commandResultsKeepAccessibilityReadbackInTheClient() {
         let session = ClientSession(config: SessionConfig())
         let command = WireCommand(cmdID: "c1", line: "click 20 30", frameSeq: 1, mode: "background")
         let outcome = ExecOutcome(ok: true, via: "ax-focus", postedAt: 2, observed: ["title": "Private"])

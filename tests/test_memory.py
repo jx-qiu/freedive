@@ -87,11 +87,11 @@ class MemoryTests(unittest.IsolatedAsyncioTestCase):
     async def test_followups_persist_across_compaction_and_restart(self):
         m = self.memory(goal="Find the invoice.")
         m.write("amount", "42")
-        m.record("acked", "click 1 8 15")
+        m.record("sent", "click 1 8 15")
         m.instruct("Copy the amount into Notes.")
         self.assertTrue(m.context().startswith("Goal: Copy the amount into Notes.\n"))
         self.assertIn("previous request: Find the invoice.", m.context())
-        self.assertIn("acked: click 1 8 15", m.context())
+        self.assertIn("sent: click 1 8 15", m.context())
         m.close()
 
         resumed = self.memory(goal="改用 TextEdit。")

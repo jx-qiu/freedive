@@ -108,7 +108,7 @@ class Planner(Model):
 
 
 class DesktopTests(unittest.IsolatedAsyncioTestCase):
-    async def test_lock_during_an_unconfirmed_click_restarts_on_a_new_capture(self):
+    async def test_lock_after_sending_a_click_restarts_on_a_new_capture(self):
         async with connected(execute=True) as (screen, ws, old):
             args = SimpleNamespace(timeout=5, turns=2, plan=False)
             model = Model([CLICK.line + "\n"], ["done Checked"])
@@ -117,13 +117,13 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
                 work = asyncio.create_task(operate(screen, args, model, memory, Path(state), lambda _: None))
                 await observe(ws, keyboard_target="Editor")
                 command, = (await receive(ws, "computer.commands"))["cmds"]
+                await receive(ws, "desktop.observe")
                 await send(ws, "desktop.locked")
                 await asyncio.wait_for(screen.locked.wait(), 2)
                 await frame(ws, 8, "black")
                 await send(ws, "desktop.observation", keyboard_target="Old")
                 await send(ws, "desktop.unlocked")
                 self.assertEqual(await receive(ws, "desktop.resume"), {})
-                self.assertFalse(screen.pending)
                 self.assertIsNone(screen.current)
                 await send(ws, "computer.command.results", results=[
                     dict(cmd_id=command["cmd_id"], ok=True, at=999)])
@@ -131,8 +131,7 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
                 await observe(ws, keyboard_target="Editor")
                 self.assertEqual(await asyncio.wait_for(work, 2), "Checked")
                 _, prompt, images = model.requests[-1]
-                self.assertIn("unconfirmed input: " + CLICK.line, prompt)
-                self.assertNotIn("acked:", prompt)
+                self.assertIn("sent: " + CLICK.line, prompt)
                 self.assertNotIn("Old", prompt)
                 self.assertEqual(images, (screen.current.source,))
                 self.assertNotEqual(images[0], old.source)
@@ -170,7 +169,6 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
                         await send(ws, "session.create", **(hello(execute) | wrong))
                         await asyncio.wait_for(screen.stopped.wait(), 2)
                         self.assertIsNone(screen.current)
-                        self.assertFalse(screen.pending)
 
     async def test_session_rejects_wrong_path_origin_and_second_client(self):
         async with desktop(execute=True) as (screen, url, _):
@@ -193,7 +191,7 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
                 await screen.latest(timeout=2)
             self.assertIsNone(screen.current)
 
-    async def test_dry_run_uses_latest_equivalent_frame_and_matching_ack(self):
+    async def test_dry_run_sends_latest_equivalent_frame_without_waiting(self):
         async with connected() as (screen, ws, old):
             screen.updated.clear()
             await frame(ws, 8)
@@ -203,27 +201,34 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(cmd["mode"], "dry-run")
             self.assertEqual(cmd["frame_seq"], 8)
             self.assertEqual(cmd["line"], "click 12 20")
-            await send(ws, "computer.command.results", results=[
-                {"cmd_id": "unrelated", "ok": False},
-                {"cmd_id": cmd["cmd_id"], "ok": True, "at": 0.2},
-            ])
             self.assertIsNone(await asyncio.wait_for(action, 2))
-            self.assertFalse(screen.pending)
 
-    async def test_capture_after_posting_can_beat_ack(self):
-        async with connected(execute=True) as (screen, ws, old):
-            action = asyncio.create_task(screen.act(CLICK, old))
-            cmd, = (await receive(ws, "computer.commands"))["cmds"]
-            await frame(ws, 8, "black", captured=0.21, sent=0.24)
-            await send(ws, "computer.command.results", results=[
-                {"cmd_id": cmd["cmd_id"], "ok": True, "at": 0.20},
-            ])
-            self.assertIsNone(await asyncio.wait_for(action, 2))
-            current = await screen.latest(timeout=0.2)
-            self.assertEqual(current.seq, 8)
-            self.assertGreaterEqual(current.age_ms, 30)
+    async def test_generations_overlap_execution_without_results_or_post_input_frames(self):
+        async with connected(execute=True) as (screen, ws, original):
+            model = Model(["down w\nmove 1 12 20\ndown mouse1"],
+                          ["delta 3 1\nup mouse1\nup w"], ["done Checked"])
+            with closing(Memory(":memory:", "test", "Move")) as memory:
+                agent = Agent(screen, model, memory, log=lambda _: None)
+                run = asyncio.create_task(agent.run())
+                await observe(ws, held=[], pending=0)
+                for line in ("hold w", "move 12 20", "hold mouse 12 20 left"):
+                    cmd, = (await receive(ws, "computer.commands"))["cmds"]
+                    self.assertEqual(cmd["line"], line)
+                await observe(ws, held=["w", "mouse1"], pending=1)
+                for line in ("delta 15 21 3 1", "release mouse left", "release w"):
+                    cmd, = (await receive(ws, "computer.commands"))["cmds"]
+                    self.assertEqual(cmd["line"], line)
+                await observe(ws, held=[], pending=0)
+                self.assertEqual(await asyncio.wait_for(run, 2), "Checked")
+                self.assertIs(screen.current, original)
+                self.assertEqual([turn["frame"] for turn in agent.metrics], [7, 7, 7])
+                prompt = model.requests[1][1]
+                self.assertIn("cursor 1 12 20", prompt)
+                self.assertIn('"held":["w","mouse1"]', prompt)
+                self.assertIn('"pending":1', prompt)
+                self.assertIn("cursor 1 15 21", model.requests[2][1])
 
-    async def test_slow_decode_does_not_block_ack_and_queue_keeps_only_latest(self):
+    async def test_slow_decode_does_not_block_input_and_queue_keeps_only_latest(self):
         async with connected(execute=True) as (screen, ws, old):
             started = asyncio.Event()
             release = threading.Event()
@@ -238,46 +243,40 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
                 return decode(seq, *args, **kwargs)
 
             with patch.object(Frame, "decode", side_effect=slow):
-                action = asyncio.create_task(screen.act(CLICK, old))
-                cmd, = (await receive(ws, "computer.commands"))["cmds"]
                 await frame(ws, 8, "black")
                 await asyncio.wait_for(started.wait(), 1)
                 try:
                     for seq in range(9, 15):
                         await frame(ws, seq)
-                    await send(ws, "computer.command.results", results=[
-                        {"cmd_id": cmd["cmd_id"], "ok": True, "at": 0.20}])
-                    self.assertIsNone(await asyncio.wait_for(action, 1))
-                    self.assertEqual(screen.ack_seq, 14)
-                    self.assertEqual(screen.dropped, 5)
+                    await screen.act(CLICK, old)
+                    await receive(ws, "computer.commands")
+                    task = asyncio.create_task(screen.observe())
+                    await observe(ws)
+                    self.assertIs((await asyncio.wait_for(task, 1))[0], old)
+                    self.assertEqual(screen.observation_metrics["display_dropped"], 5)
                 finally:
                     release.set()
                 await screen.decoder
                 self.assertEqual(decoded, [8, 14])
-                self.assertFalse(screen.after_action(screen.current))
+                self.assertEqual(screen.current.seq, 14)
             await frame(ws, 15)
-            self.assertEqual((await screen.latest(timeout=1)).seq, 15)
+            self.assertEqual((await screen.latest(after_seq=14, timeout=1)).seq, 15)
 
-    async def test_window_barrier_runs_while_waiting_for_the_display(self):
-        async with connected(execute=True) as (screen, ws, _):
-            screen.posted_at, screen.ack_seq = 0.2, 7
+    async def test_observation_uses_latest_cached_window_and_display(self):
+        async with connected(execute=True) as (screen, ws, original):
+            await screen.act(CLICK, original)
+            cmd, = (await receive(ws, "computer.commands"))["cmds"]
+            await send(ws, "computer.command.results", results=[
+                {"cmd_id": cmd["cmd_id"], "ok": True, "at": 0.20}])
             task = asyncio.create_task(screen.observe())
-            self.assertEqual(await receive(ws, "desktop.observe"), {"after": 0.2})
-            state = dict(window_id=55, window_captured=0.23, window_source="stream",
+            self.assertEqual(await receive(ws, "desktop.observe"), {})
+            state = dict(window_id=55, window_captured=0.19, window_source="stream",
                          keyboard_window=base64.b64encode(jpeg()).decode())
             await ws.send(json.dumps(dict(type="desktop.observation", ts=.24, data=state)))
-            await frame(ws, 8, captured=.19, sent=.21)
-            await frame(ws, 9, captured=.25, sent=.26)
             display, _ = await asyncio.wait_for(task, 1)
-            self.assertEqual(display.seq, 9)
-            self.assertEqual(screen.keyboard_window.captured, .23)
+            self.assertIs(display, original)
+            self.assertEqual(screen.keyboard_window.captured, .19)
             self.assertEqual(screen.observation_metrics["window_source"], "stream")
-            task = asyncio.create_task(screen.observe())
-            await receive(ws, "desktop.observe")
-            state["window_captured"] = .20
-            await ws.send(json.dumps(dict(type="desktop.observation", ts=.26, data=state)))
-            with self.assertRaisesRegex(RuntimeError, "predates input"):
-                await asyncio.wait_for(task, 1)
 
     async def test_only_latest_jpeg_is_paired_with_its_own_metadata(self):
         async with connected() as (screen, ws, old):
@@ -293,7 +292,7 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(screen.current.captured, 0.28)
             self.assertTrue(old.changed(screen.current))
 
-    async def test_frame_in_flight_when_action_posted_is_skipped(self):
+    async def test_frame_in_flight_when_action_posted_is_available(self):
         async with connected(execute=True) as (screen, ws, old):
             action = asyncio.create_task(screen.act(CLICK, old))
             cmd, = (await receive(ws, "computer.commands"))["cmds"]
@@ -301,25 +300,22 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
                 {"cmd_id": cmd["cmd_id"], "ok": True, "at": 0.20},
             ])
             self.assertIsNone(await asyncio.wait_for(action, 2))
-            waiting = asyncio.create_task(screen.latest(timeout=2))
-            screen.updated.clear()
+            self.assertIs(await screen.latest(timeout=0.2), old)
             await frame(ws, 8, captured=0.19, sent=0.22)
-            await asyncio.wait_for(screen.updated.wait(), 2)
-            self.assertEqual(screen.current.seq, 8)
-            self.assertFalse(waiting.done())
-            await frame(ws, 9, "black", captured=0.25, sent=0.26)
-            self.assertEqual((await waiting).seq, 9)
+            self.assertEqual((await screen.latest(after_seq=7, timeout=1)).seq, 8)
 
-    async def test_background_dispatches_app_open_and_propagates_errors(self):
+    async def test_background_errors_appear_on_next_observation(self):
         async with connected(execute=True) as (screen, ws, observed):
-            action = asyncio.create_task(screen.act(OPEN, observed))
+            self.assertIsNone(await screen.act(OPEN, observed))
             cmd, = (await receive(ws, "computer.commands"))["cmds"]
             self.assertEqual((cmd["mode"], cmd["frame_seq"], cmd["line"]), ("background", 7, OPEN.line))
             await send(ws, "computer.command.results", results=[
                 {"cmd_id": cmd["cmd_id"], "ok": False, "error": "open_failed"},
             ])
-            self.assertEqual(await asyncio.wait_for(action, 2), "open_failed")
-            self.assertFalse(screen.pending)
+            task = asyncio.create_task(screen.observe())
+            await observe(ws)
+            _, state = await task
+            self.assertEqual(state["input_errors"], ["open_failed"])
 
     async def test_screen_change_invalidates_click_and_typing(self):
         async with connected(execute=True) as (screen, ws, old):
@@ -330,7 +326,6 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
                 for command in (CLICK, Command("type", ("Test",), "type Test")):
                     self.assertIn("Stale", await screen.act(command, old))
                 output.assert_not_awaited()
-                self.assertFalse(screen.pending)
 
     async def test_fresh_app_state_on_full_and_detail_turns_without_filtering_repeated_opens(self):
         async with connected(execute=True) as (screen, ws, _):
@@ -349,8 +344,8 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
                     await observe(ws, **state, **private, keyboard_window=window, window_id=12)
                     cmd, = (await receive(ws, "computer.commands"))["cmds"]
                     self.assertEqual((cmd["line"], cmd["frame_seq"]), (OPEN.line, seq))
-                    # Identical pixels. The first eligible frame beats the ACK.
                     await frame(ws, seq + 1, captured=seq + .1, sent=seq + .2)
+                    await screen.latest(after_seq=seq, timeout=1)
                     await send(ws, "computer.command.results", results=[
                         {"cmd_id": cmd["cmd_id"], "ok": True, "at": seq},
                     ])
@@ -389,6 +384,7 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
                 run = asyncio.create_task(agent.run())
                 await observe(ws, **state)
                 await frame(ws, 8, "black", captured=.2, sent=.21)
+                await screen.latest(after_seq=7, timeout=1)
                 self.assertEqual(await receive(ws, "desktop.observe"), {"detail_window": 27})
                 hd = BytesIO()
                 Image.new("RGB", (640, 400), "white").save(hd, "JPEG")
@@ -397,7 +393,7 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
                                             window_grid=[320, 200])
                 await ws.send(json.dumps(dict(type="desktop.observation", ts=.29, data=detail_state)))
                 # A fresh check of the original window precedes the actual click.
-                self.assertEqual(await receive(ws, "desktop.observe"), {})
+                self.assertEqual(await receive(ws, "desktop.observe"), {"validation": True})
                 await send(ws, "desktop.observation", **state)
                 cmd, = (await receive(ws, "computer.commands"))["cmds"]
                 self.assertEqual(cmd["line"], "window 27 click 43 54")
@@ -411,7 +407,7 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
                 detail = "Image 2: detail of keyboard window (Editor), 160x120 pixels.\n"
                 self.assertTrue(model.requests[1][1].endswith(detail + OUTPUT_RULES))
                 self.assertEqual(model.requests[2][2][1], jpeg("blue"))
-                self.assertIn("acked: click 2 6 8\n", memory.history(10))
+                self.assertIn("sent: click 2 6 8\n", memory.history(10))
                 self.assertNotIn("window 27", memory.history(10))
                 self.assertNotIn("Private label", memory.history(10))
                 for _, prompt, _ in model.requests + model.checks:
@@ -424,11 +420,11 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
                 self.assertGreaterEqual(capture["window_age_ms"], 40)
                 self.assertIn("Keyboard window age", model.requests[1][1])
                 action, = agent.metrics[1]["actions"]
-                for name in ("validation_ms", "send_ms", "ack_wait_ms"):
+                for name in ("validation_ms", "send_ms"):
                     self.assertGreaterEqual(action[name], 0)
                 self.assertNotIn("click 2 6 8", json.dumps(action))
 
-    async def test_keyboard_input_consumes_one_post_action_sample(self):
+    async def test_keyboard_input_does_not_request_an_extra_observation(self):
         screen = Desktop(execute=False)
         original = jpeg()
         update = jpeg(patch=(12, 12, 24, 24))
@@ -438,10 +434,7 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
             for image in (original, update)
         ])
 
-        async def ack(kind, cmds):
-            screen.pending[cmds[0]["cmd_id"]].set_result(None)
-
-        screen._send = ack
+        screen._send = AsyncMock()
         frame, _ = await screen.observe()
         await screen.act(parse("press pagedown", View(frame, 768)), frame)
         screen.push(2, original)
@@ -463,9 +456,8 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
                 task = asyncio.create_task(screen.act(cmd, frame_seen))
                 await observe(ws, **fresh)
                 self.assertIn("Stale window", await asyncio.wait_for(task, 1))
-                self.assertFalse(screen.pending)
 
-    async def test_nack_cancels_pending_ack_and_open_stream(self):
+    async def test_nack_cancels_open_stream(self):
         async with connected(execute=True) as (screen, ws, _):
             model = Planner()
             with closing(Memory(":memory:", "test", "Click")) as memory:
@@ -477,9 +469,8 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
                            cmd_ids=[cmd["cmd_id"]], released=[])
                 with self.assertRaisesRegex(RuntimeError, "escape"):
                     await asyncio.wait_for(run, 2)
-                self.assertFalse(screen.pending)
                 self.assertTrue(model.closed.is_set())
-                self.assertNotIn("acked", memory.history(5))
+                self.assertIn("sent: " + CLICK.line, memory.history(5))
 
     async def test_native_stop_cancels_model_before_first_token(self):
         for scope in ("escape", "permission"):
@@ -493,4 +484,3 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
                     with self.assertRaisesRegex(RuntimeError, scope):
                         await asyncio.wait_for(run, 2)
                     self.assertTrue(model.closed.is_set())
-                    self.assertFalse(screen.pending)

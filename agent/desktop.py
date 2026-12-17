@@ -1,6 +1,7 @@
 """Observe a full display and send input to apps through the local Freefall client."""
 import asyncio
 import base64
+from collections import deque
 import json
 import os
 from pathlib import Path
@@ -47,7 +48,7 @@ class Desktop(Screen):
         self.session = secrets.token_hex(16)
         self.path = "/v1/session/" + self.session
         self.ws = None
-        self.pending = {}
+        self.errors = deque(maxlen=6)
         self.observations = asyncio.Queue()
         self.locked = asyncio.Event()
         self._unlocked = asyncio.Event()
@@ -110,8 +111,7 @@ class Desktop(Screen):
         self.current = self.keyboard_window = self.detail_window = None
         self.observations = asyncio.Queue()
         self.updated.clear()
-        self.ack_seq = -1
-        self.posted_at = None
+        self.errors.clear()
         self.received_seq = -1
         self.dropped = 0
         self.locked.clear()
@@ -119,7 +119,7 @@ class Desktop(Screen):
 
     def _offer(self, seq, jpeg, captured, sent):
         # Never queue a backlog of screenshots behind a slow decode. The WebSocket
-        # reader must remain free to deliver acknowledgments and stop signals.
+        # reader must remain free to deliver failures and stop signals.
         if seq <= self.received_seq:
             return
         self.received_seq = seq
@@ -194,15 +194,8 @@ class Desktop(Screen):
                     case "computer.input.nack":
                         self.stop("Stopped by the Mac client (" + data["scope"] + ")")
                         break
-                    case "computer.command.results":
-                        for ack in data["results"]:
-                            fut = self.pending.get(ack["cmd_id"])
-                            if fut and not fut.done():
-                                if ack["ok"]:
-                                    self.posted_at = ack["at"]
-                                    # A pre-ACK frame can still be decoding.
-                                    self.ack_seq = self.received_seq
-                                fut.set_result(None if ack["ok"] else ack.get("error") or "command failed")
+                    case "computer.command.results" if not self.locked.is_set():
+                        self._results(data["results"])
                     case "error":
                         self.stop("Client error: " + str(data.get("code", "capture")))
         except Exception as error:
@@ -211,18 +204,22 @@ class Desktop(Screen):
             self.stop("Mac client disconnected")
             await self._clear_display()
 
-    async def _snapshot(self):
+    def _results(self, results):
+        # Success is judged from pixels. Delivery failures are asynchronous.
+        for result in results:
+            if not result["ok"]:
+                self.errors.append(result.get("error") or "command failed")
+
+    async def _snapshot(self, *, validation=False):
         options = {"detail_window": self.detail_window} if self.detail_window is not None else {}
-        if self.posted_at is not None:
-            options["after"] = self.posted_at
+        if validation:
+            options["validation"] = True
         await self._send("desktop.observe", **options)
         state = await asyncio.wait_for(self.observations.get(), 2)
         window = None
         if data := state.get("keyboard_window"):
             self.window_seq += 1
             captured = state.get("window_captured")
-            if captured is not None and self.posted_at is not None and captured <= self.posted_at:
-                raise RuntimeError("Native window frame predates input")
             window = await asyncio.to_thread(
                 Frame.decode, self.window_seq, base64.b64decode(data, validate=True),
                 previous=self.keyboard_window, window_id=state["window_id"], captured=captured,
@@ -232,30 +229,23 @@ class Desktop(Screen):
                 window.capture_ms = round(state["window_capture_ms"], 2)
         fields = ("keyboard_target", "target_visibility", "frontmost_app", "visible_apps")
         desktop = {key: state.get(key) for key in fields} if state else None
+        if desktop is not None:
+            for field in ("held", "pending"):
+                if field in state:
+                    desktop[field] = state[field]
         return window, desktop
 
     async def observe(self, *, after_seq: int = -1):
         start = monotonic()
-        # The first display frame establishes the native coordinate mapping.
-        # Thereafter the two post-input barriers can complete independently.
-        async def sample_window():
-            if self.current is None:
-                await self.latest(after_seq=after_seq)
-            request = monotonic()
-            result = await self._snapshot()
-            return result, round((monotonic() - request) * 1000)
-
-        snapshot = asyncio.create_task(sample_window())
-        try:
-            await self.latest(after_seq=after_seq)
-            ready = monotonic()
-            (window, desktop), snapshot_ms = await snapshot
-        except BaseException:
-            snapshot.cancel()
-            await asyncio.gather(snapshot, return_exceptions=True)
-            raise
+        # Only startup and explicit empty-response retries require a new frame.
+        await self.latest(after_seq=after_seq)
+        ready = monotonic()
+        window, desktop = await self._snapshot()
         self.observation_metrics = dict(display_wait_ms=round((ready - start) * 1000),
-                                        snapshot_ms=snapshot_ms, display_dropped=self.dropped)
+                                        snapshot_ms=round((monotonic() - ready) * 1000), display_dropped=self.dropped)
+        if self.errors:
+            desktop = dict(desktop or {}, input_errors=list(self.errors))
+            self.errors.clear()
         self.dropped = 0
         if window:
             self.observation_metrics["window_source"] = window.window_source
@@ -266,26 +256,14 @@ class Desktop(Screen):
         start = monotonic()
         if cmd.window_id is not None:
             # The display stream can't tell us whether a covered window changed.
-            fresh, _ = await self._snapshot()
+            fresh, _ = await self._snapshot(validation=True)
             self.dispatch_metrics["validation_ms"] = round((monotonic() - start) * 1000)
             if (not fresh or fresh.window_id != cmd.window_id or not self.keyboard_window
                     or self.keyboard_window.stale(fresh, cmd)):
                 return "Stale window target. Observe again."
         if self.locked.is_set():
             return "Desktop locked"
-        key = secrets.token_hex(12)
-        fut = self.pending[key] = asyncio.get_running_loop().create_future()
-        try:
-            sending = monotonic()
-            await self._send("computer.commands", cmds=[{"cmd_id": key, "mode": self.mode,
-                              "frame_seq": frame.seq, "line": native_line(cmd)}])
-            sent = monotonic()
-            self.dispatch_metrics["send_ms"] = round((sent - sending) * 1000, 2)
-            duration = cmd.args[-1] / 1000 if cmd.verb == "hold" or (
-                cmd.verb == "press" and len(cmd.args) == 2) else 0
-            error = await asyncio.wait_for(fut, 6 + duration)
-            self.dispatch_metrics["ack_wait_ms"] = round((monotonic() - sent) * 1000, 2)
-            return error
-        finally:
-            del self.pending[key]
-
+        sending = monotonic()
+        await self._send("computer.commands", cmds=[{"cmd_id": secrets.token_hex(12), "mode": self.mode,
+                          "frame_seq": frame.seq, "line": native_line(cmd)}])
+        self.dispatch_metrics["send_ms"] = round((monotonic() - sending) * 1000, 2)

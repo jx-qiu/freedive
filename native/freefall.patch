@@ -8,21 +8,28 @@ index ee8b0be..45d2fd3 100644
 +        cfg.showsCursor = false
          cfg.queueDepth = 3
 diff --git a/app/Sources/FreefallClient/ClientSession.swift b/app/Sources/FreefallClient/ClientSession.swift
-index c7ebd87..575b51b 100644
+index c7ebd87..f0275dd 100644
 --- a/app/Sources/FreefallClient/ClientSession.swift
 +++ b/app/Sources/FreefallClient/ClientSession.swift
-@@ -112,2 +112,6 @@ public final class ClientSession {
+@@ -112,2 +112,13 @@ public final class ClientSession {
      public let executor: Executor
-+    private var windowTarget: WindowTarget?
++    private struct InputBinding {
++        let pid: pid_t?
++        let focus: AXNode?
++        let window: WindowTarget?
++    }
++    private var observed: InputBinding?
++    private var inputFailed = false
++    private var bindings: [String: InputBinding] = [:]
 +    private let windowCapture = WindowCapture()
 +    private var desktopAccess: DesktopAccess?
 +    private var pausedDisplay: CGDirectDisplayID?
      public let connection: BrainConnection
-@@ -150,2 +154,3 @@ public final class ClientSession {
+@@ -150,2 +161,3 @@ public final class ClientSession {
      var inFlight: WireCommand?
 +    private var cancelInput: DispatchSemaphore?
      let work = DispatchQueue(label: "freefall.exec")
-@@ -154,10 +159,3 @@ public final class ClientSession {
+@@ -154,10 +166,3 @@ public final class ClientSession {
      lazy var voice = VoicePlayer()
 -    var lastState: ClientState?
 -    var lastFocus: (role: String, title: String, context: String)?
@@ -33,16 +40,25 @@ index c7ebd87..575b51b 100644
 -    var stateTimer: Timer?
 -
      /// Speaks `say` lines; nil = silent. Replaceable (tests use a fake).
-@@ -282,2 +280,4 @@ public final class ClientSession {
+@@ -243,4 +248,6 @@ public final class ClientSession {
+         connection.onClose = { [weak self] why in
+-            self?.events.disconnected(why)
+-            self?.close()
++            // The CLI exits in its disconnect callback. Release held input first.
++            guard let self else { return }
++            self.close()
++            self.events.disconnected(why)
+         }
+@@ -282,2 +289,4 @@ public final class ClientSession {
          stopped = true
 +        desktopAccess = nil
 +        windowCapture.stop()
          connection.onEvent = nil
-@@ -291,3 +291,2 @@ public final class ClientSession {
+@@ -291,3 +300,2 @@ public final class ClientSession {
          tap?.stop()
 -        stateTimer?.invalidate()
          blankTimer?.invalidate()
-@@ -308,3 +307,7 @@ public final class ClientSession {
+@@ -308,3 +316,7 @@ public final class ClientSession {
          if config.captureEnabled {
 -            startCapture()
 +            let access = DesktopAccess(onLock: { [weak self] in self?.pauseDesktop() },
@@ -51,7 +67,7 @@ index c7ebd87..575b51b 100644
 +            access.start()
 +            if access.check() { startCapture() }
          } else if config.blankFrames {
-@@ -312,3 +315,19 @@ public final class ClientSession {
+@@ -312,3 +324,19 @@ public final class ClientSession {
          }
 -        stateTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.publishState() }
 +    }
@@ -61,7 +77,7 @@ index c7ebd87..575b51b 100644
 +        send("desktop.locked", [String: String]())
 +        halt(nack: nil)
 +        executor.pauseTarget()
-+        windowTarget = nil
++        observed = nil
 +        windowCapture.stop()
 +        if let capturer { pausedDisplay = capturer.options.displayID }
 +        capturer?.stop()
@@ -72,7 +88,7 @@ index c7ebd87..575b51b 100644
 +        history = FrameHistory(staleMs: config.staleMs)
 +        overlay?.model.set(state: .paused, text: "Waiting for unlock")
      }
-@@ -316,4 +335,11 @@ public final class ClientSession {
+@@ -316,4 +344,11 @@ public final class ClientSession {
      func startCapture() {
 -        let c = ScreenCapturer(options: configCapture(), clock: clock) { [weak self] f in
 -            DispatchQueue.main.async { self?.sendFrame(f) }
@@ -86,12 +102,12 @@ index c7ebd87..575b51b 100644
 +                self.sendFrame(f)
 +            }
          }
-@@ -343,3 +369,3 @@ public final class ClientSession {
+@@ -343,3 +378,3 @@ public final class ClientSession {
      func captureStartFailed(_ source: ScreenCapturer, error: Error, permitted: Bool) {
 -        guard capturer === source, !source.stopped else { return }
 +        guard capturer === source, !source.stopped, desktopAccess?.check() != false else { return }
          capturing = false
-@@ -602,55 +628,2 @@ public final class ClientSession {
+@@ -602,59 +637,48 @@ public final class ClientSession {
 
 -    /// The frontmost app name the brain may see (it goes into the planner's
 -    /// context): in Private mode only the target's own name, never another
@@ -101,7 +117,8 @@ index c7ebd87..575b51b 100644
 -        guard let pid, let targetPID, pid == targetPID else { return nil }
 -        return name
 -    }
--
++    // MARK: - Incoming
+
 -    func publishState() {
 -        let front = Apps.frontmost
 -        let p = Displays.pointer
@@ -128,7 +145,18 @@ index c7ebd87..575b51b 100644
 -                    self?.readingFocus = false
 -                }
 -            }
--        }
++    private func sendObservation(_ state: DesktopObservation, validation: Bool) {
++        // A preflight check within a response cannot resume a failed batch.
++        if !validation { inputFailed = false }
++        var snapshot = state
++        let held = (config.mode == .dryRun ? simulation : executor).held
++        let names = ["return": "enter", "control": "ctrl", "delete": "backspace",
++                     "-": "minus", "=": "equal", ",": "comma", ".": "period", "/": "slash",
++                     "\\": "backslash", ";": "semicolon", "'": "quote", "`": "backtick"]
++        snapshot.held = held.keys.map { names[$0] ?? $0 }
++        if let button = held.button {
++            snapshot.held.append(button == .left ? "mouse1" : button == .right ? "mouse2" : "mouse3")
+         }
 -        let focus = lastFocus
 -        let s = ClientState(held: executor.held.names, frontmostApp: frontName, pointerX: p.x.rounded(), pointerY: p.y.rounded(),
 -                            axFocus: focus.map { ($0.role, $0.title) }, focusContext: focus?.context,
@@ -144,10 +172,13 @@ index c7ebd87..575b51b 100644
 -            data = .object(o)
 -        }
 -        connection.send(Envelope(type: EventType.clientState, session: sessionID, ts: clock.now(), data: data))
--    }
++        snapshot.pending = queue.count + (inFlight == nil ? 0 : 1)
++        send("desktop.observation", snapshot)
+     }
+
+-    // MARK: - Incoming
 -
-     // MARK: - Incoming
-@@ -659,2 +632,27 @@ public final class ClientSession {
+     func handle(_ env: Envelope) {
          switch env.type {
 +        case "desktop.resume":
 +            guard !stopped, desktopAccess?.resume() == true else { return }
@@ -156,9 +187,11 @@ index c7ebd87..575b51b 100644
 +            startCapture()
 +        case "desktop.observe":
 +            guard desktopAccess?.check() != false else { return }
-+            windowTarget = nil
-+            guard config.captureEnabled, config.captureMode == .screen, !busy, let display = latest?.display else {
-+                send("desktop.observation", [String: String]())
++            observed = nil
++            let validation = env.data["validation"] == .bool(true)
++            guard config.captureEnabled, config.captureMode == .screen, let display = latest?.display else {
++                let empty = DesktopObservation(display: .zero, windows: nil, frontmost: nil, keyboard: nil)
++                sendObservation(empty, validation: validation)
 +                return
 +            }
 +            let pid = executor.targetPID(at: nil)
@@ -167,57 +200,85 @@ index c7ebd87..575b51b 100644
 +            Task { @MainActor in
 +                guard self.generation == ticket else { return }
 +                let focus = pid.flatMap { AXNode.application(pid: $0).node(kAXFocusedWindowAttribute) }
-+                self.executor.observedWindow = focus
 +                let (state, target) = await DesktopObservation.read(display: display, keyboardPID: pid,
 +                    focus: focus?.frame, clock: self.clock, capture: self.windowCapture, request: request)
 +                guard self.generation == ticket, self.desktopAccess?.check() != false else { return }
-+                self.windowTarget = target
-+                self.send("desktop.observation", state)
++                self.observed = InputBinding(pid: pid, focus: focus, window: target)
++                self.sendObservation(state, validation: validation)
 +            }
          case EventType.sessionCreated:
-@@ -678,3 +676,3 @@ public final class ClientSession {
+@@ -678,3 +702,3 @@ public final class ClientSession {
          case EventType.commands:
 -            guard !takeoverPending else { return }  // old commands may still be in flight
-+            guard desktopAccess?.check() != false, !takeoverPending else { return }  // old commands may still be in flight
++            guard !stopped, !inputFailed, !takeoverPending, desktopAccess?.check() != false else { return }
              if let c = try? env.payload(CommandsEvent.self) {
-@@ -966,3 +964,3 @@ public final class ClientSession {
+@@ -687,3 +711,15 @@ public final class ClientSession {
+                 }
+-                queue += fresh.map { var w = $0; if w.frame_seq == nil { w.frame_seq = c.frame_seq }; return w }
++                // Never accumulate an unbounded backlog of stale gestures.
++                if queue.count + fresh.count > 12 {
++                    halt(nack: nil)
++                    stopped = true
++                    send(EventType.error, ["code": "input_queue_full"])
++                    return
++                }
++                for var cmd in fresh {
++                    if cmd.frame_seq == nil { cmd.frame_seq = c.frame_seq }
++                    // Later observations can advance while this input is queued.
++                    bindings[cmd.cmd_id] = observed
++                    queue.append(cmd)
++                }
+                 pump()
+@@ -959,3 +995,3 @@ public final class ClientSession {
+
+-    /// Run queued commands one at a time; acknowledge each.
++    /// Execute in order while the main thread keeps serving observations.
+     func pump() {
+@@ -963,2 +999,3 @@ public final class ClientSession {
+         let cmd = queue.removeFirst()
++        let binding = bindings.removeValue(forKey: cmd.cmd_id)
+         inFlight = cmd
+@@ -966,3 +1003,3 @@ public final class ClientSession {
          // An Insert's `type` line, checked before any backend is picked.
 -        if insertPending, case .type? = CommandParser.parse(cmd.line)?.command {
 +        if insertPending, case .type? = CommandParser.parseInput(cmd.line)?.command {
              insertPending = false
-@@ -979,6 +977,8 @@ public final class ClientSession {
+@@ -979,6 +1016,8 @@ public final class ClientSession {
          let ticket = generation
 -        let mapping = cmd.frame_seq.flatMap { frames[$0] } ?? latest
 -        let parsed = CommandParser.parse(cmd.line, width: mapping?.shotW, height: mapping?.shotH)
 +        let isWindow = cmd.line.hasPrefix("window ")
-+        let window = isWindow ? windowTarget : nil
++        let window = isWindow ? binding?.window : nil
 +        let mapping = window?.mapping ?? cmd.frame_seq.flatMap { frames[$0] } ?? latest
 +        let parsed = isWindow ? window?.parse(cmd.line) : CommandParser.parseInput(cmd.line, width: mapping?.shotW, height: mapping?.shotH)
          guard let p = parsed, let command = p.command else {
 -            var reason = "unparsed"
 +            var reason = isWindow ? "invalid_window_target" : "unparsed"
              if case .rejected(let r)? = parsed?.result { reason = r }
-@@ -997,3 +997,3 @@ public final class ClientSession {
+@@ -997,3 +1036,3 @@ public final class ClientSession {
          }
 -        if let pt = command.point, history.isStale(seq: cmd.frame_seq, now: clock.now(), point: pt) {
 +        if window == nil, let pt = command.point, history.isStale(seq: cmd.frame_seq, now: clock.now(), point: pt) {
              finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
-@@ -1026,2 +1026,4 @@ public final class ClientSession {
+@@ -1026,2 +1065,4 @@ public final class ClientSession {
          }
 +        let cancel = DispatchSemaphore(value: 0)
 +        cancelInput = cancel
          work.async { [weak self] in
-@@ -1029,3 +1031,3 @@ public final class ClientSession {
+@@ -1029,3 +1070,6 @@ public final class ClientSession {
              guard let self, self.generation == ticket else { return }
 -            let out = backend.execute(command, mapping: mapping)
++            if let binding, binding.pid == backend.targetPID(at: nil) {
++                backend.observedWindow = binding.focus
++            }
 +            let out = backend.execute(command, mapping: mapping, window: window, cancel: cancel)
              DispatchQueue.main.async {
-@@ -1037,4 +1039,2 @@ public final class ClientSession {
+@@ -1037,4 +1081,2 @@ public final class ClientSession {
 
 -    /// What the brain gets for one command: `error` and `observed` only,
 -    /// never `localNote`.
      /// `press #N` and friends: resolve N in the table the brain named, then
-@@ -1069,8 +1069,4 @@ public final class ClientSession {
+@@ -1069,8 +1111,4 @@ public final class ClientSession {
      func commandResult(_ cmd: WireCommand, _ out: ExecOutcome) -> CommandResult {
 -        var obs = out.observedJSON
 -        if case .object(var o) = obs, !out.planned.isEmpty, config.mode == .dryRun {
@@ -228,20 +289,36 @@ index c7ebd87..575b51b 100644
 +        // Keep accessibility readback local to the executor.
 +        CommandResult(cmdID: cmd.cmd_id, ok: out.ok, at: out.postedAt ?? clock.now(), error: out.error)
      }
-@@ -1080,4 +1076,4 @@ public final class ClientSession {
+@@ -1080,5 +1118,15 @@ public final class ClientSession {
          inFlight = nil
 +        cancelInput = nil
++        if !out.ok {
++            // Drop both queued commands and any later lines still in transit.
++            inputFailed = true
++            queue.removeAll()
++            bindings.removeAll()
++            executor.releaseAll()
++            simulation.releaseAll()
++        }
          busy = !queue.isEmpty
 -        lastRanCmd = cmd.cmd_id
-         send(EventType.commandResults, CommandResults(results: [commandResult(cmd, out)]))
-@@ -1129,2 +1125,5 @@ public final class ClientSession {
+-        send(EventType.commandResults, CommandResults(results: [commandResult(cmd, out)]))
++        if !out.ok || config.mode == .dryRun {
++            send(EventType.commandResults, CommandResults(results: [commandResult(cmd, out)]))
++        }
+         // The local note may name another app: log and show it, never send it.
+@@ -1121,2 +1169,3 @@ public final class ClientSession {
+         queue.removeAll()
++        bindings.removeAll()
+         insertPending = false
+@@ -1129,2 +1178,5 @@ public final class ClientSession {
          generation = UUID()
 +        // Wake a timed hold or drag before waiting for the input queue.
 +        cancelInput?.signal()
 +        cancelInput = nil
          let released = work.sync {
 diff --git a/app/Sources/FreefallClient/EventPoster.swift b/app/Sources/FreefallClient/EventPoster.swift
-index 5cfa609..abb9c64 100644
+index 5cfa609..636658b 100644
 --- a/app/Sources/FreefallClient/EventPoster.swift
 +++ b/app/Sources/FreefallClient/EventPoster.swift
 @@ -11,2 +11,4 @@ public enum PostTarget: Hashable, Sendable {
@@ -300,7 +377,7 @@ index 5cfa609..abb9c64 100644
 -                // without a window number AppKit cannot route the click.
 -                ev.setIntegerValueField(Self.windowUnderPointer, value: Int64(wid))
 -                ev.setIntegerValueField(Self.windowThatCanHandle, value: Int64(wid))
-+            if e.kind == .mouseMove, e.dx != 0 || e.dy != 0 {
++            if e.kind == .mouseMove || e.kind == .mouseDrag, e.dx != 0 || e.dy != 0 {
 +                ev.setIntegerValueField(.mouseEventDeltaX, value: Int64(e.dx))
 +                ev.setIntegerValueField(.mouseEventDeltaY, value: Int64(e.dy))
              }
@@ -311,7 +388,7 @@ index 5cfa609..abb9c64 100644
 +            route(ev, to: target, at: point)
              tag(ev, flags: e.flags)
 diff --git a/app/Sources/FreefallClient/Executor.swift b/app/Sources/FreefallClient/Executor.swift
-index 97aafea..3403a20 100644
+index 97aafea..1aec5f8 100644
 --- a/app/Sources/FreefallClient/Executor.swift
 +++ b/app/Sources/FreefallClient/Executor.swift
 @@ -9,3 +9,3 @@ public struct ExecOutcome: Sendable {
@@ -319,7 +396,18 @@ index 97aafea..3403a20 100644
 -    /// How it was done: "ax-press", "ax-focus", "ax-insert", "ax-value", "ax-confirm", "pid-events",
 +    /// How it was done: "ax-press", "ax-focus", "ax-scroll", "ax-insert", "ax-value", "ax-confirm", "pid-events",
      /// "hid-events", "dry-run", "virtual", "noop".
-@@ -67,6 +67,30 @@ public final class Executor {
+@@ -61,3 +61,9 @@ public final class Executor {
+     public let clock: SessionClock
+-    public private(set) var held = HeldState()
++    // Observation reads must never queue behind a long hold or drag.
++    private let stateLock = NSLock()
++    private var heldState = HeldState()
++    public private(set) var held: HeldState {
++        get { stateLock.withLock { heldState } }
++        set { stateLock.withLock { heldState = newValue } }
++    }
+     /// Where the last posted pointer event went, and where the held mouse
+@@ -67,6 +73,34 @@ public final class Executor {
      public private(set) var pressedAt: CGPoint?
 +    private var pressedTarget: PostTarget?
      /// Our own pid, never targeted.
@@ -327,7 +415,11 @@ index 97aafea..3403a20 100644
 -    /// Where the last pid-targeted command went (keyboard follows the last click).
 +    /// Used for releasing held events. Hover and scroll do not change keyboard focus.
      public private(set) var lastPID: pid_t?
-+    private var keyboardPID: pid_t?
++    private var keyboardTarget: pid_t?
++    private var keyboardPID: pid_t? {
++        get { stateLock.withLock { keyboardTarget } }
++        set { stateLock.withLock { keyboardTarget = newValue } }
++    }
 +    private var pausedTarget: ProcessIdentity?
 +    var observedWindow: AXNode?
 +
@@ -351,11 +443,11 @@ index 97aafea..3403a20 100644
 +        Apps.pidAt(point, excluding: [ownPID])
 +    }
      /// Background mode tries AX before events. Off = always CGEventPostToPid.
-@@ -140,2 +164,3 @@ public final class Executor {
+@@ -140,2 +174,3 @@ public final class Executor {
      public var frontmostPID: () -> pid_t? = { Apps.frontmost?.processIdentifier }
 +    var allowActivation = ProcessInfo.processInfo.environment["SKYDIVE_FOREGROUND"] == "1"
      /// How long drive mode waits for the target to come forward after a click.
-@@ -173,6 +198,4 @@ public final class Executor {
+@@ -173,6 +208,4 @@ public final class Executor {
          }
 -        if let p = point, let pid = Apps.pidAt(p, excluding: [ownPID]) { return pid }
 -        if let last = lastPID { return last }
@@ -364,7 +456,7 @@ index 97aafea..3403a20 100644
 +        if let p = point { return windowPID(p) }
 +        return keyboardPID
      }
-@@ -182,2 +205,16 @@ public final class Executor {
+@@ -182,2 +215,16 @@ public final class Executor {
      public func execute(_ cmd: Command, mapping: Mapping?) -> ExecOutcome {
 +        execute(cmd, mapping: mapping, window: nil)
 +    }
@@ -381,22 +473,46 @@ index 97aafea..3403a20 100644
 +            }
 +        }
          let selection = selectedAll
-@@ -191,3 +228,8 @@ public final class Executor {
+@@ -191,5 +238,32 @@ public final class Executor {
          }
 -        if case .open(let name) = cmd { return open(name) }
 +        if case .open(let name) = cmd {
++            releaseAll()
 +            keyboardPID = nil
 +            observedWindow = nil
 +            lastFocused = nil
 +            return open(name)
 +        }
          // The picture travels with the wire command; the session calls copyPicture.
-@@ -234,3 +276,3 @@ public final class Executor {
+         if case .copyRegion = cmd { return copyPicture(nil) }
++        // Persistent inputs must not be implicitly released by a tap or another drag.
++        if held.button != nil {
++            switch cmd {
++            case .click, .double, .drag, .holdAt, .scroll:
++                return ExecOutcome(ok: false, error: "release_mouse_first", via: "none")
++            default: break
++            }
++        }
++        let chord: [String]
++        switch cmd {
++        case .press(let keys), .holdKeys(let keys, _): chord = keys
++        case .hold(let key): chord = [key]
++        default: chord = []
++        }
++        if case .press = cmd, chord.contains(where: { !Keys.isModifier($0) && held.keys.contains($0) }) {
++            return ExecOutcome(ok: false, error: "key_already_down", via: "none")
++        }
++        let combined = held.keys + chord
++        if combined.contains("cmd"), !Set(combined).isDisjoint(with: ["q", "tab", "space", "escape", "`"]) {
++            return ExecOutcome(ok: false, error: "unsupported_shortcut", via: "none")
++        }
+         var planHeld = held
+@@ -234,3 +308,3 @@ public final class Executor {
              do {
 -                try postAll(planned, to: .system)
 +                try postAll(planned, to: .system, cancel: cancel)
              } catch {
-@@ -240,3 +282,15 @@ public final class Executor {
+@@ -240,3 +314,15 @@ public final class Executor {
          case .background:
 -            return background(cmd, planned: planned, planHeld: planHeld, cursor: cursor, selection: selection)
 +            let focuses: Bool
@@ -413,7 +529,7 @@ index 97aafea..3403a20 100644
 +            if focuses { keyboardPID = result.ok ? lastPID : nil }
 +            return result
          }
-@@ -244,5 +298,10 @@ public final class Executor {
+@@ -244,5 +330,10 @@ public final class Executor {
 
 -    func postAll(_ evs: [OSEvent], to target: PostTarget) throws {
 +    func postAll(_ evs: [OSEvent], to target: PostTarget, cancel: DispatchSemaphore? = nil) throws {
@@ -425,23 +541,36 @@ index 97aafea..3403a20 100644
 +                    if e.kind == .sleep { continue }
 +                }
                  try poster.post(e, to: target)
-@@ -257,2 +316,3 @@ public final class Executor {
+@@ -257,2 +348,3 @@ public final class Executor {
                      held.button = e.button
 +                    pressedTarget = target
                      pressedAt = at ?? lastPoint  // `hold mouse` goes down where the last move left the pointer
-@@ -260,2 +320,3 @@ public final class Executor {
+@@ -260,2 +352,3 @@ public final class Executor {
                      held.button = nil
 +                    pressedTarget = nil
                      pressedAt = nil
-@@ -271,3 +332,4 @@ public final class Executor {
+@@ -271,3 +364,4 @@ public final class Executor {
 
 -    func background(_ cmd: Command, planned: [OSEvent], planHeld: HeldState, cursor: CGPoint?, selection: SelectedAll?) -> ExecOutcome {
 +    func background(_ cmd: Command, planned: [OSEvent], planHeld: HeldState, cursor: CGPoint?, selection: SelectedAll?,
 +                    window: WindowTarget?, cancel: DispatchSemaphore?) -> ExecOutcome {
          func fail(_ why: String) -> ExecOutcome { ExecOutcome(ok: false, error: why, via: "none", planned: planned, cursor: cursor) }
-@@ -288,3 +350,8 @@ public final class Executor {
+@@ -288,3 +382,21 @@ public final class Executor {
 
 -        guard let pid = targetPID(at: cursor) else { return fail("no_target_app") }
++        // Release to the original recipient even if focus or visibility changed.
++        switch cmd {
++        case .release, .releaseMouse, .releaseButton:
++            if planned.isEmpty { return ExecOutcome(ok: true, via: "noop", postedAt: clock.now()) }
++            guard let pid = lastPID else { return fail("no_target_app") }
++            let target: PostTarget
++            if case .release = cmd { target = .process(pid) }
++            else { target = pressedTarget ?? .process(pid) }
++            do { try postAll(planned, to: target, cancel: cancel) }
++            catch { return fail("release_failed") }
++            return ExecOutcome(ok: true, via: "pid-events", postedAt: clock.now(), planned: planned)
++        default: break
++        }
 +        guard let pid = window?.pid ?? targetPID(at: cursor) else { return fail("no_target_app") }
 +        if controller?.pid == pid { return fail("instruction_window") }
 +        if cursor == nil, let observedWindow {
@@ -449,13 +578,15 @@ index 97aafea..3403a20 100644
 +                  CFEqual(current.element, observedWindow.element) else { return fail("stale_keyboard_window") }
 +        }
          if !held.isEmpty && lastPID != pid {
-@@ -295,3 +362,3 @@ public final class Executor {
+@@ -295,3 +407,3 @@ public final class Executor {
          if let selection, case .type(let text) = cmd {
 -            return replaceSelection(selection, text: text, pid: pid, requested: nil, planned: planned)
 +            return replaceSelection(selection, text: text, pid: pid, requested: nil, planned: planned, cancel: cancel)
          }
-@@ -301,4 +368,13 @@ public final class Executor {
-         switch preferAX ? cmd : .wait(ms: 0) {
+@@ -300,5 +412,14 @@ public final class Executor {
+         // AX first.
+-        switch preferAX ? cmd : .wait(ms: 0) {
++        switch preferAX && held.isEmpty ? cmd : .wait(ms: 0) {
 +        case .scroll(_, _, let dx, let dy) where (dx == 0) != (dy == 0):
 +            if let p = cursor, let hit = app.elementOrDeepest(at: p),
 +               axScroll(hit, at: p, window: window, vertical: dx == 0, delta: dx == 0 ? dy : dx) {
@@ -468,7 +599,7 @@ index 97aafea..3403a20 100644
 +                          CFEqual(owner.element, observedWindow.element) else { break }
 +                }
                  if let out = axClick(hit, planned: planned, cursor: p) { return out }
-@@ -323,6 +399,19 @@ public final class Executor {
+@@ -323,6 +444,23 @@ public final class Executor {
 
 +        // Some apps ignore key equivalents and mouse buttons while inactive.
 +        // Limit activation to direct input on an observed target in unattended mode.
@@ -488,9 +619,13 @@ index 97aafea..3403a20 100644
 -        let t = clock.now()
          do {
 -            try postAll(planned, to: .process(pid))
-+            try postAll(planned, to: window.map { .window(pid, $0.id, origin: $0.bounds.origin) } ?? .process(pid), cancel: cancel)
++            let target = window.map { PostTarget.window(pid, $0.id, origin: $0.bounds.origin) } ?? .process(pid)
++            if let pressedTarget, planned.contains(where: { $0.kind == .mouseDrag }), pressedTarget != target {
++                return fail("drag_target_changed")
++            }
++            try postAll(planned, to: target, cancel: cancel)
          } catch {
-@@ -330,5 +419,49 @@ public final class Executor {
+@@ -330,5 +468,49 @@ public final class Executor {
          }
 -        var observed: [String: String] = ["pid": String(pid)]
 -        if let f = app.focused { observed.merge(f.summary.mapValues { $0 }, uniquingKeysWith: { a, _ in a }) }
@@ -543,13 +678,13 @@ index 97aafea..3403a20 100644
 +        }
 +        return false
      }
-@@ -428,3 +561,4 @@ public final class Executor {
+@@ -428,3 +610,4 @@ public final class Executor {
      /// whole result, even when the original text already matched.
 -    func replaceSelection(_ selection: SelectedAll, text: String, pid: pid_t, requested: AXNode?, planned: [OSEvent]) -> ExecOutcome {
 +    func replaceSelection(_ selection: SelectedAll, text: String, pid: pid_t, requested: AXNode?,
 +                          planned: [OSEvent], cancel: DispatchSemaphore? = nil) -> ExecOutcome {
          let field = selection.field
-@@ -437,9 +571,31 @@ public final class Executor {
+@@ -437,9 +620,31 @@ public final class Executor {
          let expected = Self.normalizeAXText(text)
 -        guard let attribute = [kAXSelectedTextAttribute, kAXValueAttribute].first(where: field.isSettable),
 -              field.set(attribute, text), waitForAXValue(field, matching: { Self.normalizeAXText($0) == expected }) != nil else {
@@ -557,7 +692,9 @@ index 97aafea..3403a20 100644
 -            return ExecOutcome(ok: false, error: "replacement_unverified", via: "none")
 +        func verified() -> Bool {
 +            waitForAXValue(field) { Self.normalizeAXText($0) == expected } != nil
-+        }
+         }
+-        return ExecOutcome(ok: true, via: attribute == kAXSelectedTextAttribute ? "ax-insert" : "ax-value",
+-                           postedAt: t, observed: field.summary(), planned: planned)
 +        if let attribute = [kAXSelectedTextAttribute, kAXValueAttribute].first(where: field.isSettable) {
 +            _ = field.set(attribute, text)
 +            if verified() {
@@ -582,12 +719,10 @@ index 97aafea..3403a20 100644
 +            // A retry must replace the still-selected text, never append it.
 +            if unchanged() { selectedAll = selection }
 +            return failed
-         }
--        return ExecOutcome(ok: true, via: attribute == kAXSelectedTextAttribute ? "ax-insert" : "ax-value",
--                           postedAt: t, observed: field.summary(), planned: planned)
++        }
 +        return ExecOutcome(ok: true, via: "pid-events", postedAt: clock.now(), observed: field.summary(), planned: planned)
      }
-@@ -548,11 +704,6 @@ public final class Executor {
+@@ -548,11 +753,6 @@ public final class Executor {
 
 -    /// Name -> app or folder on this Mac (OpenTarget), else a running app by
 -    /// name or bundle id. Replaceable in tests.
@@ -601,7 +736,7 @@ index 97aafea..3403a20 100644
 -        if let t = OpenTarget.resolve(name, home: fm.homeDirectoryForCurrentUser.path, isFolder: isFolder,
 +        if let t = OpenTarget.resolve(name, home: fm.homeDirectoryForCurrentUser.path, isFolder: { _ in false },
                                        list: { (try? fm.contentsOfDirectory(atPath: $0)) ?? [] }) {
-@@ -566,4 +717,9 @@ public final class Executor {
+@@ -566,4 +766,9 @@ public final class Executor {
      /// bring it forward (drive); background opens without taking focus.
 -    /// Returns an error string or nil. Replaceable in tests.
 -    public var performOpen: (OpenTarget, Bool) -> String? = { target, activate in
@@ -613,7 +748,7 @@ index 97aafea..3403a20 100644
 +    }
 +    public var performOpen: (OpenTarget, Bool) -> Result<pid_t, OpenFailure> = { target, activate in
          let ws = NSWorkspace.shared
-@@ -572,3 +728,7 @@ public final class Executor {
+@@ -572,3 +777,7 @@ public final class Executor {
          let done = DispatchSemaphore(value: 0)
 -        var failed = false
 +        var result: Result<pid_t, OpenFailure> = .failure(.failed)
@@ -622,7 +757,7 @@ index 97aafea..3403a20 100644
 +            done.signal()
 +        }
          switch target {
-@@ -576,27 +736,15 @@ public final class Executor {
+@@ -576,27 +785,15 @@ public final class Executor {
              if let browser {
 -                ws.open([url], withApplicationAt: browser, configuration: cfg) { _, e in
 -                    failed = e != nil
@@ -658,11 +793,11 @@ index 97aafea..3403a20 100644
 +        if done.wait(timeout: .now() + 5) == .timedOut { return .failure(.timeout) }
 +        return result
      }
-@@ -605,3 +753,2 @@ public final class Executor {
+@@ -605,3 +802,2 @@ public final class Executor {
      public var targetBrowser: () -> URL? = { nil }
 -    public var defaultHandler: (URL) -> URL? = { NSWorkspace.shared.urlForApplication(toOpen: $0) }
 
-@@ -658,16 +805,21 @@ public final class Executor {
+@@ -658,16 +854,21 @@ public final class Executor {
          }
 -        let t = clock.now()
 -        if let err = performOpen(target, mode == .drive) { return fail(err) }
@@ -696,17 +831,17 @@ index 97aafea..3403a20 100644
 +                lastPID = pid
 +                keyboardPID = pid
              case .folder: break
-@@ -676,3 +828,3 @@ public final class Executor {
+@@ -676,3 +877,3 @@ public final class Executor {
          var observed = ["open": kind]
 -        if mode == .drive, case .app(let path) = target, let pid = runningPID(path),
 +        if mode == .drive, case .app(let path) = target,
             let app = NSRunningApplication(processIdentifier: pid), app.bundleURL?.path == path {
-@@ -680,3 +832,3 @@ public final class Executor {
+@@ -680,3 +881,3 @@ public final class Executor {
          }
 -        return ExecOutcome(ok: true, via: "workspace", postedAt: t, observed: observed)
 +        return ExecOutcome(ok: true, via: "workspace", postedAt: clock.now(), observed: observed)
      }
-@@ -711,8 +863,2 @@ public final class Executor {
+@@ -711,8 +912,2 @@ public final class Executor {
 
 -    /// The running process for an app bundle path. Replaceable in tests.
 -    public var runningPID: (String) -> pid_t? = { path in
@@ -715,42 +850,56 @@ index 97aafea..3403a20 100644
 -    }
 -
      // MARK: element commands (press #N, type #N "...", focus #N)
-@@ -867,2 +1013,3 @@ public final class Executor {
+@@ -867,2 +1062,3 @@ public final class Executor {
          pressedAt = nil
 +        defer { pressedTarget = nil }
          switch mode {
-@@ -871,3 +1018,3 @@ public final class Executor {
+@@ -871,3 +1067,8 @@ public final class Executor {
          case .background:
 -            if let pid = lastPID { for e in evs { try? poster.post(e, to: .process(pid)) } }
-+            if let pid = lastPID { for e in evs { try? poster.post(e, to: pressedTarget ?? .process(pid)) } }
++            if let pid = lastPID {
++                for e in evs {
++                    let target = e.kind == .keyUp ? PostTarget.process(pid) : pressedTarget ?? .process(pid)
++                    try? poster.post(e, to: target)
++                }
++            }
          }
 diff --git a/app/Sources/FreefallCore/Commands.swift b/app/Sources/FreefallCore/Commands.swift
-index 9689392..1dbe4db 100644
+index 9689392..dc60973 100644
 --- a/app/Sources/FreefallCore/Commands.swift
 +++ b/app/Sources/FreefallCore/Commands.swift
 @@ -27,2 +27,5 @@ public enum Command: Equatable, Sendable {
      case move(x: Int, y: Int)
 +    case delta(x: Int, y: Int, dx: Int, dy: Int)
-+    case holdAt(x: Int, y: Int, button: MouseButton, ms: Int)
++    case holdAt(x: Int, y: Int, button: MouseButton, ms: Int?)
 +    case holdKeys(keys: [String], ms: Int)
      case click(x: Int, y: Int, button: MouseButton, count: Int)
-@@ -96,2 +99,4 @@ public enum Command: Equatable, Sendable {
+@@ -37,2 +40,3 @@ public enum Command: Equatable, Sendable {
+     case releaseMouse
++    case releaseButton(MouseButton)
+     case wait(ms: Int)
+@@ -96,2 +100,4 @@ public enum Command: Equatable, Sendable {
          case .move: return "move"
 +        case .delta: return "delta"
 +        case .holdAt, .holdKeys: return "hold"
          case .click: return "click"
-@@ -127,3 +132,4 @@ public enum Command: Equatable, Sendable {
+@@ -103,3 +109,3 @@ public enum Command: Equatable, Sendable {
+         case .hold, .holdMouse: return "hold"
+-        case .release, .releaseMouse: return "release"
++        case .release, .releaseMouse, .releaseButton: return "release"
+         case .wait: return "wait"
+@@ -127,3 +133,4 @@ public enum Command: Equatable, Sendable {
          switch self {
 -        case .move(let x, let y), .click(let x, let y, _, _), .double(let x, let y), .scroll(let x, let y, _, _):
 +        case .move(let x, let y), .click(let x, let y, _, _), .double(let x, let y), .scroll(let x, let y, _, _),
 +             .delta(let x, let y, _, _), .holdAt(let x, let y, _, _):
              return (x, y)
-@@ -153,3 +159,3 @@ public enum CommandParser {
+@@ -153,3 +160,3 @@ public enum CommandParser {
      static let verbs: Set<String> = Set([
 -        "move", "click", "double", "drag", "scroll", "type", "press", "hold", "release",
 +        "move", "delta", "click", "double", "drag", "scroll", "type", "press", "hold", "release",
          "wait", "inspect", "say", "done", "task", "note", "focus", "open", "point", "ink", "copy",
-@@ -228,2 +234,16 @@ public enum CommandParser {
+@@ -228,2 +235,16 @@ public enum CommandParser {
 
 +    /// The desktop agent sends literal text. Never interpret it as markup,
 +    /// an element reference, or a quoted string with escape sequences.
@@ -767,7 +916,7 @@ index 9689392..1dbe4db 100644
 +    }
 +
      /// Parse one line. nil for blank lines, comments and prose.
-@@ -312,2 +332,7 @@ public enum CommandParser {
+@@ -312,2 +333,7 @@ public enum CommandParser {
          switch verb {
 +        case "delta":
 +            guard tokens.count == 4, let v = nums(tokens, 4), inBounds(v[0], v[1]),
@@ -775,9 +924,13 @@ index 9689392..1dbe4db 100644
 +            else { return bad("delta needs X Y DX DY within range") }
 +            return ok(.delta(x: v[0], y: v[1], dx: v[2], dy: v[3]))
          case "move", "double":
-@@ -357,2 +382,14 @@ public enum CommandParser {
+@@ -357,7 +383,23 @@ public enum CommandParser {
              guard let first = tokens.first else { return bad("\(verb) needs KEY") }
 +            if verb == "hold", tokens.count > (first == "mouse" ? 2 : 1) {
++                if first == "mouse", tokens.count == 4, let x = Int(tokens[1]), let y = Int(tokens[2]),
++                   inBounds(x, y), let button = MouseButton(rawValue: tokens[3]) {
++                    return ok(.holdAt(x: x, y: y, button: button, ms: nil))
++                }
 +                guard let ms = Int(tokens.last!), (1...5000).contains(ms) else { return bad("hold must be 1-5000 ms") }
 +                if first == "mouse" {
 +                    guard tokens.count == 5, let x = Int(tokens[1]), let y = Int(tokens[2]), inBounds(x, y),
@@ -790,19 +943,32 @@ index 9689392..1dbe4db 100644
 +                return ok(.holdKeys(keys: keys, ms: ms))
 +            }
              if first.lowercased() == "mouse" {
+-                if verb == "release" { return ok(.releaseMouse) }
++                if verb == "release", tokens.count == 1 { return ok(.releaseMouse) }
+                 let b = tokens.count > 1 ? tokens[1].lowercased() : "left"
+                 guard let button = MouseButton(rawValue: b) else { return bad("unknown mouse button '\(tokens[1])'") }
+-                return ok(.holdMouse(button: button))
++                return ok(verb == "release" ? .releaseButton(button) : .holdMouse(button: button))
+             }
 diff --git a/app/Sources/FreefallCore/EventPlan.swift b/app/Sources/FreefallCore/EventPlan.swift
-index 9e4fd5f..fd12da6 100644
+index 9e4fd5f..b5e96db 100644
 --- a/app/Sources/FreefallCore/EventPlan.swift
 +++ b/app/Sources/FreefallCore/EventPlan.swift
-@@ -91,2 +91,26 @@ public enum EventPlanner {
+@@ -91,2 +91,32 @@ public enum EventPlanner {
          switch cmd {
 +        case .delta(let x, let y, let dx, let dy):
 +            guard let mapping else { throw PlanError.noMapping }
 +            let (gx, gy) = try g(x, y)
 +            let (mx, my) = mapping.scaleDelta(Double(dx), Double(dy))
-+            return [OSEvent(.mouseMove, x: gx, y: gy, flags: f, dx: Int(mx.rounded()), dy: Int(my.rounded()))]
++            return [OSEvent(held.button == nil ? .mouseMove : .mouseDrag, x: gx, y: gy,
++                            button: held.button ?? .left, flags: f, dx: Int(mx.rounded()), dy: Int(my.rounded()))]
 +        case .holdAt(let x, let y, let button, let ms):
 +            let (gx, gy) = try g(x, y)
++            guard let ms else {
++                held.button = button
++                return [OSEvent(.mouseMove, x: gx, y: gy, flags: f),
++                        OSEvent(.mouseDown, x: gx, y: gy, button: button, flags: f)]
++            }
 +            return [OSEvent(.mouseMove, x: gx, y: gy, flags: f),
 +                    OSEvent(.mouseDown, x: gx, y: gy, button: button, flags: f),
 +                    OSEvent(.sleep, ms: ms),
@@ -821,6 +987,17 @@ index 9e4fd5f..fd12da6 100644
 +            }
 +            return evs
          case .move(let x, let y):
+@@ -142,3 +172,3 @@ public enum EventPlanner {
+         case .press(let keys):
+-            let mods = keys.filter(Keys.isModifier)
++            let mods = keys.filter { Keys.isModifier($0) && !held.keys.contains($0) }
+             let mains = keys.filter { !Keys.isModifier($0) }
+@@ -164,2 +194,5 @@ public enum EventPlanner {
+             return [OSEvent(.mouseDown, button: button, flags: f)]
++        case .releaseButton(let button):
++            guard held.button == button else { return [] }
++            fallthrough
+         case .releaseMouse:
 diff --git a/app/Sources/freefall-client/Connect.swift b/app/Sources/freefall-client/Connect.swift
 index 1c276d6..4a92cd3 100644
 --- a/app/Sources/freefall-client/Connect.swift

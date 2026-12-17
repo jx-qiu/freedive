@@ -82,7 +82,7 @@ The client connects to `/v1/skydive` over WebSocket on loopback. You can also pr
 - Pass `--task-id ID` with a previously printed session ID to continue with its history and files. Enter a new prompt as usual. A restart preserves text memory and observes the current desktop.
 - Each instruction can take up to 1,000 action turns (`--turns`) or 180 active seconds (`--timeout`), whichever comes first. The timeout includes planning, compaction and completion checks and excludes time waiting for user input or an unlocked desktop. To allow more time, use the CLI with a longer timeout, for example `.venv/bin/python -m agent --execute --timeout 3600`. `--budget` controls the text memory estimate.
 
-The model can return **one to six actions per observation**, one per line. It can group predictable steps on the same target, such as selecting a field's contents, typing a query and pressing Return. Opening an app, clicking, scrolling, pressing a focus-changing key, waiting, inspecting or retrieving memory ends the batch so the next decision uses a fresh observation. The model reports completion or a blocker on a separate turn with `done` or `stop`.
+The model can return **one to six actions per observation**, one per line. It chooses when to end a batch for another look. For example, it can open an app, send a shortcut and type in the same response. The model reports completion or a blocker on a separate turn with `done` or `stop`.
 
 Arguments are bare. For example, a batch can replace the contents of a focused text field and submit it.
 
@@ -94,13 +94,31 @@ press enter
 
 `type` inserts everything after the first space, including both quotes in this example. Backslashes and extra spaces are literal. Use `press enter` for a line break. `open` takes the entire application name, including spaces. Virtual file commands use a single-word name followed by literal text, as in `write notes First observation`.
 
-The planner checks each command before dispatch and waits for its acknowledgment. If the target becomes stale, a command is invalid or an action fails, the planner discards the remainder of that response. Actions that already ran stay in history. You can interrupt at any time.
+The planner validates each complete command and sends it immediately. The native client runs commands in order while the model can keep generating and observing. A stale target or invalid line detected locally skips the rest of that response. A native execution failure drops queued commands and further lines until the next observation, releases held keys and buttons and appears as `input_errors`. The native queue allows 12 waiting commands. Overflow stops the instruction.
 
-Pointer and inspection commands start with the number of a current image. Historical images are read-only. For example, `click 1 220 90` targets the desktop at (220, 90), and `click 2 220 90` uses the second image’s own pixel grid. The same rule applies to `double`, `move`, `scroll` and `inspect`. Each image has its origin at the top left. A missing image or an out-of-bounds point is rejected.
+Absolute pointer and inspection commands start with the number of a current image. Historical images are read-only. For example, `click 1 220 90` targets the desktop at (220, 90), and `click 2 220 90` uses the second image’s own pixel grid. The same rule applies to `double`, `move` and `inspect`. Each image has its origin at the top left. A missing image or an out-of-bounds point is rejected.
 
 The model locates targets visually and clicks by pixel coordinates. For small targets it can request a higher-resolution crop with `inspect 2 120 80 320 240`, then click in the new image.
 
-The [action language](agent/actions.py) includes right clicks, dragging, relative movement and timed input. For example, `drag 2 310 400 to 2 310 200` drags within the keyboard window, `scroll 2 down` scrolls from its center and `hold shift+right 300` holds the chord for 300 ms. A key or button hold lasts at most five seconds. Cancellation releases held input. Both ends of a drag are checked before starting.
+The [action language](agent/actions.py) supports persistent keyboard and mouse input across turns. For example, the model can begin a modified drag in one turn.
+
+```text
+move 2 310 400
+down shift
+down mouse1
+```
+
+On a later turn it can adjust the drag and release both inputs.
+
+```text
+delta 0 -200
+up mouse1
+up shift
+```
+
+`mouse1`, `mouse2` and `mouse3` mean left, right and middle. Multiple keys and one mouse button can stay down at once. A move with the button down drags. `delta DX DY` moves relative to the agent cursor and `scroll DX DY` scrolls there. Positive values go right and down. Use `move N X Y` to establish the cursor on an image first. Release held inputs before switching targets. Opening an app, stopping, locking or disconnecting releases them automatically.
+
+`press shift+right` taps a chord. `hold shift+right 300` holds it for 300 ms. Timed holds last up to five seconds and occupy the native input queue. Use `down` and `up` to interleave other inputs. A single `drag 2 310 400 to 2 310 200` also works when both endpoints are known.
 
 The planner dispatches complete lines as they arrive and waits for a successful end event before using a final fragment. If a completed stream update is blank, it retries up to twice with a newer frame and refreshed app state. Each attempt counts toward the turn and time limits, including in preview. A transport failure ends the instruction without replaying commands.
 
@@ -112,7 +130,7 @@ Live commands run with the permissions of that shell. Terminal output is visible
 
 ## How the agent sees the desktop
 
-During an instruction, ScreenCaptureKit captures the display and the current keyboard window independently at up to 30 fps. The display streams over a loopback WebSocket. One decoder works off the event loop and keeps only the newest pending JPEG. This lets input acknowledgments and stop signals through during image processing. The [native window stream](native/WindowStream.swift) encodes in parallel and sends the selected sample over loopback when the agent observes or validates a target. A change of app, window or bounds replaces that stream.
+During an instruction, ScreenCaptureKit captures the display and the current keyboard window independently at up to 30 fps. The display streams over a loopback WebSocket. One decoder works off the event loop and keeps only the newest pending JPEG. This lets stop signals and input errors through during image processing. The [native window stream](native/WindowStream.swift) encodes in parallel and sends the selected sample over loopback when the agent observes or validates a target. A change of app, window or bounds replaces that stream.
 
 The model receives observations at turn boundaries. Matching JPEGs can reuse decoded pixels and rendered views. When the image, target and geometry are unchanged, the agent can send a short text marker for that slot. Capturing new frames locally during generation and input adds no images to the current generation.
 
@@ -122,21 +140,21 @@ The client estimates visibility from window bounds and stacking order. Transpare
 
 Image 2 normally shows the keyboard window at up to 1,280 pixels on its long edge. The client matches the app's Accessibility focus to a window owned by that process. When focus bounds are unavailable it uses the app's frontmost normal window. Before sending pointer input it rechecks the window identity and the pixels around the target. The native client maps image pixels to global macOS points using the observed window’s bounds and addresses input to that process and window. Images from other displays can have negative global coordinates.
 
-The model reads controls, text and selection state from the images. The only app metadata it receives is `keyboard_target`, `target_visibility`, `frontmost_app` and `visible_apps`. The native client uses Accessibility locally for window validation and background input. It sends an acknowledgment with the command ID, status, timing and any error. Both the action model and the completion reviewer use the images to check the result.
+The model reads controls, text and selection state from the images. The only app metadata it receives is `keyboard_target`, `target_visibility`, `frontmost_app` and `visible_apps`. The native client uses Accessibility locally for window validation and background input. Each observation reports the keys and button currently down (`held`), the number of queued and executing commands (`pending`) and, when visible, the last requested cursor location (`cursor N X Y`). Both the action model and the completion reviewer use the images to check the result.
 
 For direct mouse input the client also supplies a window number and window-relative position, following [winctl's hit-testing notes](https://github.com/NSExceptional/winctl#readme). These use an undocumented event field and an optional CoreGraphics symbol. Delivery can vary across apps and macOS releases. A successful dispatch alone does not establish that a control responded.
 
 A detail inspection temporarily replaces image 2 with a crop. The display stream already captures up to 2,560 pixels on its long edge. For an inspection of the keyboard window, the [observation request](native/freefall.patch) asks ScreenCaptureKit for up to 2,560 pixels on the next capture of that window, subject to its actual size and scale. The crop uses those extra samples while pointer actions keep the normal window coordinate mapping. A major visual change or a different target cancels the inspection.
 
-The planner checks both streams concurrently against the time macOS posted the input. A frame can qualify even if it beat the acknowledgment. Display frames without a timestamp must arrive after acknowledgment. On the window stream, changed pixels qualify immediately. For unchanged pixels the client allows two frame periods from the input for an app to redraw. It also rejects buffered window samples older than two periods. After 100 ms without an eligible sample, it requests a separate screenshot and rebinds the stream on the next observation.
+At the end of a generation the planner uses the newest available images, even if they predate the last input. It never waits for an action acknowledgment or a redraw. Startup requires a display frame, and a blank model response explicitly requests a newer one. A stalled window stream can still trigger a capture refresh independently of input.
 
-The model gets a bounding box for visible changes, separate estimated ages for the display and keyboard window and the time since the last input. It can issue `wait 200` to check again. The [paired Safari benchmark](docs/phase2b.md) measures observation latency, image age and verified task completion.
+The model gets a bounding box for visible changes, separate estimated ages for the display and keyboard window and the time since the last input was sent. It can issue `wait 200` to check again. The [paired Safari benchmark](docs/phase2b.md) measures observation latency, image age and verified task completion.
 
 ## Agent design
 
 By default the agent acts on the first observation. Pass `--plan` to request a short advisory plan from the same model before the first observation. Only the action stream can send desktop input.
 
-The model can optionally start a visual turn with a short `seen` statement to carry facts across screen changes. These reports share the task memory budget with action acknowledgments. Each acknowledgment records the command exactly as issued. The agent skips identical successive reports. The agent groups repeated notes and acknowledgments when rebuilding a context window. The database retains each action and note.
+The model can optionally start a visual turn with a short `seen` statement to carry facts across screen changes. The agent skips identical successive reports. SQLite records commands as `sent` on dispatch. A sent command does not prove that the app acted on it. The live model already has its own output, so the agent omits duplicate command text from incremental updates. Rebuilt context windows and completion reviews include the action history with repeated entries grouped.
 
 The agent keeps up to four past views in memory for the current instruction. When a window changes substantially or the target switches, it saves the preceding normal window view, or the display if no window was available. The model sees the available turn numbers. `recall 5` adds the saved view from turn 5 to the next observation for comparison. Only current images accept commands. Historical JPEGs never enter SQLite.
 
@@ -147,9 +165,9 @@ The reviewer receives neither the proposed plan nor previous review feedback. It
 - [Session](agent/__main__.py) listens to terminal input while the model streams. A correction cancels the request, closes the native connection and starts the new instruction with the same SQLite memory. A local interruption closes the current connection and drops pending commands.
 - [Desktop](agent/desktop.py) connects to a [pinned Freefall client](https://github.com/walidboulanouar/freefall/tree/e369e3ecf6733df6e6de389d2050f487c8f361cf/app) over a private loopback WebSocket. The [patch](native/freefall.patch) keeps the visual pointer independent, excludes both cursors from screen capture and routes keyboard actions to the agent's selected process. See the [Freefall license](docs/FREEFALL-LICENSE.txt).
 - [Vision](agent/vision.py) budgets images in tiles of 32 × 32 pixels. The display receives up to 768 tiles alone or 384 beside a keyboard window. The window receives up to 768 tiles when visible and 1,024 otherwise. An explicit inspection can use up to 2,048 tiles for one turn. Provider token counts can differ from these tile counts.
-- [Planner](agent/loop.py) parses complete [action lines](agent/actions.py) as they arrive. It checks the latest image before dispatch and waits for a native acknowledgment. App switches, clicks and focus changes end the action batch. The next turn uses a fresh observation before typing continues. A final fragment is usable only after successful response completion.
+- [Planner](agent/loop.py) parses complete [action lines](agent/actions.py) as they arrive. It checks the latest image before dispatch. The model can request a deliberate delay with `wait MS`. A final fragment is usable only after successful response completion.
 - [Memory](agent/memory.py) pins the latest user goal. Virtual files, notes and paged history remain available across windows. The default text budget is 12,000 estimated tokens at three UTF-8 bytes each, excluding instructions, turn metadata, images and output.
-- [Persistent sessions](agent/persistent.py) append observations at action boundaries. The [gateway](gateway/skydive_gateway.py) keeps the request open inside vLLM. With two available slots, summarization can overlap actions starting at 80% of the model context. The next window receives a fresh observation and a compact text history. See [setup and measured results](docs/sessions.md).
+- [Persistent sessions](agent/persistent.py) append observations at generation boundaries. The [gateway](gateway/skydive_gateway.py) keeps the request open inside vLLM. With two available slots, summarization can overlap actions starting at 80% of the model context. The next window receives a fresh observation and a compact text history. See [setup and measured results](docs/sessions.md).
 
 The [independent research notes](https://github.com/leezhuuuuu/skydive-research/blob/main/docs/02-architecture/model-and-inference.md) inspired the visual budgets and memory design. The gateway leaves KV cache management to vLLM. Each plan, summary and completion review uses a separate stream so its output cannot dispatch desktop input.
 
@@ -157,10 +175,10 @@ The [independent research notes](https://github.com/leezhuuuuu/skydive-research/
 
 Each completed, empty or failed action turn in `.state/metrics.jsonl` records its status, text source, recognized event counts and available token usage. The `planning`, `summaries` and `review` entries cover extra calls. Diagnostics omit prompts, images, raw events and exception messages.
 
-- `capture` records display wait, window snapshot and settling times. Display capture and window capture completion use the same native session clock. `window_minus_display_ms` is positive when the window timestamp is later.
+- `capture` records display wait, window snapshot time and dropped display frames. Display capture and window capture completion use the same native session clock. `window_minus_display_ms` is positive when the window timestamp is later.
 - `prefix_bytes` measures the text history appended before images. `context_before` and `context_tokens` give the window occupancy before and after the turn. `images_sent` and `jpeg_bytes_sent` count the uploaded images.
-- `ttft_ms` includes network and queue time. `stream_span_ms` measures the first through last text deltas. A bounded reader continues during input acknowledgments. `render_ms` measures the gateway's input rendering time.
-- `actions` records each physical command's verb, start and elapsed time, including window validation, send and acknowledgment wait when applicable. These times can overlap model output.
+- `ttft_ms` includes network and queue time. `stream_span_ms` measures the first through last text deltas. A bounded reader continues during command validation. `render_ms` measures the gateway's input rendering time.
+- `actions` records each physical command's verb, start and elapsed time, including window validation and sending when applicable. These times can overlap model output and exclude native execution.
 
 `make test` covers steering during a partial response, desktop observations, native command boundaries, interruption, compaction, and a 100-step memory test. `make pointer-test` exercises window visibility, Swift event routing, independent pointer movement and double Escape using synthetic windows and a recording backend. `make check` includes both suites, the [AppKit directory](tests/demo.py) and native dry-run commands using synthetic gray frames. These checks do not drive other apps or transmit desktop screenshots.
 

@@ -8,7 +8,7 @@ from math import ceil
 
 from PIL import Image
 
-from agent.actions import native_line, parse
+from agent.actions import Cursor, native_line, parse
 from agent.vision import Frame, Keyframes, Screen, View, action_views, fit
 
 
@@ -33,22 +33,19 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(click.point, (171, 211))
         self.assertEqual(native_line(click, .5, .5), "click 85 105")
         self.assertEqual(parse("move 1 255 127", self.view).point, (511, 255))
-        scroll = parse("scroll 1 down 0 0 480", self.view)
+        scroll = parse("scroll 0 480", self.view, cursor=Cursor(None, (512, 256), (1, 1)))
         self.assertEqual(native_line(scroll), "scroll 1 1 0 480")
         self.assertEqual(native_line(parse("double 1 85 105", self.view)), "double 171 211")
 
     def test_window_commands_use_the_selected_image_and_native_window(self):
         window = View(Frame.decode(1, jpeg(), window_id=123), 128)
         self.assertEqual(window.size, (512, 256))
-        for verb in ("click", "double", "move", "scroll"):
+        for verb in ("click", "double", "move"):
             with self.subTest(verb=verb):
-                delta = " 0 -180" if verb == "scroll" else ""
-                args = "up 85 105 180" if verb == "scroll" else "85 105"
-                display = parse(f"{verb} 1 {args}", self.view, window)
-                target = parse(f"{verb} 2 {args}", self.view, window)
-                self.assertEqual(native_line(display), f"{verb} 171 211{delta}")
-                self.assertEqual(native_line(target), f"window 123 {verb} 85 105{delta}")
-                self.assertEqual(target.ends_turn, display.ends_turn)
+                display = parse(f"{verb} 1 85 105", self.view, window)
+                target = parse(f"{verb} 2 85 105", self.view, window)
+                self.assertEqual(native_line(display), f"{verb} 171 211")
+                self.assertEqual(native_line(target), f"window 123 {verb} 85 105")
         self.assertEqual(parse("click 2 511 255", self.view, window).point, (511, 255))
         for line in ('click 1 "Save"', 'click 2 "Save"', "click 1 511 255", "click 2 512 255",
                      "inspect 2 511 255 1 2"):
@@ -72,19 +69,13 @@ class CommandTests(unittest.TestCase):
             ("right 2 3 5", "window 27 click 135 75 right"),
             ("hold 2 3 5 right 5000", "window 27 hold mouse 135 75 right 5000"),
             ("drag 2 3 5 to 2 127 63", "window 27 drag 135 75 383 191"),
-            ("delta 2 3 5 -4 5", "window 27 delta 135 75 -8 10"),
-            ("scroll 2 down", "window 27 scroll 257 129 0 42"),
-            ("scroll 2 left", "window 27 scroll 257 129 -85 0"),
         ):
             with self.subTest(line=line):
                 action = parse(line, self.view, window)
-                self.assertTrue(action.ends_turn)
                 self.assertEqual(native_line(action), wire)
         drag = parse("drag 1 3 5 to 1 10 21", self.view)
         self.assertEqual((drag.point, drag.destination), ((7, 11), (21, 43)))
         self.assertEqual(native_line(drag, .5, .5), "drag 3 5 10 21")
-        motion = parse("delta 1 3 5 -2048 2048", self.view)
-        self.assertEqual(native_line(motion, .5, .5), "delta 3 5 -2048 2048")
         for line in ("drag 2 1 1 to 2 128 0", "drag 2 1 1 to 2 0 64", "drag 2 1 1 to 1 3 4",
                      "drag 2 1 1 to 2 32", "delta 2 5 5 -2049 0",
                      "hold 2 128 0 left 1", "hold 2 1 2 middle 1", "hold 2 1 2 left 5001"):
@@ -94,38 +85,53 @@ class CommandTests(unittest.TestCase):
     def test_missing_or_invalid_image_never_falls_back_to_the_display(self):
         for action, args in (("click", "5 6"), ("double", "5 6"), ("move", "5 6"),
                              ("right", "5 6"), ("drag", "5 6 to 2 2 3"), ("hold", "5 6 right 100"),
-                             ("delta", "5 6 2 3"),
-                             ("scroll", "right 5 6 3"), ("inspect", "5 6 2 3")):
+                             ("inspect", "5 6 2 3")):
             for selector in ("", "0 ", "2 ", "3 ", "-1 "):
                 line = f"{action} {selector}{args}"
                 with self.subTest(line=line), self.assertRaises(ValueError):
                     parse(line, self.view)
 
-    def test_cross_app_commands_require_a_new_observation(self):
-        for line in (
-            "open TextEdit", "open Google Chrome", "open 微信",
-            "press cmd+l", "press cmd+s", "press cmd+shift+t",
-            "press cmd+f", "press cmd+n", "press cmd+t", "press enter", "press escape",
-            "press tab", "press shift+tab", "press ctrl+o", "press ctrl+x", "press ctrl+c", "press cmd+shift+g",
+    def test_cursor_round_trips_through_fractional_scaling(self):
+        crop = View(Frame.decode(1, jpeg(), window_id=27), 8, (34, 21, 367, 219))
+        width, height = crop.size
+        for x in range(width):
+            point = (x, x % height)
+            cursor = Cursor(27, (512, 256), crop.point(*point))
+            self.assertEqual(cursor.locate(self.view, crop)[2:], point)
+
+    def test_cursor_uses_the_correct_window_and_current_crop(self):
+        target = View(Frame.decode(1, jpeg(), window_id=27), 8, (128, 64, 384, 192))
+        cursor = Cursor(27, (512, 256), (151, 75))
+        self.assertEqual(cursor.locate(self.view, target)[2:], (11, 5))
+        for line, wire in (
+            ("down w", "hold w"), ("up w", "release w"),
+            ("down mouse1", "window 27 hold mouse 151 75 left"),
+            ("down mouse2", "window 27 hold mouse 151 75 right"),
+            ("down mouse3", "window 27 hold mouse 151 75 middle"),
+            ("up mouse1", "release mouse left"),
+            ("delta -4 5", "window 27 delta 143 85 -8 10"),
+            ("scroll 0 120", "window 27 scroll 151 75 0 120"),
         ):
             with self.subTest(line=line):
-                cmd = parse(line, self.view)
-                self.assertTrue(cmd.ends_turn)
-                self.assertIsNone(cmd.point)
-                self.assertEqual(native_line(cmd), line)
-        for line in ("click 1 5 6", "double 1 5 6", "scroll 1 down 5 6 20"):
-            self.assertTrue(parse(line, self.view).ends_turn)
+                self.assertEqual(native_line(parse(line, self.view, target, cursor)), wire)
+        for line in ("down mouse4", "down shift+w", "up a+b", "delta -2049 0",
+                     "scroll 2 down", "delta 1 3 5 -4 5", "scroll 5"):
+            with self.subTest(line=line), self.assertRaises(ValueError):
+                parse(line, self.view, target, cursor)
+        for line in ("down mouse1", "delta 2 3", "scroll 0 -5"):
+            with self.assertRaises(ValueError):
+                parse(line, self.view, cursor=cursor)  # window disappeared
+        self.assertEqual(native_line(parse("up mouse1", self.view)), "release mouse left")
 
-    def test_editing_preserves_focus(self):
-        for line in ("press cmd+a", "press cmd+c", "press cmd+v", "press up",
-                     "press down", "press cmd+z", "type hello"):
+    def test_text_and_shortcuts_round_trip(self):
+        for line in ("open TextEdit", "open Google Chrome", "open 微信", "type hello", "press cmd+l",
+                     "press cmd+s", "press shift+tab", "press ctrl+o", "press cmd+shift+g"):
             with self.subTest(line=line):
                 cmd = parse(line, self.view)
-                self.assertFalse(cmd.ends_turn)
+                self.assertIsNone(cmd.point)
                 self.assertEqual(native_line(cmd), line)
-        self.assertFalse(parse("move 1 5 6", self.view).ends_turn)
 
-    def test_bare_key_aliases_keep_batch_boundaries_and_wire_format(self):
+    def test_bare_key_aliases_keep_wire_format(self):
         for source, canonical in (
             ("press Cmd+L", "press cmd+l"),
             ("press Return", "press enter"),
@@ -146,19 +152,17 @@ class CommandTests(unittest.TestCase):
             with self.subTest(line=line), self.assertRaises(ValueError):
                 parse(line, self.view)
 
-    def test_keys_shortcuts_and_timed_chords_end_the_batch(self):
+    def test_keys_shortcuts_and_timed_chords(self):
         for key in (*"abcdefghijklmnopqrstuvwxyz0123456789", "f1", "f12", "space", "pageup",
                     "ctrl", "cmd", "shift", "option", "cmd+shift+z", "option+left", "cmd+["):
             with self.subTest(key=key):
                 action = parse(f"press {key}", self.view)
-                self.assertTrue(action.ends_turn)
                 self.assertEqual(native_line(action), action.line)
         for key, ms in (("1", 15), ("shift", 1), ("left", 5000), ("ctrl+shift+k", 100), ("a+b+space", 320)):
             with self.subTest(key=key):
                 action = parse(f"hold {key} {ms}", self.view)
                 self.assertEqual(action.verb, "press")
                 self.assertEqual(action.args, (key, ms))
-                self.assertTrue(action.ends_turn)
                 self.assertEqual(native_line(action), f"hold {key} {ms}")
         for line in ("hold a -1", "hold b 0", "hold c 5001", "hold a+a 30", "press a+b",
                      "hold a+b+c+d 100", "press f13", "press cmd+l 3000", "hold cmd+q 20",
@@ -366,15 +370,12 @@ class VisionTests(unittest.TestCase):
         normal = View(first, 768)
         region = (40, 40, 140, 130)
         detail = View(first, 2048, region)
-        screen.posted_at = 1.5
-        self.assertFalse(screen.after_action(first))
         with patch.object(Image, "open", side_effect=AssertionError("decoded twice")):
             screen.push(2, bytes(bytearray(data)), captured=2.0)
         second = screen.current
         self.assertIsNot(first, second)
         self.assertEqual((first.seq, first.captured), (1, 1.0))
         self.assertEqual((second.seq, second.captured), (2, 2.0))
-        self.assertTrue(screen.after_action(second))
         self.assertIs(View(second, 768).jpeg, normal.jpeg)
         self.assertIs(View(second, 2048, region).jpeg, detail.jpeg)
         self.assertIs(View(second, 2048).jpeg, first.source)

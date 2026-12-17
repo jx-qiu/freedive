@@ -31,7 +31,7 @@ The probe sends synthetic color cards. It checks visual continuity, reuse of an 
 
 ## What persists
 
-The native client captures the display continuously during the instruction. After an action batch, the agent takes the latest eligible observation, respecting the native acknowledgment and freshness checks. It never feeds video into an ongoing decode.
+The native client captures the display continuously during the instruction. Each completed generation can start another observation while the native queue is executing earlier commands. The agent uses the latest available images and reports held inputs, queue depth and the last requested cursor location. Earlier inputs may still be pending or invisible in the images. It never feeds video into an ongoing decode.
 
 - One WebSocket owns one resumable vLLM generation request per context window. The first turn includes the instructions, goal, working memory and current images. Later turns append new events and observation metadata through `StreamingInput`.
 - For each current image slot, the client compares the window identity, crop, dimensions and exact JPEG bytes with the previous turn. An unchanged slot becomes a short text marker. A recalled historical image always travels in full. A new window starts with full current images.
@@ -40,7 +40,7 @@ The native client captures the display continuously during the instruction. Afte
 - The gateway reserves 4,096 output tokens before admitting an update. If the update cannot fit, it declines it before decoding. The client finishes compaction and observes again. A first observation that cannot fit is an error.
 - Completion review, stopping and steering release the engine request. A rejected completion starts a fresh window. A connection failure stops the run so the agent cannot silently replay an action. The gateway expires an idle connection after 120 seconds.
 
-The gateway uses greedy decoding with reasoning disabled. The client checks each action and enforces observation boundaries locally. All streams use the gateway's 4,096-token output limit.
+The gateway uses greedy decoding with reasoning disabled. The client checks each action before sending it. Only the first frame and a retry after empty model output require a new display frame. All streams use the gateway's 4,096-token output limit.
 
 In `.state/metrics.jsonl`, look for `backend=session`, `context_before`, `context_tokens`, `context_limit`, `images_sent`, `jpeg_bytes_sent` and `render_ms`. Session input usage counts the incremental update. A reset to zero in `context_before` marks a new window.
 

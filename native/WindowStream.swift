@@ -11,36 +11,30 @@ struct WindowSample {
 /// delayed callbacks from a previous window can never wake a new reader.
 final class WindowSamples: @unchecked Sendable {
     private(set) var latest: WindowSample?
-    private var previous: Data?
-    private var waiter: (cutoff: Double, preferChangeUntil: Double, receive: (WindowSample?) -> Void)?
+    private var waiter: ((WindowSample?) -> Void)?
 
     func publish(_ sample: WindowSample) {
         if let latest, latest.captured >= sample.captured { return }
         latest = sample
-        select()
+        let pending = waiter
+        waiter = nil
+        pending?(sample)
     }
 
-    func read(after: Double?, now: Double, receive: @escaping (WindowSample?) -> Void) {
-        // A fresh timestamp alone can precede the app's first redraw. Prefer
-        // changed pixels for two frame periods, measured from input posting.
-        let interval = 2.0 / 30
+    func read(now: Double, receive: @escaping (WindowSample?) -> Void) {
         expire()
-        waiter = (max(after ?? 0, now - interval), (after ?? -interval) + interval, receive)
-        select()
-    }
-
-    private func select() {
-        guard let waiter, let latest, latest.captured > waiter.cutoff,
-              latest.captured >= waiter.preferChangeUntil || latest.jpeg != previous else { return }
-        previous = latest.jpeg
-        self.waiter = nil
-        waiter.receive(latest)
+        // Reject a stalled capture source independently of input timing.
+        if let latest, latest.captured > now - 2.0 / 30 {
+            receive(latest)
+        } else {
+            waiter = receive
+        }
     }
 
     func expire() {
         let pending = waiter
         waiter = nil
-        pending?.receive(nil)
+        pending?(nil)
     }
 }
 
@@ -110,11 +104,11 @@ final class WindowStream: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
-    func next(after: Double?) async -> WindowSample? {
+    func next() async -> WindowSample? {
         await withCheckedContinuation { continuation in
             queue.async { [samples, queue, clock] in
                 let timeout = DispatchWorkItem { samples.expire() }
-                samples.read(after: after, now: clock.now()) { sample in
+                samples.read(now: clock.now()) { sample in
                     timeout.cancel()
                     continuation.resume(returning: sample)
                 }
@@ -170,7 +164,7 @@ final class WindowCapture {
         }
         guard let stream = active else { return nil }
         let detail = request?.detail_window == id
-        if !detail, let fresh = await stream.next(after: request?.after) {
+        if !detail, let fresh = await stream.next() {
             guard active === stream else { return nil }
             return (fresh, stream.target)
         }

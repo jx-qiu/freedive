@@ -51,7 +51,6 @@ class WebKit(Screen):
         self.page = await self.context.new_page()
         await self.page.goto(workspace.url)
         self.current = self.keyboard_window = None
-        self.ack_seq = -1
 
     async def observe(self, *, after_seq=-1):
         await asyncio.sleep(.08)

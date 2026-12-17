@@ -36,7 +36,6 @@ struct WindowTarget {
 
 struct ObservationRequest: Decodable {
     let detail_window: CGWindowID?
-    let after: Double?
 }
 
 /// The agent routes keys independently of the user's frontmost app.
@@ -46,6 +45,8 @@ struct DesktopObservation: Encodable {
     let target_visibility: String?
     let visible_apps: [String]?
 
+    var held: [String] = []
+    var pending = 0
     var keyboard_window: Data?
     var window_captured: Double?
     var window_capture_ms: Double?

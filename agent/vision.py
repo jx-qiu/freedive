@@ -57,7 +57,7 @@ class Frame:
     def decode(cls, seq, jpeg, *, window_id=None, captured=None, encoding_s=0, grid=None,
                previous=None, received=None):
         local_time = (monotonic() if received is None else received) - encoding_s
-        # Idle samples advance the barrier without repeating image processing.
+        # Reuse identical frames without repeating image processing.
         if (previous and previous.window_id == window_id and previous.source == jpeg
                 and (not grid or tuple(grid) == previous.pixels.size) and previous.detail is None):
             return replace(previous, seq=seq, captured=captured, local_time=local_time,
@@ -122,8 +122,6 @@ class Screen:
         self.updated = asyncio.Event()
         self.stopped = asyncio.Event()
         self.reason = "User interrupted"
-        self.posted_at = None
-        self.ack_seq = -1
         self.detail_window = None
         self.observation_metrics = {}
         self.dispatch_metrics = {}
@@ -146,24 +144,15 @@ class Screen:
             raise RuntimeError(self.reason)
         latest = self.current
         targets_window = command.window_id is not None or (
-            self.keyboard_window is not None and command.verb in {"type", "press"})
-        if not targets_window and observed.stale(latest, command):
+            self.keyboard_window is not None and command.verb in {"type", "press", "down"} and not command.point)
+        if command.verb != "up" and not targets_window and observed.stale(latest, command):
             return "Stale target. Observe again."
-        error = await self.dispatch(command, latest)
-        if not error:
-            self.ack_seq = max(self.ack_seq, self.current.seq)
-        return error
-
-    def after_action(self, frame: Frame) -> bool:
-        # A frame can arrive before its action's ACK or be in flight when input is posted.
-        if self.posted_at is not None and frame.captured is not None:
-            return frame.captured > self.posted_at
-        return frame.seq > self.ack_seq
+        return await self.dispatch(command, latest)
 
     async def latest(self, timeout: float = 8, *, after_seq: int = -1) -> Frame:
         async with asyncio.timeout(timeout):
             while not self.stopped.is_set():
-                if self.current and self.current.seq > after_seq and self.after_action(self.current):
+                if self.current and self.current.seq > after_seq:
                     return self.current
                 self.updated.clear()
                 await self.updated.wait()

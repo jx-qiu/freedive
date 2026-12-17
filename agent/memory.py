@@ -131,7 +131,7 @@ class Memory:
 
     @staticmethod
     def _group_actions(lines):
-        """Display repeated notes and receipts once. Keep the original events for history."""
+        """Display repeated notes and sent commands once. Keep the original events for history."""
         def distinct_notes():
             last_note = None
             for line in lines:
@@ -143,16 +143,18 @@ class Memory:
                 yield line
 
         for body, group in groupby(distinct_notes(), lambda line: line.partition("] ")[2]):
-            if not body.startswith("acked: "):
+            if not body.startswith("sent: "):
                 yield from group
                 continue
             first = next(group)
             repeats = sum(1 for _ in group)
-            yield first if not repeats else first.replace("acked:", f"acked ×{repeats + 1}:", 1)
+            yield first if not repeats else first.replace("sent:", f"sent ×{repeats + 1}:", 1)
 
-    def _tail(self, after: int, limit: int, count: int | None = None, through: int = 2**63 - 1) -> str:
+    def _tail(self, after: int, limit: int, count: int | None = None, through: int = 2**63 - 1, *, live=False) -> str:
         lines = []
         for _, line in self._events(after, through, newest_first=True):
+            if live and line.partition("] ")[2].startswith("sent: "):
+                continue
             limit -= _size(line)
             if limit < 0 or (count is not None and len(lines) >= count):
                 break
@@ -192,8 +194,8 @@ class Memory:
         return self._db.execute("SELECT coalesce(max(id),0) FROM events WHERE task=?", (self.task_id,)).fetchone()[0]
 
     def since(self, cursor: int) -> str:
-        """Receipts and feedback since the previous observation was submitted."""
-        return self._tail(cursor, self._limit)
+        """The live stream already contains the model’s commands."""
+        return self._tail(cursor, self._limit, live=True)
 
     async def _summarize(self, summarize, header, summary, lines):
         try:
