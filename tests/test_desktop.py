@@ -113,7 +113,7 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
     async def test_backpressure_waits_for_a_slot_and_takeover_cancels_input(self):
         async with connected() as (screen, pipe, _):
             frames, _ = await observe(screen, pipe)
-            command = parse("wait 100", action_views(frames))
+            command = parse("hold right 100", action_views(frames))
             for _ in range(12):
                 await screen.act(command, frames[0])
                 await pipe.receive("input")
@@ -208,7 +208,7 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
     async def test_lock_clears_receipts_and_resume_uses_fresh_displays(self):
         async with connected() as (screen, pipe, _):
             frames, _ = await observe(screen, pipe)
-            cmd = parse("wait 250", action_views(frames))
+            cmd = parse("hold space 250", action_views(frames))
             task = asyncio.create_task(screen.dispatch_and_wait(cmd, frames[0]))
             await pipe.receive("input")
             pipe.event("paused")

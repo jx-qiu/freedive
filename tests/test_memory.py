@@ -158,24 +158,30 @@ class MemoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(m.context(), goal + "Summary: Done.\n")
         self.assertEqual(m.history(2), "[1] click 1 2 3\n[2] press enter\n")
 
-    async def test_saved_seen_events_stay_in_sqlite_only(self):
+    async def test_retired_commands_stay_in_sqlite_only(self):
         m = self.memory()
         m.record("sent", "click 1 2 3")
         m.record("seen", "Unverified claim.")
         m.note("Keep this.")
+        m.record("sent", "wait 5000")
+        m.record("dry-run", "wait 5000")
+        m.record("unconfirmed input", "wait 5000")
+        m.record("sent", "type wait 500")
         m.close()
 
         resumed = self.memory(recent=0)
         summarize = AsyncMock(return_value="Done.")
-        for text in (resumed.context(), resumed.since(0), resumed.since(0, interrupted=True)):
-            self.assertNotIn("Unverified claim.", text)
+        views = [resumed.context(), resumed.since(0), resumed.since(0, interrupted=True)]
         self.assertTrue(await rotate(resumed, summarize))
-        self.assertNotIn("Unverified claim.", summarize.await_args.args[0])
-        self.assertEqual(resumed.history(2), "[1] click 1 2 3\n[3] note Keep this.\n")
+        for text in [*views, summarize.await_args.args[0]]:
+            self.assertNotIn("Unverified claim.", text)
+            self.assertNotIn("wait 5000", text)
+        self.assertEqual(resumed.history(3), "[1] click 1 2 3\n[3] note Keep this.\n[7] type wait 500\n")
         db = sqlite3.connect(self.path)
         self.addCleanup(db.close)
         self.assertEqual(db.execute("SELECT kind, body FROM events WHERE id=2").fetchone(),
                          ("seen", "Unverified claim."))
+        self.assertEqual(db.execute("SELECT count(*) FROM events WHERE body='wait 5000'").fetchone(), (3,))
 
     async def test_rebuilt_commands_use_the_original_dsl_after_resume_and_rollover(self):
         m = self.memory(recent=2)
@@ -208,7 +214,7 @@ class MemoryTests(unittest.IsolatedAsyncioTestCase):
     async def test_fold_loops_and_feedback_before_trimming_or_summarizing(self):
         m = self.memory(budget=160, recent=0)
         m.note("An earlier result.")
-        cycle = [("sent", "click 1 2 3"), ("sent", "wait 100"), ("inspect", "inspect 1 2 3 4 5"),
+        cycle = [("sent", "click 1 2 3"), ("sent", "press tab"), ("inspect", "inspect 1 2 3 4 5"),
                  ("sent", "press escape")]
         for i in range(17):
             for kind, action in cycle:
@@ -227,7 +233,7 @@ class MemoryTests(unittest.IsolatedAsyncioTestCase):
         for prompt in (context, summarize.await_args.args[0]):
             self.assertLessEqual(len(prompt.encode()), 480)
             self.assertIn("note An earlier result.", prompt)
-            self.assertIn("[4 lines ×17]\nclick 1 2 3\nwait 100\ninspect 1 2 3 4 5\npress escape", prompt)
+            self.assertIn("[4 lines ×17]\nclick 1 2 3\npress tab\ninspect 1 2 3 4 5\npress escape", prompt)
             self.assertEqual(prompt.count("feedback: Invalid command"), 1)
             self.assertIn("retrieved: Exact answer.\nnote Different result.", prompt)
         self.assertEqual(m.history(16), page)

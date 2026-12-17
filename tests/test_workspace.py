@@ -60,46 +60,26 @@ class HeadlessTests(IsolatedAsyncioTestCase):
                 await screen.dispatch(cmd, None)
         screen.page.keyboard.press.assert_not_awaited()
 
-    async def test_wait_queues_input_but_observations_continue(self):
+    async def test_observations_return_fresh_frames_without_input(self):
         screen = WebKit(None)
-        screen.page = Mock(keyboard=AsyncMock(), screenshot=AsyncMock(return_value=jpeg()))
-        started, release = asyncio.Event(), asyncio.Event()
+        screen.page = Mock(screenshot=AsyncMock(side_effect=[jpeg("red"), jpeg("blue")]))
+        with patch("tests.headless.asyncio.sleep"):
+            (first,), _ = await screen.observe()
+            (second,), state = await screen.observe()
+        self.assertEqual((first.seq, second.seq), (1, 2))
+        self.assertNotEqual(first.source, second.source)
+        self.assertEqual(state["pending"], 0)
 
-        async def pause(seconds):
-            if seconds == .25:
-                started.set()
-                await release.wait()
-
-        with patch("tests.headless.asyncio.sleep", side_effect=pause):
-            async with asyncio.timeout(1):
-                await screen.dispatch(Command("type", ("first",), ""), None)
-                await screen.dispatch(Command("wait", (250,), ""), None)
-                await screen.dispatch(Command("type", ("second",), ""), None)
-                await started.wait()
-                _, state = await screen.observe()
-                self.assertEqual(state["pending"], 2)
-                screen.page.keyboard.insert_text.assert_awaited_once_with("first")
-                with self.assertRaises(Boundary):
-                    await screen.dispatch(Command("press", ("cmd+s",), ""), None)
-                release.set()
-                await screen.worker
-                screen.page.keyboard.insert_text.assert_awaited_with("second")
-                self.assertFalse(screen.pending)
-
-    async def test_trial_cleanup_drops_pending_commands_and_surfaces_worker_errors(self):
+    async def test_cancelled_hold_releases_pointer(self):
         screen = WebKit(None)
-        screen.page = Mock(keyboard=AsyncMock())
-        await screen.dispatch(Command("wait", (1000,), ""), None)
-        await screen.dispatch(Command("type", ("old",), ""), None)
-        await screen.cancel_inputs()
-        screen.page.keyboard.insert_text.assert_not_awaited()
-        screen.page.keyboard.insert_text.side_effect = RuntimeError("page lost")
-        await screen.dispatch(Command("wait", (1,), ""), None)
-        await screen.dispatch(Command("type", ("new",), ""), None)
-        await asyncio.wait_for(screen.stopped.wait(), 1)
-        with self.assertRaisesRegex(RuntimeError, "page lost"):
-            await screen.cancel_inputs()
-        screen.page.keyboard.insert_text.assert_awaited_once_with("new")
+        screen.page = Mock(mouse=AsyncMock())
+        cmd = Command("hold", (30, 40, "left", 250), "", 1)
+        with patch("tests.headless.asyncio.sleep", side_effect=asyncio.CancelledError) as sleep:
+            with self.assertRaises(asyncio.CancelledError):
+                await screen.dispatch(cmd, None)
+        sleep.assert_awaited_once_with(.25)
+        screen.page.mouse.down.assert_awaited_once()
+        screen.page.mouse.up.assert_awaited_once()
 
 
 class LiveBoundaryTests(IsolatedAsyncioTestCase):
@@ -120,11 +100,12 @@ class LiveBoundaryTests(IsolatedAsyncioTestCase):
         self.guard = self.enterContext(patch("tests.live_workspace.fixture_guard", return_value=self.fixture))
         self.send = self.screen.dispatch_and_wait = AsyncMock(return_value=None)
 
-    async def test_wait_acknowledged_before_later_inputs(self):
-        cmd = Command("wait", (250,), "wait 250")
-        await self.screen.act(cmd, self.screen.current)
-        self.send.assert_awaited_once_with(cmd, self.screen.current)
-        self.guard.assert_not_awaited()
+    async def test_timed_hold_checked_before_dispatch(self):
+        cmd = Command("hold", (80, 100, "left", 250), "", 9)
+        frame = self.screen.frames[9]
+        await self.screen.act(cmd, frame)
+        self.guard.assert_awaited_once_with("check", "Work queue")
+        self.send.assert_awaited_once_with(cmd, frame)
 
     async def test_latency_fixture_masks_other_displays_overlays_and_chrome(self):
         screen = MaskedSafari(execute=True)

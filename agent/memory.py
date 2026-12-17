@@ -127,7 +127,9 @@ class Memory:
         cap = self._limit // 4 - 1
         rows = self._db.execute(
             "SELECT id, kind, substr(body, 1, ?) FROM events "
-            "WHERE task=? AND id>? AND id<=? AND kind <> 'seen' ORDER BY id DESC",
+            "WHERE task=? AND id>? AND id<=? AND kind <> 'seen' "
+            "AND NOT (kind IN ('sent', 'dry-run', 'unconfirmed input') AND body GLOB 'wait *') "
+            "ORDER BY id DESC",
             (cap + 1, self.task_id, after, through),
         )
         for event_id, kind, text in rows:

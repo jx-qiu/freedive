@@ -101,7 +101,7 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("ask the user to uncover", " ".join(system.split()).lower())
             self.assertNotIn("stop", prompt)
 
-    async def test_narration_is_invalid_and_only_eos_passively_observes(self):
+    async def test_narration_is_invalid_and_empty_responses_still_observe(self):
         model = Model(["seen", ": private observation"], [], ["seen Pending\npress a"], ["done Checked"])
         agent = self.agent(model, turns=4)
         self.assertEqual(await agent.run(), "Checked")
@@ -159,7 +159,7 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("press enter", model.requests[1][1])
 
     async def test_quoted_key_feedback_preserves_the_prior_receipt(self):
-        model = Model(["type Maya\n", lambda: self.screen.push(2, jpeg("black")), 'press "enter"\nwait 100'],
+        model = Model(["type Maya\n", lambda: self.screen.push(2, jpeg("black")), 'press "enter"\npress a'],
                       ["press enter"], ["done Submitted"])
         self.assertEqual(await self.agent(model).run(), "Submitted")
         system, retry, _ = model.requests[1]
@@ -204,21 +204,24 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(goal=goal):
                 self.assertEqual(await requests(goal), baseline)
 
-    async def test_eos_while_pending_observes_again_without_adding_history(self):
+    async def test_passive_turns_while_pending_do_not_add_input_or_history(self):
         frames = tuple(self.screen.frames.values())
         self.screen.observe = AsyncMock(side_effect=[
             (frames, {"pending": n}) for n in (0, 2, 1, 0, 0)
         ])
-        model = Model(["click 1 40 20\nwait 100\npress a"], [], [], ["done Done"])
+        model = Model(["click 1 40 20\npress a"], ["."], [], ["done Done"])
         agent = self.agent(model, turns=4)
         self.assertEqual(await agent.run(), "Done")
-        for system, prompt, _ in model.requests[1:3]:
+        for system, prompt, _ in model.requests[1:]:
             self.assertIn("Last input sent", prompt)
-            self.assertIn("Return no text to observe again", prompt)
+            self.assertIn("single period (.)", prompt)
+            self.assertNotIn("wait", system + prompt)
             self.assertNotIn("seen", system + prompt)
             self.assertNotIn("cursor ", prompt)
+        self.assertEqual([len(m["actions"]) for m in agent.metrics], [2, 0, 0, 0])
+        self.assertEqual(self.screen.dispatch.await_count, 2)
         self.assertEqual(self.memory.history(10).splitlines(), [
-            "[1] click 1 40 20", "[2] wait 100", "[3] press a", "[4] reported: Done",
+            "[1] click 1 40 20", "[2] press a", "[3] reported: Done",
         ])
 
     async def test_identical_sent_actions_are_grouped_in_context_only(self):
@@ -325,33 +328,50 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(RuntimeError, r"Turn limit \(1\)"):
             await self.agent(Model([]), turns=1).run()
 
-    async def test_wait_is_queued_between_inputs_before_generation_finishes(self):
-        commands = ["press a", "wait 10000", "press b"]
+    async def test_inputs_stream_before_generation_finishes(self):
+        commands = ["press a", "hold shift 100", "press b"]
 
         def check_dispatch():
             self.assertEqual([c.args[0].line for c in self.screen.dispatch.await_args_list], commands)
 
-        model = Model(["press a\nwa", "it 10000\npress b\n", check_dispatch], ["done Checked"])
+        model = Model(["press a\nho", "ld shift 100\npress b\n", check_dispatch], ["done Checked"])
         agent = self.agent(model)
         self.assertEqual(await asyncio.wait_for(agent.run(), 1), "Checked")
-        self.assertIn("press a\nwait 10000\npress b", model.checks[-1][1])
-        self.assertEqual(agent.metrics[0]["actions"][1]["wait_ms"], 10000)
+        self.assertIn("\n".join(commands), model.checks[-1][1])
+        self.assertEqual(agent.metrics[0]["actions"][1]["verb"], "hold")
 
-    async def test_consecutive_waits_do_not_count_as_physical_input(self):
-        model = Model(["wait 5000\nwait 80"], [], ["done OK"])
+    async def test_wait_cannot_delay_or_dispatch_a_following_action(self):
+        model = Model(["wait 5000\npress a"], ["done OK"])
         agent = self.agent(model)
         self.assertEqual(await asyncio.wait_for(agent.run(), 1), "OK")
-        self.assertEqual([c.args[0].line for c in self.screen.dispatch.await_args_list],
-                         ["wait 5000", "wait 80"])
+        self.screen.dispatch.assert_not_awaited()
+        self.assertEqual(agent.metrics[0]["status"], "rejected")
         self.assertNotIn("Last input sent", model.requests[1][1])
         self.assertIsNone(agent.metrics[0]["first_action_ms"])
+
+    async def test_period_is_standalone_and_stops_streamed_dispatch(self):
+        model = Model([".\n", "press a"], ["type .\n.\n", "press b"], ["done Checked"])
+        agent = self.agent(model)
+        self.assertEqual(await agent.run(), "Checked")
+        self.assertEqual([m["status"] for m in agent.metrics], ["rejected", "ok", "ok"])
+        for line, m in enumerate(agent.metrics[:2], 1):
+            self.assertEqual(m["rejections"], [{"line": line, "reason": "observe_mixed"}])
+        self.screen.dispatch.assert_awaited_once()
+        self.assertEqual(self.screen.dispatch.await_args.args[0].line, "type .")
+
+    async def test_period_drains_the_stream_and_propagates_transport_errors(self):
+        agent = self.agent(Model([".\n", ConnectionError("cut off")]))
+        with self.assertRaisesRegex(ConnectionError, "cut off"):
+            await agent.run()
+        self.assertEqual(agent.metrics[0]["status"], "failed")
+        self.screen.dispatch.assert_not_awaited()
 
     async def test_zero_action_turns_observe_latest_without_waiting_for_a_redraw(self):
         def update():
             self.screen.push(2, jpeg("red"))
             self.screen.push(3, jpeg("black"))
 
-        model = Model([], [], [], [update], ["done Checked"])
+        model = Model(["."], [" .\r", "\n"], [], [".", update], ["done Checked"])
         agent = self.agent(model, turns=5)
         self.assertEqual(await asyncio.wait_for(agent.run(), 1), "Checked")
         self.assertEqual([m["frame"] for m in agent.metrics], [1, 1, 1, 1, 3])
@@ -361,19 +381,19 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         self.screen.dispatch.assert_not_awaited()
 
     async def test_zero_action_turns_count_toward_the_normal_limit(self):
-        agent = self.agent(Model([], [], [], []), turns=4)
+        agent = self.agent(Model(["."], [], ["."], []), turns=4)
         with self.assertRaisesRegex(RuntimeError, r"Turn limit \(4\)"):
             await asyncio.wait_for(agent.run(), 1)
         self.assertEqual([m["turn"] for m in agent.metrics], [1, 2, 3, 4])
         self.assertEqual(self.memory.history(10), "")
         self.screen.dispatch.assert_not_awaited()
 
-    async def test_preview_continues_through_eos_and_whitespace(self):
+    async def test_preview_continues_through_passive_turns(self):
         self.screen.dry_run = True
-        model = Model([], [" \t\n"], ["click 1 12 20"])
-        agent = self.agent(model)
+        model = Model(["."], [], [" \t\n"], ["click 1 12 20"])
+        agent = self.agent(model, turns=4)
         self.assertIn("Dry run", await asyncio.wait_for(agent.run(), 1))
-        self.assertEqual([len(m["actions"]) for m in agent.metrics], [0, 0, 1])
+        self.assertEqual([len(m["actions"]) for m in agent.metrics], [0, 0, 0, 1])
         self.screen.dispatch.assert_awaited_once()
 
     async def test_failed_stream_does_not_flush_an_unterminated_action(self):

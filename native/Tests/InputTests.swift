@@ -113,6 +113,7 @@ struct InputTests {
         var posted = [CGEvent]()
         let executor = InputExecutor(live: false) { posted.append($0) }
         try await executor.execute("open Example Application", display: nil)
+        await #expect(throws: InputError.invalidCommand) { try await executor.execute("wait 100", display: nil) }
         await #expect(throws: InputError.invalidCommand) { try await executor.execute("open /tmp", display: nil) }
         await #expect(throws: InputError.invalidCommand) { try await executor.execute("click 1 2", display: nil) }
         await #expect(throws: InputError.invalidCommand) { try await executor.execute("click 1600 0", display: secondary) }

@@ -150,7 +150,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.args.turns = 3
         await self.start()
         _, tokens, _ = await self.request()
-        tokens.put_nowait("click 1 20 30\nwait 10000\n")
+        tokens.put_nowait("click 1 20 30\nhold space 500\n")
         tokens.put_nowait(None)
         _, partial, closed = await self.request()
         self.model.used = 10
@@ -176,7 +176,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         tokens.put_nowait("done Verified")
         tokens.put_nowait(None)
         await asyncio.wait_for(screen.closed.wait(), 2)
-        self.assertEqual(screen.actions, ["click 1 20 30", "wait 10000"])
+        self.assertEqual(screen.actions, ["click 1 20 30", "hold space 500"])
         self.enter("/quit")
         await asyncio.wait_for(self.task, 2)
         metrics = (self.state / "metrics.jsonl").read_text().splitlines()

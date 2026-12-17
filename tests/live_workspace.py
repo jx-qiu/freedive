@@ -186,10 +186,7 @@ class Safari(Desktop):
         await self.check()
 
     async def dispatch(self, cmd, frame):
-        # Serialize only this guarded harness. Each input must pass its own
-        # foreground checks after all earlier gestures and waits have finished.
-        if cmd.verb == "wait":
-            return await self.dispatch_and_wait(cmd, frame)
+        # Recheck the foreground after the preceding gesture has finished.
         fixture = await self.check()
         if cmd.verb == "open":
             app, = cmd.args

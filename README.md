@@ -85,10 +85,10 @@ The client connects to `/v1/skydive` over WebSocket on loopback. You can also pr
 - Omit `--execute` for preview. Omit `--task` for the live instruction panel or preview terminal prompt. A noninteractive invocation runs one instruction and needs `--task`.
 - Pass `--task-id ID` with the session ID shown in the panel or terminal to continue with its history and files. Enter a new prompt as usual. A restart preserves text memory and observes the current desktop.
 - Each instruction gets up to **10,000 turns** (`--turns`) by default, with no overall time limit. `--budget` controls the text memory estimate.
-- To cap an instruction at 15 active minutes, run `make live SKYDIVE_TIMEOUT=900` or pass `--timeout 900` to the CLI. The flag overrides `SKYDIVE_TIMEOUT`. The cap includes planning, model requests, deliberate waits, compaction and completion checks. Time waiting for user input or an unlocked desktop is excluded.
+- To cap an instruction at 15 active minutes, run `make live SKYDIVE_TIMEOUT=900` or pass `--timeout 900` to the CLI. The flag overrides `SKYDIVE_TIMEOUT`. The cap includes planning, model requests, input, compaction and completion checks. Time waiting for user input or an unlocked desktop is excluded.
 - Individual display and model requests still have deadlines. A timeout stops the instruction and identifies what timed out. The agent never automatically replays sent input.
 
-The model can return **zero to six actions per observation**, one per line. Ending the response immediately (EOS) requests the latest available images without sending input. For example, it can open an app, send a shortcut and type in the same response. The model reports completion or a blocker on a separate turn with `done` or `stop`.
+The model can return **up to six actions per observation**, one per line. To observe again without acting, it returns a single period (`.`) as the entire response. The model reports completion or a blocker on a separate turn with `done` or `stop`.
 
 Arguments are bare. For example, a batch can replace the contents of a focused text field and submit it.
 
@@ -148,17 +148,7 @@ The model specifies coordinates in local image pixels. [Display mapping](native/
 
 The [executor](native/Client/InputExecutor.swift) posts tagged events to the system HID stream. Literal typing uses layout-aware keystrokes with Unicode fallback. The [event tap](native/Client/Takeover.swift) ignores the agent’s own tagged events and yields to physical input.
 
-`wait MS` inserts a delay of 1 to 10,000 milliseconds into the native input queue. For example, this sequence gives the first keypress at least half a second to take effect.
-
-```text
-press a
-wait 500
-press b
-```
-
-The delay starts when the wait reaches the front of the queue, after earlier commands finish. Later inputs follow in order, even if they arrive in another turn. Consecutive waits add up. Each wait counts toward the batch limit and stays in `pending` until it finishes. Stopping the task or locking the desktop cancels the delay and discards queued inputs.
-
-Generation and observation continue during a wait. To check the screen before deciding what to send next, end the response. The agent checks completion only after observing an empty queue.
+If a later input depends on a visual change, the model ends the batch and checks the next observation. It can return `.` on successive turns until the screen is ready. Each turn samples the latest available frames, which can be unchanged. A period never enters the input queue, delays other commands or releases held inputs. The agent checks completion only after observing an empty queue.
 
 See the [historical Safari benchmark](docs/phase2b.md) for earlier measurements of observation latency and task completion.
 
@@ -166,7 +156,7 @@ See the [historical Safari benchmark](docs/phase2b.md) for earlier measurements 
 
 By default the agent acts on the first observation. Pass `--plan` to request a short advisory plan from the same model before the first observation. Only the action stream can send desktop input.
 
-To observe again without acting, the model ends its response immediately (EOS). This adds no entry to task memory. The model can explicitly save a fact with `note FACT`. SQLite records commands as `sent` on dispatch. A sent command does not prove that the app acted on it.
+Passive turns (`.` or immediate EOS) add no entry to task memory. The model can explicitly save a fact with `note FACT`. SQLite records commands as `sent` on dispatch. A sent command does not prove that the app acted on it.
 
 The live model already has its own output, so incremental updates skip echoes of commands and notes. They still include retrieval results and feedback. Rebuilt context windows and completion reviews preserve the action syntax, group repeated command sequences and keep one copy of repeated errors. Explicit `history` pages include event IDs for pagination.
 
@@ -191,7 +181,7 @@ Every live and preview instruction creates a directory under `.state/runs/<sessi
 
 Follow `previous` to reconstruct a streaming context. Each fresh context begins with `system`. Each update contains `prefix`, numbered image labels and JPEGs in model order, then `prompt`. The JPEGs include all display views, inspection crops and recalled images. Slots in `reused_slots` receive an unchanged-image label and refer to earlier pixels. Their files share storage through hard links. The `output` field preserves the model reply, including partial text on interruption. Check the action metrics to see which inputs were dispatched.
 
-The client appends new turns to `.state/metrics.jsonl` at each pause and when the run ends. Turn numbers continue across resumes, including interrupted model requests. Each turn records its status, text source, recognized event counts and available token usage. Observation-only turns have status `ok` and an empty action list. Each `wait` action records the requested delay in `wait_ms`. Its `elapsed_ms` measures the time to send the command. The `planning`, `summaries` and `review` entries cover extra calls. The metrics file omits prompts, image bytes, raw events and exception messages.
+The client appends new turns to `.state/metrics.jsonl` at each pause and when the run ends. Turn numbers continue across resumes, including interrupted model requests. Each turn records its status, text source, recognized event counts and available token usage. Observation-only turns have status `ok` and an empty action list. The `planning`, `summaries` and `review` entries cover extra calls. The metrics file omits prompts, image bytes, raw events and exception messages.
 
 - `displays` records each display ID, frame number, resolution, capture timestamp and estimated age. `encode_ms` measures native resizing, JPEG encoding and thumbnail generation. `capture.snapshot_ms` measures the request through receipt of all selected images and thumbnails.
 - `prefix_bytes` measures the text history appended before images. `context_before` and `context_tokens` give the window occupancy before and after the turn. `images_sent` and `jpeg_bytes_sent` count the uploaded images.

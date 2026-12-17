@@ -196,20 +196,13 @@ class CommandTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse("click 2 128 64", (self.view, detail))
 
-    def test_wait_is_independent_of_target_and_image_scale(self):
-        for ms in (1, 500, 10000):
-            cmd = parse(f"wait {ms}", self.views)
-            self.assertEqual(cmd.args, (ms,))
-            self.assertIsNone(cmd.point)
-            self.assertIsNone(cmd.display_id)
-            self.assertEqual(native_line(cmd, 2, 3), f"wait {ms}")
-
     def test_literal_text_and_nonphysical_commands(self):
         typed = parse('type Search "Jev" 中文 🚀', self.views)
         self.assertEqual(typed.args, ('Search "Jev" 中文 🚀',))
         self.assertEqual(native_line(typed), typed.line)
         self.assertEqual(native_line(parse("press cmd+a", self.views)), "press cmd+a")
         for line, args in [
+            (".", ()),
             (r"write notes a\nb", ("notes", r"a\nb")),
             ("append notes  c ", ("notes", " c ")),
             ("read notes", ("notes",)),
@@ -226,7 +219,7 @@ class CommandTests(unittest.TestCase):
                     native_line(action)
 
     def test_type_preserves_everything_after_one_separator(self):
-        for text in ('"hello"', 'print("hi")', r"\n\t\u0041", "  indented  ", " ", "#1", ":a", "x press enter"):
+        for text in ('"hello"', 'print("hi")', r"\n\t\u0041", "  indented  ", " ", ".", "#1", ":a", "x press enter"):
             with self.subTest(text=text):
                 cmd = parse("type " + text, self.views)
                 self.assertEqual(cmd.args, (text,))
@@ -260,8 +253,8 @@ class CommandTests(unittest.TestCase):
             "inspect 1 255 127 2 1", "inspect 1 0 -1 1 1", "history 0", "history 31",
             "history 1 0", "history 1 1 1", "history -1 10",
             'search "Maya"', "follow 1", "seen A fact", "seen: A fact",
-            "observe", "EOS", "timer 0", "timer 500", "wait", "wait -1", "wait 0",
-            "wait 0.5", "wait 1 2", "wait 10001", "shell whoami", "write missing",
+            "observe", "EOS", "timer 500", "wait", "wait 500", ". 500", "..", "...",
+            "shell whoami", "write missing",
             "type", "type ", "append  data", "read two words", "type a\nb", "note ", "done", "stop",
             "note \x00", "type " + "x" * 2001, "click 1 0 0\npress enter",
         ]:

@@ -47,7 +47,7 @@ async def main():
                 "open TextEdit", "press cmd+n", "press cmd+a", "press cmd+f",
                 "open Safari", "press cmd+l", "click 1 40 70", "double 2 40 70",
                 "right 1 40 70", "drag 2 40 70 to 2 90 95", "down w", "down mouse1",
-                "delta -5 15", "wait 50", "up mouse1", "up w",
+                "delta -5 15", "up mouse1", "up w",
                 "hold 1 40 70 left 25", "hold 2 40 70 right 25",
                 "press f2", "press 7", "press option+left", "hold shift+a+space 25",
                 "type Test", "press enter", "move 2 10 10", "scroll 0 -100",
@@ -66,14 +66,15 @@ async def main():
                 if line == "down mouse1":
                     _, state = await screen.observe()
                     assert state["held"] == ["w", "mouse1"]
-            for line in ("down w", "wait 250", "up w"):
-                await screen.act(parse(line, views), frames[0])
+            await screen.act(parse("hold w 250", views), frames[0])
+            hold = screen.dispatch_metrics["native"]
             _, during = await screen.observe()
-            assert during["pending"] > 0
-            # Flood the FIFO during a wait. All commands must run in order.
+            assert during["pending"] == 1
+            # Flood the FIFO during a timed hold. All commands must run in order.
             for _ in range(20):
                 await screen.act(parse("press a", views), frames[0])
             assert not await screen.dispatch_and_wait(parse("press b", views), frames[0])
+            assert hold["status"] == "simulated" and hold["execution_ms"] >= 250
             _, after = await screen.observe()
             assert after == {"held": [], "pending": 0}, after
             await screen.act(parse("down w", views), frames[0])
@@ -87,7 +88,7 @@ async def main():
             assert first["finished"] <= rejected["started"] <= rejected["finished"]
             assert state["input_failed"] == [["press", "keyHeld"]]
             await screen.dispatch_and_wait(parse("down shift", views), frames[0])
-            for line in ("wait 5000", "press a"):
+            for line in ("hold w 5000", "press a"):
                 await screen.act(parse(line, views), frames[0])
             last = screen.dispatch_metrics["native"]
             await screen.cancel_inputs()
@@ -98,7 +99,7 @@ async def main():
             pid = screen.proc.pid
             for _ in range(2):
                 await screen.dispatch_and_wait(parse("down shift", views), frames[0])
-                for line in ("wait 5000", "press b"):
+                for line in ("hold w 5000", "press b"):
                     await screen.act(parse(line, views), frames[0])
                 queued = screen.dispatch_metrics["native"]
                 async with asyncio.timeout(2):

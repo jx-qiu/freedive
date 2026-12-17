@@ -53,7 +53,6 @@ final class InputExecutor {
         post(event)
     }
 
-    /// A wait suspends only the FIFO's worker. Input takeover and capture stay live.
     func execute(_ line: String, display: Display?) async throws {
         try Task.checkCancellation()
         guard !line.contains(where: \.isNewline) else { throw InputError.invalidCommand }
@@ -66,8 +65,6 @@ final class InputExecutor {
             guard !rest.contains(where: { ":/\\~\"".contains($0) }) else { throw InputError.invalidCommand }
             releaseAll()
             if live { try await InputApplications.open(rest) }
-        case ("wait", 1):
-            try await pause(duration(args[0], limit: 10000))
         case ("type", _):
             try await type(rest)
         case ("press", 1):
@@ -87,8 +84,8 @@ final class InputExecutor {
         }
     }
 
-    private func duration(_ value: String, limit: Int = 5000) throws -> Int {
-        guard let ms = Int(value), (1...limit).contains(ms) else { throw InputError.invalidCommand }
+    private func duration(_ value: String) throws -> Int {
+        guard let ms = Int(value), (1...5000).contains(ms) else { throw InputError.invalidCommand }
         return ms
     }
 

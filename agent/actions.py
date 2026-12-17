@@ -7,6 +7,7 @@ import re
 from .vision import UnavailableTarget, View
 
 MAX_ACTIONS = 6
+_OBSERVE = "To observe again without acting, output a single period (.) alone."
 _BUTTONS = {"mouse1": "left", "mouse2": "right", "mouse3": "middle"}
 _NAMED_KEYS = ("enter tab space escape backspace forwarddelete left right up down "
                "home end pageup pagedown minus equal comma period slash backslash semicolon quote backtick [ ]")
@@ -21,10 +22,11 @@ Preserve unrelated work.
 You control the Mac's real pointer and keyboard. Clicks land on the visible
 desktop. Keys go to the focused control. Check the destination before typing.
 
-Return 0 to {MAX_ACTIONS} commands, one per line. Use bare arguments.
+Return up to {MAX_ACTIONS} commands, one per line. Use bare arguments.
 TEXT is the literal rest of the line. Quotes and backslashes are literal.
 Send predictable actions together. End the batch when you need a new frame.
-If waiting for a visual change, end the response immediately with no text (EOS).
+{_OBSERVE}
+Recheck the latest images each turn. Act when ready.
 Inputs run in order while you observe and decide. Observations can lag.
 Check results visually before repeating an action or claiming success.
 
@@ -43,7 +45,6 @@ up KEY
 type TEXT
 press KEY
 hold KEY MS
-wait MS
 inspect N X Y WIDTH HEIGHT
 recall TURN
 note FACT
@@ -75,9 +76,6 @@ Repeat the same image number at both ends of a drag.
 delta moves relative to the cursor. scroll turns the wheel there.
 Both follow earlier pointer movements in queue order.
 Positive DX is right and positive DY is down. Use zero for the other axis.
-wait MS inserts a pause of 1 to 10000 milliseconds between queued inputs.
-It starts after earlier commands finish and delays later inputs across turns.
-Waits add up and count toward pending. You keep observing while they run.
 inspect adds a detailed image of a region on the next turn only.
 It completes immediately, outside the input queue. You can act on the detail image.
 Use recall to compare a listed past view on the next turn. Past views are read-only.
@@ -93,11 +91,8 @@ Return done or stop alone."""
 
 # Keep the output contract next to the current observation, after the task history.
 OUTPUT_RULES = (f'Output command lines only. Group up to {MAX_ACTIONS} actions that need no intervening observation. '
-                'Once pending is zero and the goal is verified, return done RESULT alone. '
-                'Return no text to observe again. Place wait only between two inputs in this response. '
-                'End after the last input.')
-PENDING_RULES = ('Commands are still in progress. Return no text to observe again. '
-                 'Otherwise send only new inputs. Never send wait by itself.')
+                f'Once pending is zero and the goal is verified, return done RESULT alone. {_OBSERVE}')
+PENDING_RULES = f'Commands are still in progress. Send only new inputs. {_OBSERVE}'
 
 # Validate action arguments before dispatch.
 _HOLD_MS = r'([1-9][0-9]{0,2}|[1-4][0-9]{3}|5000)'
@@ -111,7 +106,7 @@ _IMAGE_ARGS = {
     "drag": rf'{_XY} to IMAGE {_XY}', "inspect": rf'{_XY} {_XY}',
 }
 _POINTER = (_IMAGE_ARGS.keys() - {"inspect"}) | {"scroll", "delta"}
-QUEUED = _POINTER | {"open", "type", "press", "down", "up", "wait"}
+QUEUED = _POINTER | {"open", "type", "press", "down", "up"}
 
 _MODS = r'(ctrl\+)?(option\+)?(shift\+)?'
 _NAMES = '|'.join(map(re.escape, _NAMED_KEYS.split()))
@@ -180,6 +175,8 @@ def parse(line: str, views: Sequence[View], cursor: Cursor | None = None) -> Com
     if not line or len(line) > 4096 or not line.isprintable():
         raise ValueError("Invalid command line")
     verb, _, rest = line.partition(" ")
+    if verb == "." and not rest.strip():
+        return Command(verb, (), verb)
     if verb == "type":
         if not 1 <= len(rest) <= 2000:
             raise ValueError("Use type TEXT with 1 to 2000 printable characters")
@@ -241,10 +238,6 @@ def parse(line: str, views: Sequence[View], cursor: Cursor | None = None) -> Com
                 args += view.point(*map(int, tail[2:]))
             elif verb == "hold":
                 args += (tail[0], int(tail[1]))
-    elif verb == "wait":
-        if not re.fullmatch(r"[1-9][0-9]{0,3}|10000", rest):
-            raise ValueError("Use wait MS with 1 to 10000 milliseconds")
-        args = (int(rest),)
     elif verb == "recall":
         if not re.fullmatch(_INDEX, rest):
             raise ValueError("Expected a listed turn number")
@@ -287,7 +280,7 @@ def native_line(action: Command, sx: float = 1, sy: float = 1) -> str:
         key, = action.args
         name = "mouse " + _BUTTONS[key] if key in _BUTTONS else key
         return ("hold " if action.verb == "down" else "release ") + name
-    if action.verb in {"open", "type", "wait"}:
+    if action.verb in {"open", "type"}:
         return f"{action.verb} {action.args[0]}"
     if action.verb == "press":
         if len(action.args) == 2:
