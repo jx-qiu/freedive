@@ -43,7 +43,6 @@ struct DesktopObservation: Encodable {
     let keyboard_target: String?
     let frontmost_app: String?
     let target_visibility: String?
-    let visible_apps: [String]?
 
     var held: [String] = []
     var pending = 0
@@ -111,15 +110,26 @@ struct DesktopObservation: Encodable {
          keyboard: (pid: pid_t, name: String, hidden: Bool)?, focus: CGRect? = nil) {
         frontmost_app = frontmost
         keyboard_target = keyboard?.name
+        guard let keyboard else {
+            target_visibility = nil
+            return
+        }
+        if keyboard.hidden {
+            target_visibility = "hidden"
+            return
+        }
         guard let windows else {
-            visible_apps = nil
-            target_visibility = keyboard.map { $0.hidden ? "hidden" : "unknown" }
+            target_visibility = "unknown"
+            return
+        }
+        // Another window owned by the same process can be on this display.
+        if let focus, !focus.isEmpty, !focus.intersects(display) {
+            target_visibility = "on another display"
             return
         }
 
         // Quartz lists windows front to back, including fully covered ones.
         var uncovered = [display]
-        var visible = [String]()
         var visibility = "no window on display"
         let ownPID = ProcessInfo.processInfo.processIdentifier
         for window in windows {
@@ -130,27 +140,22 @@ struct DesktopObservation: Encodable {
             let rect = CGRect(x: x, y: y, width: w, height: h)
             let alpha = window[kCGWindowAlpha as String] as? CGFloat ?? 1
             guard alpha > 0, !rect.isEmpty else { continue }
-            let isTarget = pid == keyboard?.pid
+            let isTarget = pid == keyboard.pid
             guard display.intersects(rect) else {
                 if isTarget && visibility == "no window on display" { visibility = "on another display" }
                 continue
             }
             guard uncovered.contains(where: { $0.intersects(rect) }) else {
-                if isTarget && visibility != "visible" { visibility = "covered" }
+                if isTarget { visibility = "covered" }
                 continue
             }
-            if isTarget { visibility = "visible" }
-            let name = isTarget ? keyboard?.name : window[kCGWindowOwnerName as String] as? String
-            if let name, !visible.contains(name) { visible.append(name) }
+            if isTarget {
+                visibility = "visible"
+                break
+            }
             if alpha == 1 { uncovered = uncovered.flatMap { $0.subtracting(rect) } }
         }
-        visible_apps = visible
-        target_visibility = keyboard.map { target in
-            if target.hidden { return "hidden" }
-            // Another window owned by the same process can be on this display.
-            if let focus, !focus.isEmpty, !focus.intersects(display) { return "on another display" }
-            return visibility
-        }
+        target_visibility = visibility
     }
 }
 

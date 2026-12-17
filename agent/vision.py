@@ -82,16 +82,6 @@ class Frame:
     def age_ms(self) -> int:
         return round((monotonic() - self.local_time) * 1000)
 
-    def changed_region(self, newer: "Frame"):
-        """Locate small UI updates, including checks and text edits, on a window."""
-        if self.window_id != newer.window_id or self.pixels.size != newer.pixels.size:
-            return (0, 0, *newer.pixels.size)
-        if self.source == newer.source:
-            return None
-        delta = ImageChops.difference(self.pixels.convert("L"), newer.pixels.convert("L"))
-        mask = delta.point([0] * 40 + [255] * 216)
-        return mask.getbbox() if mask.histogram()[255] >= 16 else None
-
     def stale(self, newer, command):
         return self.changed(newer, command.point) or (
             command.destination is not None and self.changed(newer, command.destination))
@@ -193,13 +183,6 @@ class View:
         self.jpeg = _jpeg(src)
         frame.views[slot] = key, self.jpeg
 
-    def project(self, region):
-        """Project a change rectangle from the input grid onto a whole view."""
-        x, y, right, bottom = region
-        w, h = self.size
-        width, height = self.frame.pixels.size
-        return x * w // width, y * h // height, ceil(right * w / width), ceil(bottom * h / height)
-
     def point(self, x: int, y: int):
         w, h = self.size
         if not (0 <= x < w and 0 <= y < h):
@@ -233,13 +216,17 @@ class Keyframes:
         self.frames = deque(maxlen=4)
         self.last = None
 
-    def observe(self, turn, view):
+    def observe(self, turn, view) -> bool:
+        """Return whether the available recall choices changed."""
         frame = view.frame
+        saved = False
         if self.last:
             previous, target, thumbnail, jpeg = self.last
             if target != frame.window_id or _different(thumbnail, frame.thumbnail):
                 self.frames.append((previous, target, jpeg))
+                saved = True
         self.last = turn, frame.window_id, frame.thumbnail, view.jpeg
+        return saved
 
     def describe(self):
         if not self.frames:

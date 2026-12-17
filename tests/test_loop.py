@@ -215,6 +215,7 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(proposal, model.requests[0][1])
         self.assertNotIn(proposal, model.requests[1][1])
         self.assertIn("The title is missing.", model.requests[1][1])
+        self.assertNotIn("The title is missing.", model.requests[2][1])
         self.assertNotIn("The title is missing.", model.checks[-1][1])
         self.assertNotIn("The title is missing.", self.memory.context())
         self.assertEqual([s for s, *_ in model.checks], [PLAN, REVIEW, REVIEW])
@@ -234,6 +235,7 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.agent(model).run(), "Third")
         self.assertIn("Missing evidence for completion.", model.requests[1][1])
         self.assertIn("Missing confirmation.", model.requests[2][1])
+        self.assertNotIn("Title OK", model.requests[2][1])
         self.assertEqual(self.memory.history(10).count("reported:"), 1)
 
     async def test_screen_change_mid_batch_skips_remaining_actions(self):
@@ -273,7 +275,10 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         model = Model(["wait 1\nwait 2"], ["done verified"])
         agent = Agent(self.screen, model, self.memory, first_turn=1000, log=lambda _: None)
         self.assertEqual(await agent.run(), "verified")
-        self.assertIn("Turn 1001/10000.", model.requests[-1][1])
+        self.assertEqual([m["turn"] for m in agent.metrics], [1000, 1001])
+        for _, prompt, _ in model.requests + model.checks:
+            self.assertNotIn("Turn ", prompt)
+            self.assertNotIn("10000", prompt)
         self.assertEqual(agent.metrics[0]["requested_wait_ms"], 3)
         with self.assertRaisesRegex(RuntimeError, r"Turn limit \(10000\)"):
             await Agent(self.screen, Model(["wait 1"]), self.memory, first_turn=10_000, log=lambda _: None).run()
@@ -394,8 +399,9 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.agent(model).run(), "Saved")
         _, prompt, images = model.checks[-1]
         self.assertEqual(images, (jpeg("blue"), new.source))
-        self.assertIn("Image 2: keyboard window (Editor)", prompt)
-        self.assertIn("Image 2 changed", prompt)
+        self.assertIn("Image 2: keyboard window", prompt)
+        self.assertIn('"keyboard_target":"Editor"', prompt)
+        self.assertNotIn("Image 2 changed", prompt)
 
     async def test_replaced_window_is_not_evidence_for_completion(self):
         windows = iter([11, 12, 12, 12])
@@ -428,6 +434,9 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
                 agent = self.agent(model)
                 await agent.run()
                 self.assertEqual(len(model.requests[1][2]), 2)
+                for _, prompt, _ in model.requests + model.checks:
+                    self.assertNotIn("changed in box", prompt)
+                    self.assertNotIn("No visible change", prompt)
                 _, prompt, images = model.checks[-1]
                 self.assertEqual(images[1:], (last.source, first.source))
                 self.assertIn("Image 3: earlier view of the same window. Image 2 is current.", prompt)

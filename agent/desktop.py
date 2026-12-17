@@ -1,7 +1,6 @@
 """Observe a full display and send input to apps through the local Freefall client."""
 import asyncio
 import base64
-from collections import deque
 import json
 import os
 from pathlib import Path
@@ -48,7 +47,7 @@ class Desktop(Screen):
         self.session = secrets.token_hex(16)
         self.path = "/v1/session/" + self.session
         self.ws = None
-        self.errors = deque(maxlen=6)
+        self.input_failed = False
         self.observations = asyncio.Queue()
         self.locked = asyncio.Event()
         self._unlocked = asyncio.Event()
@@ -111,7 +110,7 @@ class Desktop(Screen):
         self.current = self.keyboard_window = self.detail_window = None
         self.observations = asyncio.Queue()
         self.updated.clear()
-        self.errors.clear()
+        self.input_failed = False
         self.received_seq = -1
         self.dropped = 0
         self.locked.clear()
@@ -209,10 +208,9 @@ class Desktop(Screen):
             await self._clear_display()
 
     def _results(self, results):
-        # Success is judged from pixels. Delivery failures are asynchronous.
-        for result in results:
-            if not result["ok"]:
-                self.errors.append(result.get("error") or "command failed")
+        # A failure drops the rest of the batch. Report it once, without native details.
+        if any(not result["ok"] for result in results):
+            self.input_failed = True
 
     async def _snapshot(self, *, validation=False):
         options = {"detail_window": self.detail_window} if self.detail_window is not None else {}
@@ -235,7 +233,7 @@ class Desktop(Screen):
             window.window_source = state.get("window_source")
             if "window_capture_ms" in state:
                 window.capture_ms = round(state["window_capture_ms"], 2)
-        fields = ("keyboard_target", "target_visibility", "frontmost_app", "visible_apps")
+        fields = ("keyboard_target", "target_visibility", "frontmost_app")
         desktop = {key: state.get(key) for key in fields} if state else None
         if desktop is not None:
             for field in ("held", "pending"):
@@ -251,9 +249,9 @@ class Desktop(Screen):
         window, desktop = await self._snapshot()
         self.observation_metrics = dict(display_wait_ms=round((ready - start) * 1000),
                                         snapshot_ms=round((monotonic() - ready) * 1000), display_dropped=self.dropped)
-        if self.errors:
-            desktop = dict(desktop or {}, input_errors=list(self.errors))
-            self.errors.clear()
+        if self.input_failed:
+            desktop = dict(desktop or {}, input_failed=True)
+            self.input_failed = False
         self.dropped = 0
         if window:
             self.observation_metrics["window_source"] = window.window_source

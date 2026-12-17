@@ -359,7 +359,7 @@ import Testing
         }
     }
 
-    @Test func observationsDistinguishExposedAndCoveredApps() throws {
+    @Test func targetVisibilityDoesNotRequireAnAppInventory() throws {
         let display = CGRect(x: 0, y: 0, width: 300, height: 100)
         let editor: pid_t = 900001, browser: pid_t = 900002
         func window(_ pid: pid_t, _ name: String, _ rect: CGRect, alpha: CGFloat = 1) -> [String: Any] {
@@ -377,11 +377,9 @@ import Testing
         let covered = observe([front, window(browser, "Browser", right), behind])
         #expect(covered.keyboard_target == "Editor")
         #expect(covered.frontmost_app == "Browser")
-        #expect(covered.visible_apps == ["Browser"])
         #expect(covered.target_visibility == "covered")
         let partial = observe([window(ProcessInfo.processInfo.processIdentifier, "Overlay", display),
                                window(browser, "Browser", display, alpha: 0), front, behind])
-        #expect(partial.visible_apps == ["Browser", "Editor"])
         #expect(partial.target_visibility == "visible")
         #expect(observe([window(browser, "Browser", display, alpha: 0.7), behind]).target_visibility == "visible")
         let offscreen = window(editor, "Editor", display.offsetBy(dx: 300, dy: 0))
@@ -390,18 +388,16 @@ import Testing
         let split = DesktopObservation(display: display, windows: [offscreen, behind], frontmost: "Browser",
                                        keyboard: (editor, "Editor", false), focus: display.offsetBy(dx: 300, dy: 0))
         #expect(split.target_visibility == "on another display")
-        #expect(split.visible_apps == ["Editor"])
         #expect(observe([front, window(browser, "Browser", right), behind, offscreen]).target_visibility == "covered")
         #expect(observe([]).target_visibility == "no window on display")
         #expect(observe([], hidden: true).target_visibility == "hidden")
         #expect(observe(nil).target_visibility == "unknown")
-        #expect(observe(nil).visible_apps == nil)
         let unset = DesktopObservation(display: display, windows: [front], frontmost: "Browser", keyboard: nil)
         #expect(unset.keyboard_target == nil)
         #expect(unset.target_visibility == nil)
         let data = try JSONEncoder().encode(covered)
         let fields = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
-        #expect(Set(fields.keys) == ["keyboard_target", "frontmost_app", "target_visibility", "visible_apps", "held", "pending"])
+        #expect(Set(fields.keys) == ["keyboard_target", "frontmost_app", "target_visibility", "held", "pending"])
         #expect(!String(decoding: data, as: UTF8.self).contains("Private title"))
     }
 

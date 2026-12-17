@@ -77,17 +77,19 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         return "".join([p async for p in self.session.stream("rules", "observation", images, identities)])
 
     async def test_streaming_actions_reuse_live_slots_only_and_review_is_independent(self):
-        engine = FakeEngine(["click 2 10 10", "wait 1", "done Ready"])
+        engine = FakeEngine(["seen Red\nnote Compare colors\nclick 2 10 10", "wait 1", "done Ready"])
         verification = FakeEngine(["Current evidence is visible.\nOK"])
         self.script = iter([engine, verification])
         screen = Screen()
         screen.dry_run = False
         screen.push(1, jpeg())
-        screen.keyboard_window = Frame.decode(8, jpeg("blue"), window_id=73)
+        screen.keyboard_window = Frame.decode(8, jpeg("red"), window_id=73)
         actions = []
 
         async def observe(**kwargs):
-            return await screen.latest(**kwargs), {"keyboard_target": "Pad"}
+            return await screen.latest(**kwargs), dict(keyboard_target="Pad", held=[], pending=0,
+                                                        visible_apps=["Unrelated"], frontmost_app="Unrelated",
+                                                        target_visibility="covered", unexpected="Private detail")
 
         async def act(cmd, frame):
             actions.append(cmd)
@@ -109,9 +111,17 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(actions[0].window_id, 73)
         self.assertIn("Inspect the mark", first["prefix"])
         self.assertIsNone(second["system"])
-        self.assertNotIn("Inspect the mark", second["prefix"])
-        self.assertNotIn("click 2 10 10", second["prefix"])
+        self.assertEqual(second["prefix"], "")
+        self.assertIn("Past views available", second["prompt"])
+        self.assertNotIn("Past views available", third["prompt"])
+        self.assertIn("note: Compare colors", check["prefix"])
         self.assertIn("sent: click 2 10 10", check["prefix"])
+        for update in (first, second, third, check):
+            text = (update["system"] or "") + update["prefix"] + update["prompt"]
+            self.assertIn('{"keyboard_target":"Pad","held":[],"pending":0}', text)
+            for hidden in ("Unrelated", "Private detail", "target_visibility", "visible_apps", "frontmost_app",
+                           "changed in box", "No visible change", "Turn ", "Memory segment"):
+                self.assertNotIn(hidden, text)
         self.assertEqual(second["images"], [None, base64.b64encode(jpeg("black")).decode()])
         self.assertEqual(third["images"], [None, None])
         self.assertEqual([m["images_sent"] for m in agent.metrics], [2, 1, 0])

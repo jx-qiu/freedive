@@ -118,7 +118,7 @@ class Memory:
             raise FileNotFoundError(name)
         return row[0]
 
-    def _events(self, after: int, through: int, *, newest_first: bool) -> Iterator[tuple[int, str]]:
+    def _events(self, after: int, through: int, *, newest_first: bool, live=False) -> Iterator[tuple[int, str]]:
         # Limit the amount SQLite materializes even for very long tool results.
         order = "DESC" if newest_first else "ASC"
         cap = self._limit // 4 - 1
@@ -127,7 +127,9 @@ class Memory:
             (cap, self.task_id, after, through),
         )
         for event_id, kind, text in rows:
-            yield event_id, _clip(f"[{event_id}] {kind}: {text}", cap) + "\n"
+            if live and kind in {"sent", "seen", "note", "inspect", "recall", "virtual file", "dry-run"}:
+                continue  # These commands are already in the active model context.
+            yield event_id, _clip(f"{kind}: {text}", cap) + "\n"
 
     @staticmethod
     def _group_actions(lines):
@@ -135,26 +137,24 @@ class Memory:
         def distinct_notes():
             last_note = None
             for line in lines:
-                body = line.partition("] ")[2]
-                if body.startswith("note: "):
-                    if body == last_note:
+                if line.startswith("note: "):
+                    if line == last_note:
                         continue
-                    last_note = body
+                    last_note = line
                 yield line
 
-        for body, group in groupby(distinct_notes(), lambda line: line.partition("] ")[2]):
-            if not body.startswith("sent: "):
+        for line, group in groupby(distinct_notes()):
+            if not line.startswith("sent: "):
                 yield from group
                 continue
-            first = next(group)
-            repeats = sum(1 for _ in group)
-            yield first if not repeats else first.replace("sent:", f"sent ×{repeats + 1}:", 1)
+            count = sum(1 for _ in group)
+            yield line if count == 1 else line.replace("sent:", f"sent ×{count}:", 1)
 
     def _tail(self, after: int, limit: int, count: int | None = None, through: int = 2**63 - 1, *, live=False) -> str:
         lines = []
-        for _, line in self._events(after, through, newest_first=True):
-            if live and line.partition("] ")[2].startswith("sent: "):
-                continue
+        for event_id, line in self._events(after, through, newest_first=True, live=live):
+            if count is not None:  # Only explicit history pages need an ID for pagination.
+                line = f"[{event_id}] {line}"
             limit -= _size(line)
             if limit < 0 or (count is not None and len(lines) >= count):
                 break
@@ -166,9 +166,9 @@ class Memory:
         """One page of events in chronological order, including prior windows."""
         return self._tail(0, self._limit, n, before - 1)
 
-    def _header(self, window: int, through: int, summary: str, goal: str) -> str:
+    def _header(self, through: int, summary: str, goal: str) -> str:
         limit = self._limit
-        header = f"Goal: {goal}\nMemory segment: {window}\n"
+        header = f"Goal: {goal}\n"
         if summary:
             header += f"Summary: {_clip(summary, limit // 8)}\n"
         # Notes already in the active window are shown with the other events.
@@ -183,11 +183,11 @@ class Memory:
         files = _clip(", ".join(r[0] for r in names), limit // 16)
         if files:
             header += f"Virtual files: {files}\n"
-        return header + "Recent events:\n"
+        return header
 
     def context(self) -> str:
-        window, through, summary, goal = self._state()
-        header = self._header(window, through, summary, goal)
+        _, through, summary, goal = self._state()
+        header = self._header(through, summary, goal)
         return header + self._tail(through, self._limit - _size(header))
 
     def cursor(self) -> int:
@@ -219,7 +219,7 @@ class Memory:
             if keep < 0:
                 break
             batch.pop()
-        header = self._header(window, through, "", goal)
+        header = self._header(through, "", goal)
         lines = ""
         for through, line in batch:
             if lines and _size(header + summary + lines + line) > self._limit - 16:

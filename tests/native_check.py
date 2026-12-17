@@ -33,7 +33,7 @@ async def main():
         async with Probe(execute=False) as screen:
             screen.results = asyncio.Queue()
             frame, desktop = await screen.observe()
-            if desktop["held"] or desktop["pending"] or any(desktop.get(k) for k in ("keyboard_target", "visible_apps", "frontmost_app")):
+            if desktop["held"] or desktop["pending"] or desktop["keyboard_target"] or desktop["frontmost_app"]:
                 raise AssertionError("Expected idle input and no app metadata with capture disabled")
             if any(low != high for low, high in frame.pixels.getextrema()):
                 raise AssertionError("Expected a plain synthetic image")

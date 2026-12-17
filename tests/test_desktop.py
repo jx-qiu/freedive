@@ -318,18 +318,27 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
             await frame(ws, 8, captured=0.19, sent=0.22)
             self.assertEqual((await screen.latest(after_seq=7, timeout=1)).seq, 8)
 
-    async def test_background_errors_appear_on_next_observation(self):
-        async with connected(execute=True) as (screen, ws, observed):
-            self.assertIsNone(await screen.act(OPEN, observed))
-            cmd, = (await receive(ws, "computer.commands"))["cmds"]
-            self.assertEqual((cmd["mode"], cmd["frame_seq"], cmd["line"]), ("background", 7, OPEN.line))
-            await send(ws, "computer.command.results", results=[
-                {"cmd_id": cmd["cmd_id"], "ok": False, "error": "open_failed"},
-            ])
-            task = asyncio.create_task(screen.observe())
-            await observe(ws)
-            _, state = await task
-            self.assertEqual(state["input_errors"], ["open_failed"])
+    async def test_background_failure_is_reported_once_without_native_details(self):
+        async with connected(execute=True) as (screen, ws, _):
+            model = Model(["move 1 20 30"], ["wait 1"], ["done Verified"])
+            with closing(Memory(":memory:", "test", "Check the window")) as memory:
+                agent = Agent(screen, model, memory, log=lambda _: None)
+                run = asyncio.create_task(agent.run())
+                await observe(ws, held=[], pending=0)
+                cmd, = (await receive(ws, "computer.commands"))["cmds"]
+                await send(ws, "computer.command.results", results=[
+                    {"cmd_id": cmd["cmd_id"], "ok": False, "error": "private_native_error"},
+                    {"cmd_id": "later", "ok": True},
+                ])
+                for _ in range(2):
+                    await observe(ws, held=[], pending=0)
+                self.assertEqual(await asyncio.wait_for(run, 2), "Verified")
+                self.assertIn('"input_failed":true', model.requests[1][1])
+                self.assertNotIn("input_failed", model.requests[2][1])
+                self.assertNotIn("private_native_error", memory.context())
+                for _, prompt, _ in model.requests + model.checks:
+                    self.assertNotIn("private_native_error", prompt)
+                    self.assertNotIn("cursor 1 20 30", prompt)
 
     async def test_screen_change_invalidates_click_and_typing(self):
         async with connected(execute=True) as (screen, ws, old):
@@ -341,7 +350,7 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIn("Stale", await screen.act(command, old))
                 output.assert_not_awaited()
 
-    async def test_fresh_app_state_on_full_and_detail_turns_without_filtering_repeated_opens(self):
+    async def test_only_input_state_reaches_full_detail_and_review_prompts(self):
         async with connected(execute=True) as (screen, ws, _):
             model = Model([OPEN.line], [OPEN.line], ["inspect 1 5 5 60 40"], ["done checked"])
             with closing(Memory(":memory:", "test", "Check the editor")) as memory:
@@ -357,7 +366,7 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
                     window = base64.b64encode(jpeg()).decode() if state is covered else None
                     await observe(ws, **state, **private, keyboard_window=window, window_id=12)
                     cmd, = (await receive(ws, "computer.commands"))["cmds"]
-                    self.assertEqual((cmd["line"], cmd["frame_seq"]), (OPEN.line, seq))
+                    self.assertEqual((cmd["mode"], cmd["line"], cmd["frame_seq"]), ("background", OPEN.line, seq))
                     await frame(ws, seq + 1, captured=seq + .1, sent=seq + .2)
                     await screen.latest(after_seq=seq, timeout=1)
                     await send(ws, "computer.command.results", results=[
@@ -371,18 +380,20 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual([len(images) for _, _, images in model.requests], [1, 2, 1, 2])
                 self.assertEqual(model.requests[1][2], (model.requests[0][2][0], jpeg()))
                 full = "Image 1: full screen, 120x80 pixels.\n"
-                window = "Image 2: keyboard window (TextEdit), 320x200 pixels.\n"
+                window = "Image 2: keyboard window, 320x200 pixels.\n"
                 detail = "Image 2: detail of display, 60x40 pixels.\n"
                 for (_, prompt, _), second in zip(model.requests, ("", window, "", detail)):
                     self.assertTrue(prompt.endswith(full + second + OUTPUT_RULES))
                 self.assertNotEqual(model.requests[3][2][1], jpeg("blue"))
                 self.assertNotIn("keyboard_window", memory.history(10))
-                initial.update(keyboard_target=None, target_visibility=None)
-                states = [initial, covered, visible, covered, covered]
-                for (_, prompt, _), expected in zip(model.requests + model.checks, states, strict=True):
+                targets = [None, "TextEdit", "TextEdit", "TextEdit", "TextEdit"]
+                for (system, prompt, _), target in zip(model.requests + model.checks, targets, strict=True):
                     line, = [line for line in prompt.splitlines() if line.startswith("Desktop state ")]
-                    self.assertEqual(json.loads(line.removeprefix("Desktop state ")), expected)
-                    self.assertNotIn("Private title", prompt)
+                    self.assertEqual(json.loads(line.removeprefix("Desktop state ")), {"keyboard_target": target})
+                    for private_value in ("Private title", "Browser", "Finder", "frontmost_app", "visible_apps",
+                                          "target_visibility", "input_errors", "Turn ", "changed in box",
+                                          "No visible change"):
+                        self.assertNotIn(private_value, system + prompt)
                 self.assertNotIn("Browser", memory.history(10))
                 self.assertNotIn("feedback", memory.history(10))
 
@@ -418,7 +429,7 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
                 for _ in range(2):
                     await observe(ws, **(state | dict(keyboard_window=base64.b64encode(jpeg("blue")).decode())))
                 self.assertEqual(await asyncio.wait_for(run, 2), "Selected")
-                detail = "Image 2: detail of keyboard window (Editor), 160x120 pixels.\n"
+                detail = "Image 2: detail of keyboard window, 160x120 pixels.\n"
                 self.assertTrue(model.requests[1][1].endswith(detail + OUTPUT_RULES))
                 self.assertEqual(model.requests[2][2][1], jpeg("blue"))
                 self.assertIn("sent: click 2 6 8\n", memory.history(10))

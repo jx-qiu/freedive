@@ -162,7 +162,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.desktops, [screen])
         self.assertEqual(self.latest_image, jpeg("blue"))
         self.assertIn("Goal: Check the result", prompt)
-        self.assertIn("Turn 2/3", prompt)
+        self.assertNotIn("Turn ", prompt)
         self.assertIn("sent: click 1 20 30", prompt)
         self.assertNotIn("unfinished", prompt)
         tokens.put_nowait("done Verified")
@@ -171,6 +171,8 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(screen.actions, ["click 1 20 30"])
         self.enter("/quit")
         await asyncio.wait_for(self.task, 2)
+        metrics = (self.state / "metrics.jsonl").read_text().splitlines()
+        self.assertEqual([json.loads(line)["turn"] for line in metrics], [1, 2])
         with closing(Memory(self.state / "tasks.sqlite", "job", self.args.task)) as memory:
             self.assertIn("reported: Verified", memory.history(10))
 
@@ -183,12 +185,17 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         await self.desktops[0].latest(after_seq=1, timeout=2)
         screen = await self.lock_desktop()
         screen.unlock.set()
-        prompt, _, _ = await self.request()
-        self.assertIn("Turn 2/2", prompt)
+        prompt, tokens, _ = await self.request()
+        self.assertNotIn("Turn ", prompt)
         self.assertIn("sent: type draft", prompt)
         self.assertEqual(screen.actions, ["type draft"])
+        tokens.put_nowait("wait 1")
+        tokens.put_nowait(None)
+        await asyncio.wait_for(screen.closed.wait(), 2)
         self.enter("/quit")
         await asyncio.wait_for(self.task, 2)
+        metrics = (self.state / "metrics.jsonl").read_text().splitlines()
+        self.assertEqual([json.loads(line)["turn"] for line in metrics], [1, 2])
 
     async def test_terminal_input_cancels_a_pending_unlock(self):
         async def paused(goal):

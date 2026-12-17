@@ -268,7 +268,6 @@ class VisionTests(unittest.TestCase):
             self.assertGreater(target.size[0], visible.size[0])
             self.assertEqual(parse("click 2 0 0", display, target).window_id, 42)
         x, y = (dimension // 2 for dimension in visible.size)
-        self.assertEqual(visible.project((640, 480, 1280, 960)), (x, y, *visible.size))
         self.assertEqual(parse(f"click 2 {x} {y}", display, visible).point, (640, 480))
         self.assertIsNone(parse("click 1 1 1", display, visible).window_id)
 
@@ -336,13 +335,6 @@ class VisionTests(unittest.TestCase):
         self.assertTrue(before.changed(other))
         self.assertFalse(before.changed(changed, (450, 200)))
         self.assertTrue(before.changed(changed, (160, 80)))
-
-    def test_small_updates_have_a_region_even_when_the_window_is_stable(self):
-        before = Frame.decode(1, jpeg(), window_id=27)
-        check = Frame.decode(2, jpeg(patch=(96, 64, 104, 72)), window_id=27)
-        self.assertFalse(before.changed(check))
-        self.assertEqual(before.changed_region(check), (96, 64, 104, 72))
-        self.assertIsNone(before.changed_region(before))
 
     def test_stale_target_is_distinct_from_an_unrelated_small_update(self):
         screen = Screen()

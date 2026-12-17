@@ -54,8 +54,7 @@ done RESULT
 stop BLOCKER
 
 open launches or selects an app for background input.
-Clicks also set keyboard_target. This app
-receives type and press even if covered or different from frontmost_app.
+Clicks also set keyboard_target. This app receives keys even in the background.
 type inserts one printable line after the first space. Use press enter for Return.
 Write keys without quotes, e.g. press shift+left or hold space 300.
 Keys include a-z 0-9 f1-f12 {_NAMED_KEYS}.
@@ -68,8 +67,8 @@ mouse3 (middle). Multiple keys and one button can stay down across turns.
 Release before changing apps. Move first to set the agent cursor.
 Move with a button down to drag. cursor is the last requested position N X Y.
 held lists inputs currently down. pending counts unfinished commands.
-sent records attempts. On input_errors the client drops dependent actions
-and releases held inputs. Check the current state before continuing.
+sent records attempts. input_failed means an input failed, queued actions
+were dropped and held inputs released. Check the screen before continuing.
 N is a bare integer selecting a current image, either 1 or 2. Each image has its own pixel
 coordinates measured from its top left. Choose points in the selected image.
 Repeat the same image number at both ends of a drag.

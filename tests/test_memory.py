@@ -145,6 +145,33 @@ class MemoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(a.history(1, 4), "[3] ok: second\n")
         self.assertEqual(a.history(3, 1), "")
 
+    async def test_only_explicit_history_pages_include_event_ids(self):
+        m = self.memory(recent=0)
+        goal = f"Goal: {m.goal}\n"
+        self.assertEqual(m.context(), goal)
+        m.record("sent", "click 1 2 3")
+        m.record("seen", "[Done] badge")
+        self.assertEqual(m.context(), goal + "sent: click 1 2 3\nseen: [Done] badge\n")
+        summarize = AsyncMock(return_value="Done.")
+        self.assertTrue(await rotate(m, summarize))
+        self.assertIn("\nsent: click 1 2 3\nseen: [Done] badge\n", summarize.await_args.args[0])
+        self.assertEqual(m.context(), goal + "Summary: Done.\n")
+        self.assertEqual(m.history(2), "[1] sent: click 1 2 3\n[2] seen: [Done] badge\n")
+
+    def test_live_updates_omit_commands_but_include_new_feedback_and_results(self):
+        m = self.memory()
+        m.record("feedback", "old")
+        cursor = m.cursor()
+        for kind in ("sent", "seen", "note", "inspect", "recall", "virtual file", "dry-run"):
+            m.record(kind, "already in stream")
+        self.assertEqual(m.since(cursor), "")
+        m.record("retrieved", "stored answer")
+        m.record("feedback", "invalid command")
+        m.record("interrupted", "locked")
+        self.assertEqual(m.since(cursor),
+                         "retrieved: stored answer\nfeedback: invalid command\ninterrupted: locked\n")
+        self.assertIn("seen: already in stream", m.context())
+
     def test_goal_must_fit_without_truncation(self):
         self.assertIn("字" * 25, self.memory(goal="字" * 25, budget=128).context())
         with self.assertRaisesRegex(ValueError, "Shorten it or increase"):
