@@ -330,6 +330,81 @@ import Testing
         #expect(!String(decoding: data, as: UTF8.self).contains("Private title"))
     }
 
+    @Test func unlockRestoresOnlyALiveKeyboardTarget() {
+        let executor = FreefallClient.Executor(mode: .background, poster: RecordingPoster())
+        executor.resolveOpen = { .app(path: "/Applications/\($0).app") }
+        let live = ProcessInfo.processInfo.processIdentifier
+        for pid in [live, 900001] {
+            executor.performOpen = { _, _ in .success(pid) }
+            #expect(executor.execute(.open(target: "A"), mapping: nil).ok)
+            #expect(executor.targetPID(at: nil) == pid)
+            executor.pauseTarget()
+            #expect(executor.targetPID(at: nil) == nil)
+            executor.resumeTarget()
+            #expect(executor.targetPID(at: nil) == (pid == live ? live : nil))
+        }
+    }
+
+    @MainActor @Test func desktopRequiresAnUnlockedConsoleLogin() {
+        var info: [String: Any] = ["kCGSSessionOnConsoleKey": true, "kCGSessionLoginDoneKey": true]
+        #expect(!DesktopAccess.usable(nil))
+        #expect(DesktopAccess.usable(info))
+        for key in info.keys {
+            var partial = info
+            partial[key] = false
+            #expect(!DesktopAccess.usable(partial))
+            partial[key] = nil
+            #expect(!DesktopAccess.usable(partial))
+        }
+        info["CGSSessionScreenIsLocked"] = true
+        #expect(!DesktopAccess.usable(info))
+        info["CGSSessionScreenIsLocked"] = false
+        #expect(DesktopAccess.usable(info))
+    }
+
+    @MainActor @Test func lockedAtStartupWaitsForAnExplicitResume() {
+        var available = false
+        var events = [String]()
+        let access = DesktopAccess(available: { available }, onLock: { events.append("lock") },
+                                   onUnlock: { events.append("unlock") })
+        #expect(!access.check())
+        access.poll()
+        #expect(!access.check())
+        #expect(!access.resume())
+        #expect(events == ["lock"])
+
+        available = true
+        #expect(!access.check())
+        #expect(!access.resume())
+        access.poll()
+        access.poll()
+        #expect(events == ["lock", "unlock"])
+        #expect(!access.check())
+        #expect(access.resume())
+        #expect(access.check())
+    }
+
+    @MainActor @Test func relockingBeforeResumeInvalidatesTheUnlock() {
+        var available = true
+        var events = [String]()
+        let access = DesktopAccess(available: { available }, onLock: { events.append("lock") },
+                                   onUnlock: { events.append("unlock") })
+        #expect(access.check())
+        available = false
+        #expect(!access.check())
+        available = true
+        access.poll()
+        available = false
+        #expect(!access.resume())
+        #expect(!access.check())
+        #expect(events == ["lock", "unlock", "lock"])
+        available = true
+        access.poll()
+        #expect(access.resume())
+        #expect(access.check())
+        #expect(events == ["lock", "unlock", "lock", "unlock"])
+    }
+
     @MainActor @Test func acknowledgmentsKeepAccessibilityReadbackInTheClient() {
         let session = ClientSession(config: SessionConfig())
         let command = WireCommand(cmdID: "c1", line: "click 20 30", frameSeq: 1, mode: "background")

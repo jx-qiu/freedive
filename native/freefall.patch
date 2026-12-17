@@ -8,18 +8,20 @@ index ee8b0be..45d2fd3 100644
 +        cfg.showsCursor = false
          cfg.queueDepth = 3
 diff --git a/app/Sources/FreefallClient/ClientSession.swift b/app/Sources/FreefallClient/ClientSession.swift
-index c7ebd87..8863dea 100644
+index c7ebd87..de7b51d 100644
 --- a/app/Sources/FreefallClient/ClientSession.swift
 +++ b/app/Sources/FreefallClient/ClientSession.swift
-@@ -112,2 +112,3 @@ public final class ClientSession {
+@@ -112,2 +112,5 @@ public final class ClientSession {
      public let executor: Executor
 +    private var windowTarget: WindowTarget?
++    private var desktopAccess: DesktopAccess?
++    private var pausedDisplay: CGDirectDisplayID?
      public let connection: BrainConnection
-@@ -150,2 +151,3 @@ public final class ClientSession {
+@@ -150,2 +153,3 @@ public final class ClientSession {
      var inFlight: WireCommand?
 +    private var cancelInput: DispatchSemaphore?
      let work = DispatchQueue(label: "freefall.exec")
-@@ -154,10 +156,3 @@ public final class ClientSession {
+@@ -154,10 +158,3 @@ public final class ClientSession {
      lazy var voice = VoicePlayer()
 -    var lastState: ClientState?
 -    var lastFocus: (role: String, title: String, context: String)?
@@ -30,15 +32,63 @@ index c7ebd87..8863dea 100644
 -    var stateTimer: Timer?
 -
      /// Speaks `say` lines; nil = silent. Replaceable (tests use a fake).
-@@ -291,3 +286,2 @@ public final class ClientSession {
+@@ -282,2 +279,3 @@ public final class ClientSession {
+         stopped = true
++        desktopAccess = nil
+         connection.onEvent = nil
+@@ -291,3 +289,2 @@ public final class ClientSession {
          tap?.stop()
 -        stateTimer?.invalidate()
          blankTimer?.invalidate()
-@@ -312,3 +306,2 @@ public final class ClientSession {
+@@ -308,3 +305,7 @@ public final class ClientSession {
+         if config.captureEnabled {
+-            startCapture()
++            let access = DesktopAccess(onLock: { [weak self] in self?.pauseDesktop() },
++                                       onUnlock: { [weak self] in self?.send("desktop.unlocked", [String: String]()) })
++            desktopAccess = access
++            access.start()
++            if access.check() { startCapture() }
+         } else if config.blankFrames {
+@@ -312,3 +313,18 @@ public final class ClientSession {
          }
 -        stateTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.publishState() }
++    }
++
++    private func pauseDesktop() {
++        guard !stopped else { return }
++        send("desktop.locked", [String: String]())
++        halt(nack: nil)
++        executor.pauseTarget()
++        windowTarget = nil
++        if let capturer { pausedDisplay = capturer.options.displayID }
++        capturer?.stop()
++        capturer = nil
++        capturing = false
++        frames.removeAll()
++        latest = nil
++        history = FrameHistory(staleMs: config.staleMs)
++        overlay?.model.set(state: .paused, text: "Waiting for unlock")
      }
-@@ -602,55 +595,2 @@ public final class ClientSession {
+@@ -316,4 +332,11 @@ public final class ClientSession {
+     func startCapture() {
+-        let c = ScreenCapturer(options: configCapture(), clock: clock) { [weak self] f in
+-            DispatchQueue.main.async { self?.sendFrame(f) }
++        let ticket = generation
++        var options = configCapture()
++        if let id = pausedDisplay, CGDisplayIsActive(id) != 0 { options.displayID = id }
++        pausedDisplay = nil
++        let c = ScreenCapturer(options: options, clock: clock) { [weak self] f in
++            DispatchQueue.main.async {
++                guard let self, self.generation == ticket, self.desktopAccess?.check() != false else { return }
++                self.sendFrame(f)
++            }
+         }
+@@ -343,3 +366,3 @@ public final class ClientSession {
+     func captureStartFailed(_ source: ScreenCapturer, error: Error, permitted: Bool) {
+-        guard capturer === source, !source.stopped else { return }
++        guard capturer === source, !source.stopped, desktopAccess?.check() != false else { return }
+         capturing = false
+@@ -602,55 +625,2 @@ public final class ClientSession {
 
 -    /// The frontmost app name the brain may see (it goes into the planner's
 -    /// context): in Private mode only the target's own name, never another
@@ -94,9 +144,15 @@ index c7ebd87..8863dea 100644
 -    }
 -
      // MARK: - Incoming
-@@ -659,2 +599,18 @@ public final class ClientSession {
+@@ -659,2 +629,27 @@ public final class ClientSession {
          switch env.type {
++        case "desktop.resume":
++            guard !stopped, desktopAccess?.resume() == true else { return }
++            executor.resumeTarget()
++            overlay?.model.setLabel("Working", detail: nil)
++            startCapture()
 +        case "desktop.observe":
++            guard desktopAccess?.check() != false else { return }
 +            windowTarget = nil
 +            guard config.captureEnabled, config.captureMode == .screen, !busy, let display = latest?.display else {
 +                send("desktop.observation", [String: String]())
@@ -104,16 +160,24 @@ index c7ebd87..8863dea 100644
 +            }
 +            let pid = executor.targetPID(at: nil)
 +            let detail = try? env.payload(ObservationRequest.self).detail_window
++            let ticket = generation
 +            Task { @MainActor in
++                guard self.generation == ticket else { return }
 +                let focus = pid.flatMap { AXNode.application(pid: $0).node(kAXFocusedWindowAttribute) }
 +                self.executor.observedWindow = focus
 +                let (state, target) = await DesktopObservation.read(display: display, keyboardPID: pid,
 +                    focus: focus?.frame, clock: self.clock, detail: detail)
++                guard self.generation == ticket, self.desktopAccess?.check() != false else { return }
 +                self.windowTarget = target
 +                self.send("desktop.observation", state)
 +            }
          case EventType.sessionCreated:
-@@ -979,6 +935,8 @@ public final class ClientSession {
+@@ -678,3 +673,3 @@ public final class ClientSession {
+         case EventType.commands:
+-            guard !takeoverPending else { return }  // old commands may still be in flight
++            guard desktopAccess?.check() != false, !takeoverPending else { return }  // old commands may still be in flight
+             if let c = try? env.payload(CommandsEvent.self) {
+@@ -979,6 +974,8 @@ public final class ClientSession {
          let ticket = generation
 -        let mapping = cmd.frame_seq.flatMap { frames[$0] } ?? latest
 -        let parsed = CommandParser.parse(cmd.line, width: mapping?.shotW, height: mapping?.shotH)
@@ -125,27 +189,27 @@ index c7ebd87..8863dea 100644
 -            var reason = "unparsed"
 +            var reason = isWindow ? "invalid_window_target" : "unparsed"
              if case .rejected(let r)? = parsed?.result { reason = r }
-@@ -997,3 +955,3 @@ public final class ClientSession {
+@@ -997,3 +994,3 @@ public final class ClientSession {
          }
 -        if let pt = command.point, history.isStale(seq: cmd.frame_seq, now: clock.now(), point: pt) {
 +        if window == nil, let pt = command.point, history.isStale(seq: cmd.frame_seq, now: clock.now(), point: pt) {
              finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
-@@ -1026,2 +984,4 @@ public final class ClientSession {
+@@ -1026,2 +1023,4 @@ public final class ClientSession {
          }
 +        let cancel = DispatchSemaphore(value: 0)
 +        cancelInput = cancel
          work.async { [weak self] in
-@@ -1029,3 +989,3 @@ public final class ClientSession {
+@@ -1029,3 +1028,3 @@ public final class ClientSession {
              guard let self, self.generation == ticket else { return }
 -            let out = backend.execute(command, mapping: mapping)
 +            let out = backend.execute(command, mapping: mapping, window: window, cancel: cancel)
              DispatchQueue.main.async {
-@@ -1037,4 +997,2 @@ public final class ClientSession {
+@@ -1037,4 +1036,2 @@ public final class ClientSession {
 
 -    /// What the brain gets for one command: `error` and `observed` only,
 -    /// never `localNote`.
      /// `press #N` and friends: resolve N in the table the brain named, then
-@@ -1069,8 +1027,4 @@ public final class ClientSession {
+@@ -1069,8 +1066,4 @@ public final class ClientSession {
      func commandResult(_ cmd: WireCommand, _ out: ExecOutcome) -> CommandResult {
 -        var obs = out.observedJSON
 -        if case .object(var o) = obs, !out.planned.isEmpty, config.mode == .dryRun {
@@ -156,13 +220,13 @@ index c7ebd87..8863dea 100644
 +        // Keep accessibility readback local to the executor.
 +        CommandResult(cmdID: cmd.cmd_id, ok: out.ok, at: out.postedAt ?? clock.now(), error: out.error)
      }
-@@ -1080,4 +1034,4 @@ public final class ClientSession {
+@@ -1080,4 +1073,4 @@ public final class ClientSession {
          inFlight = nil
 +        cancelInput = nil
          busy = !queue.isEmpty
 -        lastRanCmd = cmd.cmd_id
          send(EventType.commandResults, CommandResults(results: [commandResult(cmd, out)]))
-@@ -1129,2 +1083,5 @@ public final class ClientSession {
+@@ -1129,2 +1122,5 @@ public final class ClientSession {
          generation = UUID()
 +        // Wake a timed hold or drag before waiting for the input queue.
 +        cancelInput?.signal()
@@ -239,7 +303,7 @@ index 5cfa609..abb9c64 100644
 +            route(ev, to: target, at: point)
              tag(ev, flags: e.flags)
 diff --git a/app/Sources/FreefallClient/Executor.swift b/app/Sources/FreefallClient/Executor.swift
-index 97aafea..c928662 100644
+index 97aafea..3403a20 100644
 --- a/app/Sources/FreefallClient/Executor.swift
 +++ b/app/Sources/FreefallClient/Executor.swift
 @@ -9,3 +9,3 @@ public struct ExecOutcome: Sendable {
@@ -247,7 +311,7 @@ index 97aafea..c928662 100644
 -    /// How it was done: "ax-press", "ax-focus", "ax-insert", "ax-value", "ax-confirm", "pid-events",
 +    /// How it was done: "ax-press", "ax-focus", "ax-scroll", "ax-insert", "ax-value", "ax-confirm", "pid-events",
      /// "hid-events", "dry-run", "virtual", "noop".
-@@ -67,6 +67,14 @@ public final class Executor {
+@@ -67,6 +67,30 @@ public final class Executor {
      public private(set) var pressedAt: CGPoint?
 +    private var pressedTarget: PostTarget?
      /// Our own pid, never targeted.
@@ -256,18 +320,34 @@ index 97aafea..c928662 100644
 +    /// Used for releasing held events. Hover and scroll do not change keyboard focus.
      public private(set) var lastPID: pid_t?
 +    private var keyboardPID: pid_t?
++    private var pausedTarget: ProcessIdentity?
 +    var observedWindow: AXNode?
++
++    func pauseTarget() {
++        if let pid = keyboardPID { pausedTarget = ProcessIdentity.of(pid) }
++        keyboardPID = nil
++        lastFocused = nil
++        observedWindow = nil
++    }
++
++    func resumeTarget() {
++        if let target = pausedTarget, ProcessIdentity.of(target.pid) == target {
++            keyboardPID = target.pid
++        }
++        pausedTarget = nil
++    }
++
 +    var currentWindows = DesktopObservation.windows
 +    var controller = ControlHost.find()
 +    lazy var windowPID: (CGPoint) -> pid_t? = { [ownPID] point in
 +        Apps.pidAt(point, excluding: [ownPID])
 +    }
      /// Background mode tries AX before events. Off = always CGEventPostToPid.
-@@ -140,2 +148,3 @@ public final class Executor {
+@@ -140,2 +164,3 @@ public final class Executor {
      public var frontmostPID: () -> pid_t? = { Apps.frontmost?.processIdentifier }
 +    var allowActivation = ProcessInfo.processInfo.environment["SKYDIVE_FOREGROUND"] == "1"
      /// How long drive mode waits for the target to come forward after a click.
-@@ -173,6 +182,4 @@ public final class Executor {
+@@ -173,6 +198,4 @@ public final class Executor {
          }
 -        if let p = point, let pid = Apps.pidAt(p, excluding: [ownPID]) { return pid }
 -        if let last = lastPID { return last }
@@ -276,7 +356,7 @@ index 97aafea..c928662 100644
 +        if let p = point { return windowPID(p) }
 +        return keyboardPID
      }
-@@ -182,2 +189,16 @@ public final class Executor {
+@@ -182,2 +205,16 @@ public final class Executor {
      public func execute(_ cmd: Command, mapping: Mapping?) -> ExecOutcome {
 +        execute(cmd, mapping: mapping, window: nil)
 +    }
@@ -293,7 +373,7 @@ index 97aafea..c928662 100644
 +            }
 +        }
          let selection = selectedAll
-@@ -191,3 +212,8 @@ public final class Executor {
+@@ -191,3 +228,8 @@ public final class Executor {
          }
 -        if case .open(let name) = cmd { return open(name) }
 +        if case .open(let name) = cmd {
@@ -303,12 +383,12 @@ index 97aafea..c928662 100644
 +            return open(name)
 +        }
          // The picture travels with the wire command; the session calls copyPicture.
-@@ -234,3 +260,3 @@ public final class Executor {
+@@ -234,3 +276,3 @@ public final class Executor {
              do {
 -                try postAll(planned, to: .system)
 +                try postAll(planned, to: .system, cancel: cancel)
              } catch {
-@@ -240,3 +266,15 @@ public final class Executor {
+@@ -240,3 +282,15 @@ public final class Executor {
          case .background:
 -            return background(cmd, planned: planned, planHeld: planHeld, cursor: cursor, selection: selection)
 +            let focuses: Bool
@@ -325,7 +405,7 @@ index 97aafea..c928662 100644
 +            if focuses { keyboardPID = result.ok ? lastPID : nil }
 +            return result
          }
-@@ -244,5 +282,10 @@ public final class Executor {
+@@ -244,5 +298,10 @@ public final class Executor {
 
 -    func postAll(_ evs: [OSEvent], to target: PostTarget) throws {
 +    func postAll(_ evs: [OSEvent], to target: PostTarget, cancel: DispatchSemaphore? = nil) throws {
@@ -337,21 +417,21 @@ index 97aafea..c928662 100644
 +                    if e.kind == .sleep { continue }
 +                }
                  try poster.post(e, to: target)
-@@ -257,2 +300,3 @@ public final class Executor {
+@@ -257,2 +316,3 @@ public final class Executor {
                      held.button = e.button
 +                    pressedTarget = target
                      pressedAt = at ?? lastPoint  // `hold mouse` goes down where the last move left the pointer
-@@ -260,2 +304,3 @@ public final class Executor {
+@@ -260,2 +320,3 @@ public final class Executor {
                      held.button = nil
 +                    pressedTarget = nil
                      pressedAt = nil
-@@ -271,3 +316,4 @@ public final class Executor {
+@@ -271,3 +332,4 @@ public final class Executor {
 
 -    func background(_ cmd: Command, planned: [OSEvent], planHeld: HeldState, cursor: CGPoint?, selection: SelectedAll?) -> ExecOutcome {
 +    func background(_ cmd: Command, planned: [OSEvent], planHeld: HeldState, cursor: CGPoint?, selection: SelectedAll?,
 +                    window: WindowTarget?, cancel: DispatchSemaphore?) -> ExecOutcome {
          func fail(_ why: String) -> ExecOutcome { ExecOutcome(ok: false, error: why, via: "none", planned: planned, cursor: cursor) }
-@@ -288,3 +334,8 @@ public final class Executor {
+@@ -288,3 +350,8 @@ public final class Executor {
 
 -        guard let pid = targetPID(at: cursor) else { return fail("no_target_app") }
 +        guard let pid = window?.pid ?? targetPID(at: cursor) else { return fail("no_target_app") }
@@ -361,12 +441,12 @@ index 97aafea..c928662 100644
 +                  CFEqual(current.element, observedWindow.element) else { return fail("stale_keyboard_window") }
 +        }
          if !held.isEmpty && lastPID != pid {
-@@ -295,3 +346,3 @@ public final class Executor {
+@@ -295,3 +362,3 @@ public final class Executor {
          if let selection, case .type(let text) = cmd {
 -            return replaceSelection(selection, text: text, pid: pid, requested: nil, planned: planned)
 +            return replaceSelection(selection, text: text, pid: pid, requested: nil, planned: planned, cancel: cancel)
          }
-@@ -301,4 +352,13 @@ public final class Executor {
+@@ -301,4 +368,13 @@ public final class Executor {
          switch preferAX ? cmd : .wait(ms: 0) {
 +        case .scroll(_, _, let dx, let dy) where (dx == 0) != (dy == 0):
 +            if let p = cursor, let hit = app.elementOrDeepest(at: p),
@@ -380,7 +460,7 @@ index 97aafea..c928662 100644
 +                          CFEqual(owner.element, observedWindow.element) else { break }
 +                }
                  if let out = axClick(hit, planned: planned, cursor: p) { return out }
-@@ -323,6 +383,19 @@ public final class Executor {
+@@ -323,6 +399,19 @@ public final class Executor {
 
 +        // Some apps ignore key equivalents and mouse buttons while inactive.
 +        // Limit activation to direct input on an observed target in unattended mode.
@@ -402,7 +482,7 @@ index 97aafea..c928662 100644
 -            try postAll(planned, to: .process(pid))
 +            try postAll(planned, to: window.map { .window(pid, $0.id, origin: $0.bounds.origin) } ?? .process(pid), cancel: cancel)
          } catch {
-@@ -330,5 +403,49 @@ public final class Executor {
+@@ -330,5 +419,49 @@ public final class Executor {
          }
 -        var observed: [String: String] = ["pid": String(pid)]
 -        if let f = app.focused { observed.merge(f.summary.mapValues { $0 }, uniquingKeysWith: { a, _ in a }) }
@@ -455,13 +535,13 @@ index 97aafea..c928662 100644
 +        }
 +        return false
      }
-@@ -428,3 +545,4 @@ public final class Executor {
+@@ -428,3 +561,4 @@ public final class Executor {
      /// whole result, even when the original text already matched.
 -    func replaceSelection(_ selection: SelectedAll, text: String, pid: pid_t, requested: AXNode?, planned: [OSEvent]) -> ExecOutcome {
 +    func replaceSelection(_ selection: SelectedAll, text: String, pid: pid_t, requested: AXNode?,
 +                          planned: [OSEvent], cancel: DispatchSemaphore? = nil) -> ExecOutcome {
          let field = selection.field
-@@ -437,9 +555,31 @@ public final class Executor {
+@@ -437,9 +571,31 @@ public final class Executor {
          let expected = Self.normalizeAXText(text)
 -        guard let attribute = [kAXSelectedTextAttribute, kAXValueAttribute].first(where: field.isSettable),
 -              field.set(attribute, text), waitForAXValue(field, matching: { Self.normalizeAXText($0) == expected }) != nil else {
@@ -499,7 +579,7 @@ index 97aafea..c928662 100644
 -                           postedAt: t, observed: field.summary(), planned: planned)
 +        return ExecOutcome(ok: true, via: "pid-events", postedAt: clock.now(), observed: field.summary(), planned: planned)
      }
-@@ -548,11 +688,6 @@ public final class Executor {
+@@ -548,11 +704,6 @@ public final class Executor {
 
 -    /// Name -> app or folder on this Mac (OpenTarget), else a running app by
 -    /// name or bundle id. Replaceable in tests.
@@ -513,7 +593,7 @@ index 97aafea..c928662 100644
 -        if let t = OpenTarget.resolve(name, home: fm.homeDirectoryForCurrentUser.path, isFolder: isFolder,
 +        if let t = OpenTarget.resolve(name, home: fm.homeDirectoryForCurrentUser.path, isFolder: { _ in false },
                                        list: { (try? fm.contentsOfDirectory(atPath: $0)) ?? [] }) {
-@@ -566,4 +701,9 @@ public final class Executor {
+@@ -566,4 +717,9 @@ public final class Executor {
      /// bring it forward (drive); background opens without taking focus.
 -    /// Returns an error string or nil. Replaceable in tests.
 -    public var performOpen: (OpenTarget, Bool) -> String? = { target, activate in
@@ -525,7 +605,7 @@ index 97aafea..c928662 100644
 +    }
 +    public var performOpen: (OpenTarget, Bool) -> Result<pid_t, OpenFailure> = { target, activate in
          let ws = NSWorkspace.shared
-@@ -572,3 +712,7 @@ public final class Executor {
+@@ -572,3 +728,7 @@ public final class Executor {
          let done = DispatchSemaphore(value: 0)
 -        var failed = false
 +        var result: Result<pid_t, OpenFailure> = .failure(.failed)
@@ -534,7 +614,7 @@ index 97aafea..c928662 100644
 +            done.signal()
 +        }
          switch target {
-@@ -576,27 +720,15 @@ public final class Executor {
+@@ -576,27 +736,15 @@ public final class Executor {
              if let browser {
 -                ws.open([url], withApplicationAt: browser, configuration: cfg) { _, e in
 -                    failed = e != nil
@@ -570,11 +650,11 @@ index 97aafea..c928662 100644
 +        if done.wait(timeout: .now() + 5) == .timedOut { return .failure(.timeout) }
 +        return result
      }
-@@ -605,3 +737,2 @@ public final class Executor {
+@@ -605,3 +753,2 @@ public final class Executor {
      public var targetBrowser: () -> URL? = { nil }
 -    public var defaultHandler: (URL) -> URL? = { NSWorkspace.shared.urlForApplication(toOpen: $0) }
 
-@@ -658,16 +789,21 @@ public final class Executor {
+@@ -658,16 +805,21 @@ public final class Executor {
          }
 -        let t = clock.now()
 -        if let err = performOpen(target, mode == .drive) { return fail(err) }
@@ -608,17 +688,17 @@ index 97aafea..c928662 100644
 +                lastPID = pid
 +                keyboardPID = pid
              case .folder: break
-@@ -676,3 +812,3 @@ public final class Executor {
+@@ -676,3 +828,3 @@ public final class Executor {
          var observed = ["open": kind]
 -        if mode == .drive, case .app(let path) = target, let pid = runningPID(path),
 +        if mode == .drive, case .app(let path) = target,
             let app = NSRunningApplication(processIdentifier: pid), app.bundleURL?.path == path {
-@@ -680,3 +816,3 @@ public final class Executor {
+@@ -680,3 +832,3 @@ public final class Executor {
          }
 -        return ExecOutcome(ok: true, via: "workspace", postedAt: t, observed: observed)
 +        return ExecOutcome(ok: true, via: "workspace", postedAt: clock.now(), observed: observed)
      }
-@@ -711,8 +847,2 @@ public final class Executor {
+@@ -711,8 +863,2 @@ public final class Executor {
 
 -    /// The running process for an app bundle path. Replaceable in tests.
 -    public var runningPID: (String) -> pid_t? = { path in
@@ -627,11 +707,11 @@ index 97aafea..c928662 100644
 -    }
 -
      // MARK: element commands (press #N, type #N "...", focus #N)
-@@ -867,2 +997,3 @@ public final class Executor {
+@@ -867,2 +1013,3 @@ public final class Executor {
          pressedAt = nil
 +        defer { pressedTarget = nil }
          switch mode {
-@@ -871,3 +1002,3 @@ public final class Executor {
+@@ -871,3 +1018,3 @@ public final class Executor {
          case .background:
 -            if let pid = lastPID { for e in evs { try? poster.post(e, to: .process(pid)) } }
 +            if let pid = lastPID { for e in evs { try? poster.post(e, to: pressedTarget ?? .process(pid)) } }

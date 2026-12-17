@@ -79,12 +79,13 @@ class EmptyResponse(RuntimeError):
 
 
 class Agent:
-    def __init__(self, screen, model, memory, *, max_turns=DEFAULT_TURNS, plan=False, log=print):
+    def __init__(self, screen, model, memory, *, max_turns=DEFAULT_TURNS, first_turn=1, plan=False, log=print):
         self.screen = screen
         self.model = model
         self.memory = memory
         self.session = ActionSession(model, memory, SUMMARY)
         self.max_turns = max_turns
+        self.first_turn = first_turn
         self.plan = plan
         self.log = log
         self.crop = None
@@ -114,7 +115,7 @@ class Agent:
     async def _plan(self):
         empty = 0
         after_seq = -1
-        for turn in range(1, self.max_turns + 1):
+        for turn in range(self.first_turn, self.max_turns + 1):
             try:
                 result = await self._turn(turn, after_seq)
             except WindowFull:
@@ -155,6 +156,10 @@ class Agent:
             yield start, entry
         except WindowFull:
             record("rotate")
+            raise
+        except asyncio.CancelledError:
+            if entry["actions"]:
+                record("interrupted")
             raise
         except Exception as error:
             # Exception messages may include user or model text.
@@ -334,6 +339,9 @@ class Agent:
                     dispatch = monotonic()
                     try:
                         error = await self.screen.act(cmd, view.frame)
+                    except asyncio.CancelledError:
+                        self.memory.record("unconfirmed input", line)
+                        raise
                     finally:
                         metric["actions"].append(dict(self.screen.dispatch_metrics, verb=verb,
                             start_ms=round((dispatch - start) * 1000),

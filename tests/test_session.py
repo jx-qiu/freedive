@@ -26,6 +26,9 @@ class VirtualDesktop(Screen):
         self.session = str(number)
         self.actions = []
         self.closed = asyncio.Event()
+        self.locked = asyncio.Event()
+        self.waiting_for_unlock = asyncio.Event()
+        self.unlock = asyncio.Event()
 
     async def __aenter__(self):
         self.push(1, jpeg())
@@ -37,6 +40,14 @@ class VirtualDesktop(Screen):
     async def dispatch(self, cmd, frame):
         self.actions.append(cmd.line)
         asyncio.get_running_loop().call_later(.01, self.push, frame.seq + 1, jpeg("black"))
+
+    async def resume(self):
+        self.waiting_for_unlock.set()
+        await self.unlock.wait()
+        self.current = self.keyboard_window = None
+        self.ack_seq = -1
+        self.locked.clear()
+        self.push(1, jpeg("blue"))
 
 
 class SessionTests(unittest.IsolatedAsyncioTestCase):
@@ -65,6 +76,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             yield "The result is visible.\nOK" if system == REVIEW else "Inspect the window."
             return
         self.assertEqual(len(images), 1)
+        self.latest_image = images[0]
         tokens = asyncio.Queue()
         closed = asyncio.Event()
         self.pending.put_nowait((kwargs["prefix"] + prompt, tokens, closed))
@@ -97,6 +109,83 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
 
         self.addAsyncCleanup(cleanup)
         await asyncio.sleep(0)
+
+    async def lock_desktop(self):
+        screen = self.desktops[-1]
+        screen.locked.set()
+        await asyncio.wait_for(screen.waiting_for_unlock.wait(), 2)
+        return screen
+
+    async def test_lock_suspends_deadline_and_resumes_from_fresh_pixels_and_receipts(self):
+        self.args.task = "Check the result"
+        self.args.timeout = .3
+        self.args.turns = 3
+        await self.start()
+        _, tokens, _ = await self.request()
+        tokens.put_nowait("click 1 20 30\n")
+        tokens.put_nowait(None)
+        _, partial, closed = await self.request()
+        self.model.used = 10
+        partial.put_nowait('type "unfinished')
+        await asyncio.sleep(0)
+        screen = await self.lock_desktop()
+        self.assertTrue(closed.is_set())
+        self.assertEqual(self.model.used, 0)
+        partial.put_nowait('"\n')
+        await asyncio.sleep(self.args.timeout + .05)
+        self.assertFalse(screen.closed.is_set())
+        self.assertTrue(self.pending.empty())
+        screen.unlock.set()
+        prompt, tokens, _ = await self.request()
+        self.assertEqual(self.desktops, [screen])
+        self.assertEqual(self.latest_image, jpeg("blue"))
+        self.assertIn("Goal: Check the result", prompt)
+        self.assertIn("Turn 2/3", prompt)
+        self.assertIn("acked: click 1 20 30", prompt)
+        self.assertNotIn("unfinished", prompt)
+        tokens.put_nowait('done "Verified"')
+        tokens.put_nowait(None)
+        await asyncio.wait_for(screen.closed.wait(), 2)
+        self.assertEqual(screen.actions, ["click 1 20 30"])
+        self.enter("/quit")
+        await asyncio.wait_for(self.task, 2)
+        with closing(Memory(self.state / "tasks.sqlite", "job", self.args.task)) as memory:
+            self.assertIn("reported: Verified", memory.history(10))
+
+    async def test_lock_mid_batch_counts_the_dispatched_turn(self):
+        self.args.task = "Fill the field"
+        self.args.turns = 2
+        await self.start()
+        _, tokens, _ = await self.request()
+        tokens.put_nowait('type "draft"\npress ent')
+        await self.desktops[0].latest(after_seq=1, timeout=2)
+        screen = await self.lock_desktop()
+        screen.unlock.set()
+        prompt, _, _ = await self.request()
+        self.assertIn("Turn 2/2", prompt)
+        self.assertIn('acked: type "draft"', prompt)
+        self.assertEqual(screen.actions, ['type "draft"'])
+        self.enter("/quit")
+        await asyncio.wait_for(self.task, 2)
+
+    async def test_terminal_input_cancels_a_pending_unlock(self):
+        async def paused(goal):
+            self.enter(goal)
+            prompt, _, _ = await self.request()
+            self.assertIn(f"Goal: {goal}", prompt)
+            return await self.lock_desktop()
+
+        await self.start()
+        first = await paused("Check a window")
+        second = await paused("Check another window")
+        self.assertTrue(first.closed.is_set())
+        self.enter("/stop")
+        await asyncio.wait_for(second.closed.wait(), 2)
+        await paused("Read the title")
+        self.enter("/quit")
+        await asyncio.wait_for(self.task, 2)
+        self.assertEqual(len(self.desktops), 3)
+        self.assertTrue(all(d.closed.is_set() and not d.actions for d in self.desktops))
 
     async def test_steer_mid_generation_then_follow_up_after_completion(self):
         await self.start()

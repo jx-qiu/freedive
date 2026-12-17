@@ -41,7 +41,7 @@ test: .venv/.installed
 
 client: $(CLIENT)
 
-NATIVE_SOURCES = native/DesktopObservation.swift native/ControlHost.swift
+NATIVE_SOURCES = native/DesktopObservation.swift native/DesktopAccess.swift native/ControlHost.swift
 
 $(FREEFALL)/.patched: native/freefall.patch Makefile
 	mkdir -p .build

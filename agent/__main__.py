@@ -26,7 +26,7 @@ def options(argv=None):
     parser.add_argument("--task-id", help="continue a previous session with its saved memory")
     parser.add_argument("--turns", type=int, default=DEFAULT_TURNS,
                         help="maximum turns per instruction (default %(default)s)")
-    parser.add_argument("--timeout", type=float, default=180, help="seconds per instruction, excluding idle time")
+    parser.add_argument("--timeout", type=float, default=180, help="active seconds per instruction, excluding lock time")
     parser.add_argument("--budget", type=int, default=12000, help="estimated text tokens for task memory")
     args = parser.parse_args(argv)
     if not args.base_url or not args.model:
@@ -45,28 +45,54 @@ async def read_line(reader):
     return "/quit"
 
 
-async def run_instruction(args, model, memory, incoming, state, log):
-    # Only capture during active work. A fresh native connection also drops
-    # queued events and old observations between two user instructions.
-    async with Desktop(execute=args.execute) as screen:
-        agent = Agent(screen, model, memory, max_turns=args.turns, plan=args.plan, log=log)
+async def operate(screen, args, model, memory, state, log):
+    """Keep the native app target across locks, but never resume a partial generation."""
+    clock = asyncio.get_running_loop().time
+    remaining = args.timeout
+    first_turn = 1
+    while True:
+        if screen.locked.is_set():
+            memory.record("interrupted", "Desktop locked. Check the current screen before repeating any input.")
+            log("Paused · waiting for the Mac desktop to unlock")
+            await screen.resume()
+            log("Resuming · checking the desktop again")
+        start = clock()
+        agent = Agent(screen, model, memory, max_turns=args.turns, first_turn=first_turn,
+                      plan=args.plan, log=log)
         work = asyncio.create_task(agent.run())
+        lock = asyncio.create_task(screen.locked.wait())
         try:
-            async with asyncio.timeout(args.timeout):
-                if incoming:
-                    await asyncio.wait((work, incoming), return_when=asyncio.FIRST_COMPLETED)
-                    if not work.done():
-                        memory.record("interrupted", "New input. Recheck the screen before continuing.")
-                        return
-                result = await work
-                log(f"Finished · {result!r}")
+            done, _ = await asyncio.wait((work, lock), timeout=remaining, return_when=asyncio.FIRST_COMPLETED)
+            if work in done:
+                return work.result()
+            remaining -= clock() - start
+            if not done or remaining <= 0:
+                raise TimeoutError
         finally:
             work.cancel()
-            await asyncio.gather(work, return_exceptions=True)
+            lock.cancel()
+            await asyncio.gather(work, lock, return_exceptions=True)
             with (state / "metrics.jsonl").open("a") as file:
                 for event in agent.metrics:
                     print(json.dumps({"task": memory.task_id, "session": screen.session,
                                       "reasoning_effort": "none", **event}), file=file)
+        first_turn += len(agent.metrics)
+
+
+async def run_instruction(args, model, memory, incoming, state, log):
+    async with Desktop(execute=args.execute) as screen:
+        work = asyncio.create_task(operate(screen, args, model, memory, state, log))
+        try:
+            if incoming:
+                await asyncio.wait((work, incoming), return_when=asyncio.FIRST_COMPLETED)
+                if not work.done():
+                    memory.record("interrupted", "New input. Recheck the screen before continuing.")
+                    return
+            result = await work
+            log(f"Finished · {result!r}")
+        finally:
+            work.cancel()
+            await asyncio.gather(work, return_exceptions=True)
 
 
 async def session(args, model, state, reader=None, log=print):

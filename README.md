@@ -46,11 +46,14 @@ Include the original expression on the same line.
 | --- | --- |
 | New instruction | Cancels the active response and starts from a new full-screen observation. Earlier instructions remain in history. |
 | Ordinary mouse movement, clicks, scrolling and typing | Work continues. If a target changes on screen, the agent can replan. |
+| Mac locks, the display sleeps, or you switch users | Pauses capture and input. Work resumes automatically when your desktop is active and unlocked again. |
 | `/stop`, the cursor's Stop button, or double Escape with Input Monitoring | Stops current work. The terminal remains available. |
 | `/resume` | Retries the current instruction with the latest state. |
 | `/quit`, Control-D or Control-C | Ends the terminal session. |
 
 Actions already posted to macOS cannot be recalled. The agent shuts down capture between instructions. It never sends a partially received command after an interruption.
+
+Leave `make live` running and keep the model endpoint available for automatic resume. On lock, the agent releases held keys and mouse buttons and discards unfinished commands. After unlock it checks a fresh screen with the task history, including any input whose result was still unknown. It restores the keyboard target only if the same app process is still running. A manual stop stays in effect after unlock.
 
 The native client looks up the app hosting the instruction prompt through the process tree and blocks agent input to that process. If the agent opens the same app, macOS launches a separate background instance and the client reuses it for the rest of that instruction. This keeps commands meant for a shell from becoming new instructions. Apps that refuse a separate instance can return `cannot_isolate_instruction_window`. This separates keyboard input only. Both instances still have access to the same files.
 
@@ -77,7 +80,7 @@ The client connects to `/v1/skydive` over WebSocket on loopback. You can also pr
 
 - Omit `--execute` for preview. Omit `--task` to wait for the first terminal prompt. A noninteractive invocation runs one instruction and needs `--task`.
 - Pass `--task-id ID` with a previously printed session ID to continue with its history and files. Enter a new prompt as usual. A restart preserves text memory and observes the current desktop.
-- Each instruction can take up to 1,000 action turns (`--turns`) or 180 seconds (`--timeout`), whichever comes first. The timeout includes planning, compaction and completion checks and excludes time waiting for user input. To allow more time, use the CLI with a longer timeout, for example `.venv/bin/python -m agent --execute --timeout 3600`. `--budget` controls the text memory estimate.
+- Each instruction can take up to 1,000 action turns (`--turns`) or 180 active seconds (`--timeout`), whichever comes first. The timeout includes planning, compaction and completion checks and excludes time waiting for user input or an unlocked desktop. To allow more time, use the CLI with a longer timeout, for example `.venv/bin/python -m agent --execute --timeout 3600`. `--budget` controls the text memory estimate.
 
 The model can return **one to six actions per observation**, one per line. It can group predictable steps on the same target, such as selecting a field's contents, typing a query and pressing Return. Opening an app, clicking, scrolling, pressing a focus-changing key, waiting, inspecting or retrieving memory ends the batch so the next decision uses a fresh observation. The model reports completion or a blocker on a separate turn with `done` or `stop`.
 

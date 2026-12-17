@@ -105,7 +105,7 @@ mkdir -p "$rig/.build/freefall"
 git archive HEAD agent native tests | tar -x -C "$rig"
 git -C .build/freefall archive e369e3ecf6733df6e6de389d2050f487c8f361cf app | tar -x -C "$rig/.build/freefall"
 patch -s -p1 -d "$rig/.build/freefall" < "$rig/native/freefall.patch"
-cp "$rig"/native/{DesktopObservation,ControlHost}.swift "$rig/.build/freefall/app/Sources/FreefallClient/"
+cp "$rig"/native/{DesktopObservation,DesktopAccess,ControlHost}.swift "$rig/.build/freefall/app/Sources/FreefallClient/"
 cp .build/fixture-guard "$rig/.build/"
 patch -s -p1 -d "$rig" < "$rig/tests/fixture-textedit.patch"
 swift build --package-path "$rig/.build/freefall/app" --product freefall-client -c debug

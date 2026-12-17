@@ -5,7 +5,9 @@ import base64
 from contextlib import asynccontextmanager, closing
 from io import BytesIO
 import json
+from pathlib import Path
 import struct
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, patch
@@ -14,6 +16,7 @@ from PIL import Image
 from websockets.asyncio.client import connect
 
 from agent.actions import Command, OUTPUT_RULES, parse
+from agent.__main__ import operate
 from agent.desktop import Desktop
 from agent.vision import Frame, View
 from agent.loop import Agent, PLAN
@@ -104,6 +107,45 @@ class Planner(Model):
 
 
 class DesktopTests(unittest.IsolatedAsyncioTestCase):
+    async def test_lock_during_an_unconfirmed_click_restarts_on_a_new_capture(self):
+        async with connected(execute=True) as (screen, ws, old):
+            args = SimpleNamespace(timeout=5, turns=2, plan=False)
+            model = Model([CLICK.line + "\n"], ['done "Checked"'])
+            with (closing(Memory(":memory:", "test", "Check the window")) as memory,
+                  TemporaryDirectory() as state):
+                work = asyncio.create_task(operate(screen, args, model, memory, Path(state), lambda _: None))
+                await observe(ws, keyboard_target="Editor")
+                command, = (await receive(ws, "computer.commands"))["cmds"]
+                await send(ws, "desktop.locked")
+                await asyncio.wait_for(screen.locked.wait(), 2)
+                await frame(ws, 8, "black")
+                await send(ws, "desktop.observation", keyboard_target="Old")
+                await send(ws, "desktop.unlocked")
+                self.assertEqual(await receive(ws, "desktop.resume"), {})
+                self.assertFalse(screen.pending)
+                self.assertIsNone(screen.current)
+                await send(ws, "computer.command.results", results=[
+                    dict(cmd_id=command["cmd_id"], ok=True, at=999)])
+                await frame(ws, 1, "blue")
+                await observe(ws, keyboard_target="Editor")
+                self.assertEqual(await asyncio.wait_for(work, 2), "Checked")
+                _, prompt, images = model.requests[-1]
+                self.assertIn("unconfirmed input: " + CLICK.line, prompt)
+                self.assertNotIn("acked:", prompt)
+                self.assertNotIn("Old", prompt)
+                self.assertEqual(images, (screen.current.source,))
+                self.assertNotEqual(images[0], old.source)
+                self.assertEqual(screen.current.seq, 1)
+
+    async def test_native_stop_prevents_resuming_after_unlock(self):
+        async with connected(execute=True) as (screen, ws, _):
+            await send(ws, "desktop.locked")
+            await asyncio.wait_for(screen.locked.wait(), 2)
+            paused = asyncio.create_task(screen.resume())
+            await send(ws, "computer.input.nack", scope="escape")
+            with self.assertRaisesRegex(RuntimeError, "escape"):
+                await asyncio.wait_for(paused, 2)
+
     async def test_full_display_independent_pointer(self):
         for execute in (False, True):
             with self.subTest(execute=execute):

@@ -49,12 +49,16 @@ class Desktop(Screen):
         self.ws = None
         self.pending = {}
         self.observations = asyncio.Queue()
+        self.locked = asyncio.Event()
+        self._unlocked = asyncio.Event()
         self.window_seq = 0
         self.settle = False
         self.start = monotonic()
 
     async def __aenter__(self):
-        self.server = await serve(self._handle, "127.0.0.1", 0, max_size=16 << 20, close_timeout=1)
+        # The local client can be suspended along with the computer for hours.
+        self.server = await serve(self._handle, "127.0.0.1", 0, max_size=16 << 20,
+                                  ping_interval=None, close_timeout=1)
         port = self.server.sockets[0].getsockname()[1]
         args = ["connect", "--brain", f"ws://127.0.0.1:{port}{self.path}",
                 "--fps", "30", "--mode", self.mode, "--interrupt-on-input", "no",
@@ -90,6 +94,25 @@ class Desktop(Screen):
                                        "session": self.session, "ts": monotonic() - self.start,
                                        "data": data}))
 
+    def stop(self, reason):
+        super().stop(reason)
+        self._unlocked.set()
+
+    async def resume(self):
+        """Start a new capture only after the old agent and pending inputs are gone."""
+        while not self.stopped.is_set() and not self._unlocked.is_set():
+            await self._unlocked.wait()
+        if self.stopped.is_set():
+            raise RuntimeError(self.reason)
+        self.current = self.keyboard_window = self.detail_window = None
+        self.observations = asyncio.Queue()
+        self.updated.clear()
+        self.ack_seq = -1
+        self.posted_at = None
+        self.settle = False
+        self.locked.clear()
+        await self._send("desktop.resume")
+
     async def _handle(self, ws):
         if ws.request.path != self.path or self.ws or ws.request.headers.get("Origin"):
             await ws.close(1008)
@@ -108,12 +131,18 @@ class Desktop(Screen):
             pending_frame = None
             async for msg in ws:
                 if isinstance(msg, bytes):
-                    if msg[0] == 1:
+                    if not self.locked.is_set() and msg[0] == 1:
                         pending_frame = msg
                     continue
                 env = json.loads(msg)
                 data = env["data"]
                 match env["type"]:
+                    case "desktop.locked":
+                        pending_frame = None
+                        self._unlocked.clear()
+                        self.locked.set()
+                    case "desktop.unlocked" if self.locked.is_set():
+                        self._unlocked.set()
                     case "media.frame.meta" if pending_frame:
                         _, sent, seq = MEDIA_HEADER.unpack_from(pending_frame)
                         if seq == data["seq"]:
@@ -121,7 +150,7 @@ class Desktop(Screen):
                             self.push(seq, pending_frame[MEDIA_HEADER.size:], captured=captured,
                                       encoding_s=sent - captured if captured is not None else 0)
                             pending_frame = None
-                    case "desktop.observation":
+                    case "desktop.observation" if not self.locked.is_set():
                         if data.get("window_captured") is not None:
                             data["window_age"] = env["ts"] - data["window_captured"]
                         self.observations.put_nowait(data)
@@ -191,6 +220,8 @@ class Desktop(Screen):
             if (not fresh or fresh.window_id != cmd.window_id or not self.keyboard_window
                     or self.keyboard_window.stale(fresh, cmd)):
                 return "Stale window target. Observe again."
+        if self.locked.is_set():
+            return "Desktop locked"
         key = secrets.token_hex(12)
         fut = self.pending[key] = asyncio.get_running_loop().create_future()
         try:
