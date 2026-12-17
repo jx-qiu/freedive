@@ -43,7 +43,7 @@ client: $(CLIENT)
 
 NATIVE_SOURCES = native/DesktopObservation.swift native/ControlHost.swift
 
-$(CLIENT): native/freefall.patch $(NATIVE_SOURCES) Makefile
+$(CLIENT): native/freefall.patch native/observation.patch $(NATIVE_SOURCES) Makefile
 	mkdir -p .build
 	@if ! test -d $(FREEFALL)/.git; then \
 		git clone --filter=blob:none --no-checkout https://github.com/walidboulanouar/freefall.git $(FREEFALL) && \
@@ -51,8 +51,11 @@ $(CLIENT): native/freefall.patch $(NATIVE_SOURCES) Makefile
 		git -C $(FREEFALL) checkout --detach $(REV); \
 	fi
 	test "$$(git -C $(FREEFALL) rev-parse HEAD)" = "$(REV)"
-	git -C $(FREEFALL) apply --reverse --check --quiet "$(CURDIR)/native/freefall.patch" || \
-		git -C $(FREEFALL) apply "$(CURDIR)/native/freefall.patch"
+	@if ! git -C $(FREEFALL) apply --reverse --check --quiet "$(CURDIR)/native/observation.patch"; then \
+		git -C $(FREEFALL) apply --reverse --check --quiet "$(CURDIR)/native/freefall.patch" || \
+			git -C $(FREEFALL) apply "$(CURDIR)/native/freefall.patch" || exit 1; \
+		git -C $(FREEFALL) apply "$(CURDIR)/native/observation.patch"; \
+	fi
 	cp $(NATIVE_SOURCES) $(FREEFALL)/app/Sources/FreefallClient/
 	swift build --package-path $(FREEFALL)/app --product freefall-client -c debug
 

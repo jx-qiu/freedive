@@ -10,7 +10,7 @@ from math import ceil
 from PIL import Image
 
 from agent.actions import TURN_PATTERN, native_line, parse
-from agent.vision import Frame, Screen, View, fit
+from agent.vision import Frame, Keyframes, Screen, View, action_views, fit
 
 
 def jpeg(size=(512, 256), patch=None):
@@ -239,6 +239,50 @@ class CommandTests(unittest.TestCase):
 
 
 class VisionTests(unittest.TestCase):
+    def test_adaptive_budgets_keep_both_live_views_actionable(self):
+        screen = Frame.decode(1, jpeg((2560, 1600)))
+        window = Frame.decode(2, jpeg((1280, 960)), window_id=42)
+        window.controls = [dict(center=[640, 480], name="Center", role="Button")]
+        full, missing = action_views(screen, None, None)
+        self.assertIsNone(missing)
+        display, visible = action_views(screen, window, {"target_visibility": "visible"})
+        self.assertLess(display.size[0], full.size[0])
+        for visibility in ("on another display", "covered"):
+            _, target = action_views(screen, window, {"target_visibility": visibility})
+            self.assertGreater(target.size[0], visible.size[0])
+            self.assertEqual(parse("click 2 0 0", display, target).window_id, 42)
+        (x, y, _), = visible.controls()
+        self.assertEqual(visible.project((640, 480, 1280, 960)), (x, y, *visible.size))
+        self.assertEqual(parse(f"click 2 {x} {y}", display, visible).point, (640, 480))
+        self.assertIsNone(parse("click 1 1 1", display, visible).window_id)
+
+    def test_inspection_uses_original_samples_on_the_normal_window_grid(self):
+        # A one-pixel stripe would disappear if the crop came from the normal view.
+        source = jpeg((1024, 512), patch=(256, 128, 257, 256))
+        frame = Frame.decode(2, source, window_id=22, grid=[512, 256])
+        self.assertEqual(frame.pixels.size, (512, 256))
+        detail = View(frame, 2048, (128, 64, 256, 128))
+        self.assertEqual(detail.size, (256, 128))
+        with Image.open(BytesIO(detail.jpeg)) as image:
+            self.assertLess(image.getpixel((0, 20))[0], 32)
+            self.assertGreater(image.getpixel((1, 20))[0], 220)
+        self.assertEqual(detail.point(255, 127), (255, 127))
+        self.assertEqual(detail.crop(0, 0, 64, 64), (128, 64, 160, 96))
+
+    def test_history_keeps_only_four_departed_views_per_instruction(self):
+        history = Keyframes()
+        view = View(Frame.decode(1, jpeg()), 768)
+        history.observe(1, view)
+        history.observe(2, view)
+        self.assertFalse(history.describe())
+        for turn in range(3, 9):
+            history.observe(turn, View(Frame.decode(turn, jpeg(), window_id=turn), 768))
+        self.assertEqual([turn for turn, _, _ in history.frames], [4, 5, 6, 7])
+        self.assertEqual(history.get(6), view.jpeg)
+        with self.assertRaises(ValueError):
+            history.get(3)
+        self.assertFalse(Keyframes().describe())
+
     def test_full_and_inspected_views_budget_pixels(self):
         screen = Screen()
         screen.push(1, jpeg((1440, 880), patch=(100, 100, 200, 200)))

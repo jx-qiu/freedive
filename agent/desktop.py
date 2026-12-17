@@ -83,6 +83,7 @@ class Desktop(Screen):
         self.ws = None
         self.pending = {}
         self.observations = asyncio.Queue()
+        self.window_seq = 0
         self.settle = False
         self.start = monotonic()
         self.text_map = None
@@ -156,6 +157,8 @@ class Desktop(Screen):
                                       encoding_s=sent - captured if captured is not None else 0)
                             pending_frame = None
                     case "desktop.observation":
+                        if data.get("window_captured") is not None:
+                            data["window_age"] = env["ts"] - data["window_captured"]
                         self.observations.put_nowait(data)
                     case "computer.input.nack":
                         self.stop("Stopped by the Mac client (" + data["scope"] + ")")
@@ -175,12 +178,17 @@ class Desktop(Screen):
             self.stop("Mac client disconnected")
 
     async def _snapshot(self):
-        await self._send("desktop.observe")
+        options = {"detail_window": self.detail_window} if self.detail_window is not None else {}
+        await self._send("desktop.observe", **options)
         state = await asyncio.wait_for(self.observations.get(), 2)
         window = None
         if data := state.get("keyboard_window"):
-            window = Frame.decode(self.current.seq, base64.b64decode(data, validate=True),
-                                  window_id=state["window_id"])
+            self.window_seq += 1
+            window = Frame.decode(self.window_seq, base64.b64decode(data, validate=True),
+                                  window_id=state["window_id"], captured=state.get("window_captured"),
+                                  encoding_s=state.get("window_age", 0), grid=state.get("window_grid"))
+            if "window_capture_ms" in state:
+                window.capture_ms = round(state["window_capture_ms"], 2)
             window.controls = tuple(state.get("controls", ()))
         fields = ("keyboard_target", "target_visibility", "frontmost_app", "visible_apps")
         desktop = {key: state.get(key) for key in fields} if state else None
@@ -190,8 +198,13 @@ class Desktop(Screen):
         return window, desktop
 
     async def observe(self, *, after_seq: int = -1):
+        start = monotonic()
         await self.latest(after_seq=after_seq)
+        ready = monotonic()
+        self.observation_metrics = {"display_wait_ms": round((ready - start) * 1000)}
         window, desktop = await self._snapshot()
+        sampled = monotonic()
+        self.observation_metrics["snapshot_ms"] = round((sampled - ready) * 1000)
         # Any input can trigger a transition. Sample the same window until two
         # successive views agree, with a hard bound for continuous animation.
         if self.settle and self.keyboard_window and window and window.window_id == self.keyboard_window.window_id:
@@ -203,6 +216,8 @@ class Desktop(Screen):
                 window = newer
                 if stable:
                     break
+        settled = monotonic()
+        self.observation_metrics["settle_ms"] = round((settled - sampled) * 1000)
         # If the UI stayed put, supply pixel landmarks even for custom-drawn
         # views. The model still decides where to act. Keep at most one map.
         if self.text_map and (not window or self.text_map[0] != window.source):
@@ -216,25 +231,32 @@ class Desktop(Screen):
                     for line in json.loads(data))
         if self.text_map:
             window.controls += self.text_map[1]
+        self.observation_metrics["ocr_ms"] = round((monotonic() - settled) * 1000)
         self.settle = False
         self.keyboard_window = window
         return self.current, desktop
 
     async def dispatch(self, cmd: Command, frame: Frame):
+        start = monotonic()
         if cmd.window_id is not None:
             # The display stream can't tell us whether a covered window changed.
             fresh, _ = await self._snapshot()
+            self.dispatch_metrics["validation_ms"] = round((monotonic() - start) * 1000)
             if (not fresh or fresh.window_id != cmd.window_id or not self.keyboard_window
                     or self.keyboard_window.stale(fresh, cmd)):
                 return "Stale window target. Observe again."
         key = secrets.token_hex(12)
         fut = self.pending[key] = asyncio.get_running_loop().create_future()
         try:
+            sending = monotonic()
             await self._send("computer.commands", cmds=[{"cmd_id": key, "mode": self.mode,
                               "frame_seq": frame.seq, "line": native_line(cmd)}])
+            sent = monotonic()
+            self.dispatch_metrics["send_ms"] = round((sent - sending) * 1000, 2)
             duration = cmd.args[-1] / 1000 if cmd.verb == "hold" or (
                 cmd.verb == "press" and len(cmd.args) == 2) else 0
             error = await asyncio.wait_for(fut, 6 + duration)
+            self.dispatch_metrics["ack_wait_ms"] = round((monotonic() - sent) * 1000, 2)
             if not error:
                 self.settle = True
             return error
