@@ -47,7 +47,7 @@ The model can send up to six [action lines](actions.md) per reply. The [parser](
 
 For a click, the [server](../agent/vision.py) converts the model’s image coordinates into capture pixels and sends the command with its source display, frame sequence and action ID over the data channel. [Swift](../native/Client/Display.swift) uses the display's scale and origin to convert those pixels into global macOS coordinates. The [input executor](../native/Client/InputExecutor.swift) posts tagged Quartz events in order. For typing, it uses the current keyboard layout with a Unicode fallback.
 
-The server allows up to 12 outstanding commands. After short actions it waits up to 200 ms for receipts and a frame captured or confirmed after execution. Observations can overlap holds and drags. A receipt reports the executor’s outcome on the Mac. Only a later observation can show how the app responded.
+The server allows up to 12 outstanding commands. After short actions it waits up to 200 ms for receipts and a frame captured or confirmed after execution. Idle displays send their first post-input confirmation immediately. If the deadline expires, the agent can observe the latest available frame and timing metrics record the gap. Observations can overlap holds and drags. A receipt reports the executor’s outcome on the Mac. Only a later observation can show how the app responded.
 
 ### 5. Check the result
 

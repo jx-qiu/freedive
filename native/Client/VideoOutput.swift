@@ -25,6 +25,18 @@ struct InputHistory {
     }
 }
 
+struct VideoStamp {
+    let captured: Double
+    let through: Int
+    let sent: Double
+
+    func shouldSend(after previous: VideoStamp?) -> Bool {
+        guard let previous else { return true }
+        // The first sample confirmed after an input bypasses the idle interval.
+        return captured > previous.captured || through > previous.through || sent - previous.sent >= 0.1
+    }
+}
+
 @MainActor
 final class VideoOutput {
     private let captures: [Capture]
@@ -90,21 +102,26 @@ final class VideoOutput {
     /// raw captures, never an encoded frame needed by the next P-frame.
     private func publish(_ capture: Capture, encoder: VideoEncoder) async throws {
         let id = capture.display.id
-        var lastCapture = -1.0
-        var lastSent = -1.0
+        var previous: VideoStamp?
         while !Task.isCancelled {
             let now = CACurrentMediaTime()
-            guard let frame = capture.latestVideo,
-                  frame.captured > lastCapture || now - lastSent >= 0.1 else {
+            guard let frame = capture.latestVideo else {
                 try await Task.sleep(for: .milliseconds(6))
                 continue
             }
-            lastCapture = frame.captured
-            lastSent = now
             let confirmed = fixture ? now : frame.confirmed
             let state = history.state(at: confirmed)
-            guard let unit = try await encoder.encode(frame.pixels, time: now) else { continue }
+            let stamp = VideoStamp(captured: frame.captured, through: state.through, sent: now)
+            guard stamp.shouldSend(after: previous) else {
+                try await Task.sleep(for: .milliseconds(6))
+                continue
+            }
+            guard let unit = try await encoder.encode(frame.pixels, time: now) else {
+                try await Task.sleep(for: .milliseconds(6))
+                continue
+            }
             try Task.checkCancellation()
+            previous = stamp
             sequences[id, default: 0] += 1
             var fields: [String: Any] = [
                 "event": "video", "display": id, "seq": sequences[id]!,

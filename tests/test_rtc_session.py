@@ -18,6 +18,7 @@ from agent.desktop import CLIENT, _launch
 from rtc.client import header, native, options, session
 from server.__main__ import app_for
 from server.screen import RemoteScreen
+from tests.rtc_probe import check_inputs
 from tests.test_loop import Model
 
 requires_client = unittest.skipUnless(CLIENT.is_file(), "Build the Mac fixture with make client")
@@ -94,6 +95,13 @@ class RTCSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(after["capture"]["through"]["22"], receipt["id"])
         self.assertGreaterEqual(after["capture"]["confirmed"]["22"], receipt["finished"])
         self.assertIn("Finished · Red and blue", self.out.getvalue())
+        self.assertTrue(check_inputs([before, after]))
+
+    @requires_client
+    async def test_probe_detects_extra_click_despite_success_report(self):
+        turns = await self.run_fixture(["click 1 640 400\nmove 2 400 300\nclick 2 400 300"], ["done Success"])
+        with self.assertRaisesRegex(RuntimeError, "Expected one click"):
+            check_inputs(turns)
 
     @requires_client
     async def test_pause_and_new_instruction_keep_the_session_but_replace_the_layout(self):

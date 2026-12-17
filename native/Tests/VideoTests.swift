@@ -3,6 +3,17 @@ import Testing
 @testable import SkydiveClient
 
 struct VideoTests {
+    @Test func idleDisplaySendsFirstConfirmationAfterInputImmediately() {
+        let first = VideoStamp(captured: 1, through: 0, sent: 1)
+        #expect(first.shouldSend(after: nil))
+        #expect(!VideoStamp(captured: 1, through: 0, sent: 1.01).shouldSend(after: first))
+        let fresh = VideoStamp(captured: 1, through: 1, sent: 1.01)
+        #expect(fresh.shouldSend(after: first))
+        #expect(!VideoStamp(captured: 1, through: 1, sent: 1.02).shouldSend(after: fresh))
+        #expect(VideoStamp(captured: 1, through: 1, sent: 1.12).shouldSend(after: fresh))
+        #expect(VideoStamp(captured: 1.02, through: 1, sent: 1.03).shouldSend(after: fresh))
+    }
+
     @Test func timelineUsesInputStateAtDisplayTime() {
         var history = InputHistory()
         let pressing = InputState(held: ["w"], pending: 1, through: 0, cursor: [11, 100, 50])

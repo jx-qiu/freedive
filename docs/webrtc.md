@@ -39,7 +39,7 @@ By default the agent keeps task history in session memory. To save text memory b
 
    SSH forwards TCP. When the server is behind a firewall that blocks WebRTC media, use the [relay setup](#use-a-turn-relay-over-ssh) below. If both processes run on one machine, skip SSH.
 
-3. Run `make rtc-probe`. The Mac streams two synthetic color cards and simulates the commands locally. Check for a click near `400 300` from display 2, a simulated receipt and a report of red then blue. This exercises hardware encoding, network transport, server decoding, the agent, the real model and the native command queue. The model can still give a wrong answer. The deterministic counterpart is [the scripted integration test](../tests/test_rtc_session.py).
+3. Run `make rtc-probe`. The Mac streams two synthetic color cards and simulates the commands locally. The [probe](../tests/rtc_probe.py) checks the receipts for exactly one click at `400 300` on display 2, allows pointer movement and reports whether post-click video arrived. Check the model's color report for red then blue. A failed input check can mean the model chose the wrong action even if transport worked. The deterministic counterpart is [the scripted integration test](../tests/test_rtc_session.py).
 
 4. Check [Mac permissions](../README.md#2-check-permissions) and hide private information on every display. `make preview` streams your desktop and prints proposed actions. `make live` enables foreground control.
 

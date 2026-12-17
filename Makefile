@@ -27,7 +27,7 @@ rtc-tunnel:
 		-L 127.0.0.1:8100:127.0.0.1:8100 -L 127.0.0.1:3478:127.0.0.1:3478 "$(FREEDIVE_SSH)"
 
 rtc-probe: setup
-	$(PY) -m rtc.client --fixture --timeout 40 --turns 6 --task 'Click the center of the blue display exactly once. Then report both colors in display order. The cards stay the same color when clicked.'
+	$(PY) -m tests.rtc_probe
 
 setup: .venv/.installed client
 

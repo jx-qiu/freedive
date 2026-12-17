@@ -204,6 +204,8 @@ class RemoteScreen(Screen):
         outcome = dict(id=self._serial, status="queued", epoch=self.epoch, seq=frame.seq,
                        display=cmd.display_id, source_display=frame.display_id,
                        captured=frame.captured, confirmed=confirmed)
+        if self.simulated and cmd.point:
+            outcome["point"] = cmd.point
         self.dispatch_metrics["native"] = outcome
         receipt = asyncio.get_running_loop().create_future()
         self._pending[self._serial] = PendingInput(cmd.action_name, receipt, outcome)
