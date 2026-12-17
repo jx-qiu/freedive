@@ -32,7 +32,7 @@ make live
 3. Move the pointer onto the display you want to use. Enter an instruction and press Return. That display stays in image 1 for the entire instruction. Image 2 can show a window on another display. The agent can act independently on either image.
 4. To steer the agent, return to the terminal, type the correction and press Return. The agent also waits for follow-ups after finishing. Each instruction gets a fresh set of screen observations and keeps the session's memory.
 
-**Both `make live` and `make preview` send full-display images, task text and the agent's input state to the configured provider.** That state includes the name of the app receiving the agent's keystrokes. The provider can also receive an image of its window, even if it is covered or on another display. Recall and completion checks can include an earlier image from this instruction. Close sensitive windows and hide notifications before starting. `make live` executes background actions without asking on each action. `make preview` simulates the first nonblank action batch for each instruction. `make demo` runs a separate, local AppKit test with a scripted server and no desktop capture.
+**Both `make live` and `make preview` send full-display images, task text and the agent's input state to the configured provider.** That state includes the name of the app receiving the agent's keystrokes. The provider can also receive an image of its window, even if it is covered or on another display. Recall and completion checks can include an earlier image from this instruction. Close sensitive windows and hide notifications before starting. `make live` executes background actions without asking on each action. `make preview` continues through observation-only turns and simulates the first command batch for each instruction. `make demo` runs a separate, local AppKit test with a scripted server and no desktop capture.
 
 ### Example conversation
 
@@ -90,7 +90,7 @@ The client connects to `/v1/skydive` over WebSocket on loopback. You can also pr
 - To cap an instruction at 15 active minutes, run `make live SKYDIVE_TIMEOUT=900` or pass `--timeout 900` to the CLI. The flag overrides `SKYDIVE_TIMEOUT`. The cap includes planning, model requests, deliberate waits, compaction and completion checks. Time waiting for user input or an unlocked desktop is excluded.
 - Individual display, window and model requests still have deadlines. A timeout stops the instruction and identifies what timed out. The agent never automatically replays sent input.
 
-The model can return **one to six actions per observation**, one per line. It chooses when to end a batch for another look. For example, it can open an app, send a shortcut and type in the same response. The model reports completion or a blocker on a separate turn with `done` or `stop`.
+The model can return **zero to six actions per observation**, one per line. Ending the response immediately (EOS) requests the latest available images without sending input. For example, it can open an app, send a shortcut and type in the same response. The model reports completion or a blocker on a separate turn with `done` or `stop`.
 
 Arguments are bare. For example, a batch can replace the contents of a focused text field and submit it.
 
@@ -128,7 +128,7 @@ up shift
 
 `press shift+right` taps a chord. `hold shift+right 300` holds it for 300 ms. Timed holds last up to five seconds and occupy the native input queue. Use `down` and `up` to interleave other inputs. A single `drag 2 310 400 to 2 310 200` also works when both endpoints are known.
 
-The planner dispatches complete lines as they arrive and waits for a successful end event before using a final fragment. If a completed stream update is blank, it retries up to twice with a newer frame and refreshed app state. Each attempt counts toward the turn and time limits, including in preview. A transport failure ends the instruction without replaying commands.
+The planner dispatches complete lines as they arrive and waits for a successful end event before using a final fragment. Every turn counts toward the turn and time limits, including turns with no commands in live mode or preview. A transport failure ends the instruction without replaying commands.
 
 ## Writing and running code
 
@@ -156,7 +156,7 @@ For direct mouse input the client also supplies a window number and window-relat
 
 A detail inspection temporarily replaces image 2 with a crop. The display stream already captures up to 2,560 pixels on its long edge. For an inspection of the keyboard window, the [observation request](native/freefall.patch) asks ScreenCaptureKit for up to 2,560 pixels on the next capture of that window, subject to its actual size and scale. The crop uses those extra samples while pointer actions keep the normal window coordinate mapping. A major visual change or a different target cancels the inspection.
 
-At the end of a generation the planner uses the newest available images, even if they predate the last input. It never waits for an action acknowledgment or a redraw. Startup requires a display frame, and a blank model response explicitly requests a newer one. A stalled window stream can still trigger a capture refresh independently of input.
+At the end of a generation the planner uses the newest available images, even if they predate the last input. It never waits for an action acknowledgment or a redraw. The client waits for the first frame at startup. Consecutive observations can show the same frame. A stalled window stream can still trigger a capture refresh independently of input.
 
 The model gets separate estimated ages for the display and keyboard window and the time since the last input was sent. By default it ends the batch to observe immediately, even if earlier inputs are still pending. It can use `wait MS` when the task requires a specific delay. The [paired Safari benchmark](docs/phase2b.md) measures observation latency, image age and verified task completion.
 
@@ -183,7 +183,7 @@ The [independent research notes](https://github.com/leezhuuuuu/skydive-research/
 
 ## Tests and local state
 
-Each completed, empty or failed action turn in `.state/metrics.jsonl` records its status, text source, recognized event counts and available token usage. When the model issues `wait`, `requested_wait_ms` totals the durations it requested in that turn. The `planning`, `summaries` and `review` entries cover extra calls. Diagnostics omit prompts, images, raw events and exception messages.
+Each turn in `.state/metrics.jsonl` records its status, text source, recognized event counts and available token usage. Observation-only turns have status `ok` and an empty action list. When the model issues `wait`, `requested_wait_ms` totals the durations it requested in that turn. The `planning`, `summaries` and `review` entries cover extra calls. Diagnostics omit prompts, images, raw events and exception messages.
 
 - `capture` records display wait, window snapshot time and dropped display frames. Display capture and window capture completion use the same native session clock. `window_minus_display_ms` is positive when the window timestamp is later.
 - `prefix_bytes` measures the text history appended before images. `context_before` and `context_tokens` give the window occupancy before and after the turn. `images_sent` and `jpeg_bytes_sent` count the uploaded images.

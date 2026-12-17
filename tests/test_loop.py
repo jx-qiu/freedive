@@ -288,49 +288,36 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(RuntimeError, r"Turn limit \(1\)"):
             await self.agent(Model(["wait 1"]), turns=1).run()
 
-    async def test_empty_preview_waits_for_new_observation_before_retry(self):
-        self.screen.dry_run = True
-        self.screen.observe = AsyncMock(wraps=self.screen.observe)
-        model = Model([" \t\n"], ["click 1 12 20"])
-        agent = self.agent(model)
-        run = asyncio.create_task(agent.run())
-        try:
-            async with asyncio.timeout(1):
-                while self.screen.observe.await_count < 2:
-                    await asyncio.sleep(0)
-            self.assertEqual(len(model.requests), 1)
-            self.screen.push(2, jpeg("black"))
-            self.assertIn("Dry run", await asyncio.wait_for(run, 1))
-        finally:
-            run.cancel()
-            await asyncio.gather(run, return_exceptions=True)
-        self.assertEqual([m["frame"] for m in agent.metrics], [1, 2])
-        self.assertEqual([m["status"] for m in agent.metrics], ["empty", "ok"])
-        self.assertNotEqual(model.requests[0][2], model.requests[1][2])
-        self.screen.dispatch.assert_awaited_once()
+    async def test_zero_action_turns_observe_latest_without_waiting_for_a_redraw(self):
+        def update():
+            self.screen.push(2, jpeg("red"))
+            self.screen.push(3, jpeg("black"))
 
-    async def test_empty_retries_are_bounded_by_streak_and_turn_limit(self):
-        for limit, expected in ((8, 3), (1, 1)):
-            with self.subTest(limit=limit):
-                def heartbeat():
-                    self.screen.push(self.screen.current.seq + 1, jpeg())
-                model = Model(*([[heartbeat]] * 4))
-                agent = self.agent(model, turns=limit)
-                with self.assertRaisesRegex(RuntimeError, "No action text"):
-                    await asyncio.wait_for(agent.run(), 1)
-                self.assertEqual(len(model.requests), expected)
-                self.assertEqual([m["status"] for m in agent.metrics], ["empty"] * expected)
-        self.screen.dispatch.assert_not_awaited()
-        self.assertEqual(self.memory.history(10), "")
-
-    async def test_nonempty_turn_resets_retries_and_inspection_survives_blank(self):
-        def heartbeat():
-            self.screen.push(self.screen.current.seq + 1, jpeg())
-        model = Model([heartbeat], [heartbeat], ["inspect 1 10 20 80 50"], [heartbeat], ["done ok"])
+        model = Model([], [], [], [update], ["done Checked"])
         agent = self.agent(model, turns=5)
-        self.assertEqual(await asyncio.wait_for(agent.run(), 1), "ok")
-        self.assertEqual([m["images"] for m in agent.metrics], [1, 1, 1, 2, 2])
-        self.assertEqual([m["frame"] for m in agent.metrics], [1, 2, 3, 3, 4])
+        self.assertEqual(await asyncio.wait_for(agent.run(), 1), "Checked")
+        self.assertEqual([m["frame"] for m in agent.metrics], [1, 1, 1, 1, 3])
+        self.assertEqual(model.requests[-1][2], (jpeg("black"),))
+        self.assertTrue(all(m["status"] == "ok" and not m["actions"] for m in agent.metrics))
+        self.assertEqual(self.memory.history(10).strip(), "[1] reported: Checked")
+        self.screen.dispatch.assert_not_awaited()
+
+    async def test_zero_action_turns_count_toward_the_normal_limit(self):
+        agent = self.agent(Model([], [], [], []), turns=4)
+        with self.assertRaisesRegex(RuntimeError, r"Turn limit \(4\)"):
+            await asyncio.wait_for(agent.run(), 1)
+        self.assertEqual([m["turn"] for m in agent.metrics], [1, 2, 3, 4])
+        self.assertEqual(self.memory.history(10), "")
+        self.screen.dispatch.assert_not_awaited()
+
+    async def test_preview_continues_through_eos_whitespace_and_seen_only(self):
+        self.screen.dry_run = True
+        model = Model([], [" \t\n"], ["seen Pending"], ["click 1 12 20"])
+        agent = self.agent(model, turns=4)
+        self.assertIn("Dry run", await asyncio.wait_for(agent.run(), 1))
+        self.assertEqual([len(m["actions"]) for m in agent.metrics], [0, 0, 0, 1])
+        self.assertIn("seen: Pending", self.memory.history(10))
+        self.screen.dispatch.assert_awaited_once()
 
     async def test_failed_stream_does_not_flush_an_unterminated_action(self):
         # The unfinished line parses as a valid click, but the next chunk
@@ -393,7 +380,7 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         new = Frame.decode(2, jpeg("black"), window_id=33)
         windows = iter([old, new])
 
-        async def observe(**_):
+        async def observe():
             self.screen.keyboard_window = next(windows)
             return self.screen.current, {"keyboard_target": "Editor"}
 
@@ -409,7 +396,7 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
     async def test_replaced_window_is_not_evidence_for_completion(self):
         windows = iter([11, 12, 12, 12])
 
-        async def observe(**_):
+        async def observe():
             self.screen.keyboard_window = Frame.decode(1, jpeg(), window_id=next(windows))
             return self.screen.current, {"keyboard_target": "Editor"}
 
@@ -425,7 +412,7 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         other = Frame.decode(3, jpeg("black"), window_id=44)
         minor = Frame.decode(4, jpeg(patch=(40, 40, 45, 45)), window_id=33)
 
-        async def observe(**_):
+        async def observe():
             self.screen.keyboard_window = next(windows)
             return self.screen.current, {"keyboard_target": "Editor"}
 
@@ -477,7 +464,7 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("reported: First", self.memory.history(10))
 
     async def test_inspection_supplements_full_screen_for_one_turn(self):
-        model = Model(["inspect 1 10 20 80 50\npress enter\n"], ["wait 1"], ["done verified"])
+        model = Model(["inspect 1 10 20 80 50\npress enter\n"], [], ["done verified"])
         self.assertEqual(await self.agent(model).run(), "verified")
         self.screen.dispatch.assert_awaited_once()
         self.assertEqual(self.screen.dispatch.await_args.args[0].line, "press enter")
@@ -507,7 +494,7 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
     async def test_recall_adds_only_one_historical_window_and_never_targets_it(self):
         windows = iter([11, 12, 12, 12, 12])
 
-        async def observe(**_):
+        async def observe():
             ident = next(windows)
             color = "black" if ident == 11 else "blue"
             self.screen.keyboard_window = Frame.decode(1, jpeg(color), window_id=ident)

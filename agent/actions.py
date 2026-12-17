@@ -20,10 +20,11 @@ Only send messages, spend money or delete data when clearly authorized.
 Preserve unrelated work. Keep your work separate from the agent's
 instruction prompt. Check the destination before typing.
 
-Return 1 to {MAX_ACTIONS} commands, one per line. Use bare arguments.
+Return 0 to {MAX_ACTIONS} commands, one per line. Use bare arguments.
 TEXT is the literal rest of the line. Quotes and backslashes are literal.
 Optionally start with seen FACT to retain evidence. Omit secrets.
 Send predictable actions together. End the batch to observe immediately.
+To see the latest frame without acting, end your response without any text.
 Inputs run in order while you observe and decide. Observations can lag.
 Check results visually before repeating an action or claiming success.
 
@@ -88,7 +89,7 @@ you tried and exactly what you need from the user. Omit secrets.
 Return done or stop alone."""
 
 # Keep the output contract next to the current observation, after the task history.
-OUTPUT_RULES = ('Output command lines only. '
+OUTPUT_RULES = ('Output command lines only. Return no text to observe again. '
                 'If the goal is verified, return done RESULT. '
                 f'When acting, group up to {MAX_ACTIONS} actions that need no intervening observation.')
 

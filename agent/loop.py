@@ -10,7 +10,6 @@ from .persistent import ActionSession, WindowFull
 from .vision import Keyframes, View, action_views
 
 DEFAULT_TURNS = 10_000
-EMPTY_RETRIES = 2
 
 PLAN = """Plan your own execution of the user's current goal on macOS.
 You can observe the desktop, select apps, move the pointer, click, drag,
@@ -70,13 +69,6 @@ async def lines(stream):
         yield line
 
 
-class EmptyResponse(RuntimeError):
-    """A successful stream ended without a single nonblank line."""
-
-    def __init__(self, frame_seq):
-        self.frame_seq = frame_seq
-
-
 @dataclass(frozen=True)
 class Assistance:
     message: str
@@ -118,29 +110,15 @@ class Agent:
             await self.session.aclose()
 
     async def _plan(self):
-        empty = 0
-        after_seq = -1
         for turn in range(self.first_turn, self.max_turns + 1):
             try:
-                result = await self._turn(turn, after_seq)
+                result = await self._turn(turn)
             except WindowFull:
                 await self.session.boundary(self.metrics[-1]["summaries"], full=True)
                 self.log("  Context full · resampling after compaction")
                 continue
-            except EmptyResponse as error:
-                empty += 1
-                if empty > EMPTY_RETRIES or turn == self.max_turns:
-                    raise RuntimeError(f"No action text returned in {empty} consecutive "
-                                       f"{'attempts' if empty > 1 else 'attempt'}. See .state/metrics.jsonl") from None
-                after_seq = error.frame_seq
-                self.log(f"  Empty response · retry {empty}/{EMPTY_RETRIES} with a newer frame")
-                continue
-            empty = 0
-            after_seq = -1
             if result:
                 return result
-            if self.screen.dry_run:
-                return "Dry run finished without posting any input"
         raise RuntimeError(f"Turn limit ({self.max_turns}) reached without completion")
 
     def _replan(self, reason):
@@ -169,12 +147,12 @@ class Agent:
         except Exception as error:
             # Exception messages may include user or model text.
             entry["error"] = type(error).__name__
-            record("empty" if isinstance(error, EmptyResponse) else "failed")
+            record("failed")
             raise
         else:
             record(entry.get("status", "ok"))
 
-    async def _turn(self, turn, after_seq):
+    async def _turn(self, turn):
         summaries = []
         planning = []
 
@@ -190,7 +168,7 @@ class Agent:
         requested = monotonic()
         prior_window = self.screen.keyboard_window if turn > 1 else None
         self.screen.detail_window = self.crop[0].window_id if self.crop else None
-        frame, desktop = await self.screen.observe(after_seq=after_seq)
+        frame, desktop = await self.screen.observe()
         self.screen.detail_window = None
         wait_ms = round((monotonic() - requested) * 1000)
         window = self.screen.keyboard_window
@@ -265,10 +243,6 @@ class Agent:
                 except WindowFull:
                     self.crop, self.recalled = inspection, recalled
                     raise
-            if not count:
-                self.crop = inspection
-                self.recalled = recalled
-                raise EmptyResponse(frame.seq)
             if isinstance(result, Assistance):
                 metric["status"] = "paused"
                 self.memory.record("blocked", result.message)
@@ -317,6 +291,8 @@ class Agent:
                     self.guidance = f"Unverified: {reason[:512]}\n"
                     return None
             self.memory.record("reported", result)
+        elif count and self.screen.dry_run:
+            return "Dry run finished without posting any input"
         return result
 
     async def _dispatch(self, commands, view, second, start, metric):

@@ -15,9 +15,9 @@ class MaskedSafari(suite.Safari):
     mask = None
     guard_seconds = 0.
 
-    async def observe(self, *, after_seq=-1):
+    async def observe(self):
         self.guard_seconds = 0.
-        frame, state = await super().observe(after_seq=after_seq)
+        frame, state = await super().observe()
         self.observation_metrics["guard_ms"] = round(self.guard_seconds * 1000, 2)
         if not self.workspace:
             return frame, state  # Local setup only, before the agent starts.

@@ -37,6 +37,10 @@ class FakeEngine:
             while True:
                 await self.pending.get()
                 answer = next(self.script)
+                if not answer:
+                    eos = SimpleNamespace(text="", token_ids=[1], finish_reason="stop")
+                    yield SimpleNamespace(outputs=[eos], finished=False)
+                    continue
                 for text, reason in ((answer[:3], None), (answer[3:], "stop")):
                     part = SimpleNamespace(text=text, token_ids=[5, 1], finish_reason=reason)
                     yield SimpleNamespace(outputs=[part], finished=False)
@@ -77,7 +81,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         return "".join([p async for p in self.session.stream("rules", "observation", images, identities)])
 
     async def test_streaming_actions_reuse_live_slots_only_and_review_is_independent(self):
-        engine = FakeEngine(["seen Red\nnote Compare colors\nclick 2 10 10", "wait 1", "done Ready"])
+        engine = FakeEngine(["seen Red\nnote Compare colors\nclick 2 10 10", "", "done Ready"])
         verification = FakeEngine(["Current evidence is visible.\nOK"])
         self.script = iter([engine, verification])
         screen = Screen()
@@ -86,10 +90,10 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         screen.keyboard_window = Frame.decode(8, jpeg("red"), window_id=73)
         actions = []
 
-        async def observe(**kwargs):
-            return await screen.latest(**kwargs), dict(keyboard_target="Pad", held=[], pending=0,
-                                                        visible_apps=["Unrelated"], frontmost_app="Unrelated",
-                                                        target_visibility="covered", unexpected="Private detail")
+        async def observe():
+            return await screen.latest(), dict(keyboard_target="Pad", held=[], pending=0,
+                                               visible_apps=["Unrelated"], frontmost_app="Unrelated",
+                                               target_visibility="covered", unexpected="Private detail")
 
         async def act(cmd, frame):
             actions.append(cmd)
@@ -125,7 +129,10 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(second["images"], [None, base64.b64encode(jpeg("black")).decode()])
         self.assertEqual(third["images"], [None, None])
         self.assertEqual([m["images_sent"] for m in agent.metrics], [2, 1, 0])
-        self.assertEqual([m["context_tokens"] for m in agent.metrics], [23, 46, 69])
+        # Immediate EOS closes the middle turn while retaining the session and both live images.
+        self.assertEqual(agent.metrics[1]["event_types"], {"end": 1})
+        self.assertEqual(agent.metrics[1]["usage"]["output_tokens"], 1)
+        self.assertEqual([m["context_tokens"] for m in agent.metrics], [23, 43, 66])
         self.assertNotIn("Inspect the mark", json.dumps(agent.metrics))
 
     async def test_plan_and_rejected_review_each_get_a_fresh_stream(self):

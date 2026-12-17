@@ -262,10 +262,9 @@ class Desktop(Screen):
                     desktop[field] = state[field]
         return window, desktop
 
-    async def observe(self, *, after_seq: int = -1):
+    async def observe(self):
         start = monotonic()
-        # Only startup and explicit empty-response retries require a new frame.
-        await self.latest(after_seq=after_seq)
+        await self.latest()
         ready = monotonic()
         window, desktop = await self._snapshot()
         self.observation_metrics = dict(display_wait_ms=round((ready - start) * 1000),

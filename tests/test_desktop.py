@@ -52,6 +52,13 @@ async def frame(ws, seq, color="white", *, captured=None, sent=0.1):
     await send(ws, "media.frame.meta", seq=seq, width=120, height=80, display=1, captured=captured)
 
 
+async def deliver_frame(screen, ws, seq, *args, **kwargs):
+    screen.updated.clear()
+    await frame(ws, seq, *args, **kwargs)
+    await asyncio.wait_for(screen.updated.wait(), 1)
+    assert screen.current.seq == seq
+
+
 def hello(execute):
     return {"mode": "background" if execute else "dry-run", "capture": "screen", "drive_consent": False}
 
@@ -132,9 +139,6 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
         screen = Desktop(execute=False)
         with self.assertRaisesRegex(TimeoutError, "first display frame"):
             await screen.latest(timeout=.01)
-        screen.push(1, jpeg())
-        with self.assertRaisesRegex(TimeoutError, "next display frame"):
-            await screen.latest(timeout=.01, after_seq=1)
         for validation, phase in ((False, "Desktop observation"), (True, "Window validation")):
             with (self.subTest(phase=phase), patch.object(screen, "_send") as send_request,
                   patch.object(screen.observations, "get", side_effect=TimeoutError),
@@ -293,8 +297,7 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
                 await screen.decoder
                 self.assertEqual(decoded, [8, 14])
                 self.assertEqual(screen.current.seq, 14)
-            await frame(ws, 15)
-            self.assertEqual((await screen.latest(after_seq=14, timeout=1)).seq, 15)
+            await deliver_frame(screen, ws, 15)
 
     async def test_observation_uses_latest_cached_window_and_display(self):
         async with connected(execute=True) as (screen, ws, original):
@@ -335,8 +338,7 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
             ])
             self.assertIsNone(await asyncio.wait_for(action, 2))
             self.assertIs(await screen.latest(timeout=0.2), old)
-            await frame(ws, 8, captured=0.19, sent=0.22)
-            self.assertEqual((await screen.latest(after_seq=7, timeout=1)).seq, 8)
+            await deliver_frame(screen, ws, 8, captured=0.19, sent=0.22)
 
     async def test_background_failure_is_reported_once_without_native_details(self):
         async with connected(execute=True) as (screen, ws, _):
@@ -362,9 +364,7 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_screen_change_invalidates_click_and_typing(self):
         async with connected(execute=True) as (screen, ws, old):
-            screen.updated.clear()
-            await frame(ws, 8, "black")
-            await asyncio.wait_for(screen.updated.wait(), 2)
+            await deliver_frame(screen, ws, 8, "black")
             with patch.object(screen, "_send", wraps=screen._send) as output:
                 for command in (CLICK, Command("type", ("Test",), "type Test")):
                     self.assertIn("Stale", await screen.act(command, old))
@@ -387,8 +387,7 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
                     await observe(ws, **state, **private, keyboard_window=window, window_id=12)
                     cmd, = (await receive(ws, "computer.commands"))["cmds"]
                     self.assertEqual((cmd["mode"], cmd["line"], cmd["frame_seq"]), ("background", OPEN.line, seq))
-                    await frame(ws, seq + 1, captured=seq + .1, sent=seq + .2)
-                    await screen.latest(after_seq=seq, timeout=1)
+                    await deliver_frame(screen, ws, seq + 1, captured=seq + .1, sent=seq + .2)
                     await send(ws, "computer.command.results", results=[
                         {"cmd_id": cmd["cmd_id"], "ok": True, "at": seq},
                     ])
@@ -428,8 +427,7 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
                 agent = Agent(screen, model, memory, log=lambda _: None)
                 run = asyncio.create_task(agent.run())
                 await observe(ws, **state)
-                await frame(ws, 8, "black", captured=.2, sent=.21)
-                await screen.latest(after_seq=7, timeout=1)
+                await deliver_frame(screen, ws, 8, "black", captured=.2, sent=.21)
                 self.assertEqual(await receive(ws, "desktop.observe"), {"detail_window": 27})
                 hd = BytesIO()
                 Image.new("RGB", (640, 400), "white").save(hd, "JPEG")

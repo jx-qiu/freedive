@@ -139,22 +139,21 @@ class Screen:
             return "Stale target. Observe again."
         return await self.dispatch(command, latest)
 
-    async def latest(self, timeout: float = 8, *, after_seq: int = -1) -> Frame:
+    async def latest(self, timeout: float = 8) -> Frame:
         try:
             async with asyncio.timeout(timeout):
                 while not self.stopped.is_set():
-                    if self.current and self.current.seq > after_seq:
+                    if self.current:
                         return self.current
                     self.updated.clear()
                     await self.updated.wait()
         except TimeoutError:
-            which = "first" if after_seq < 0 else "next"
-            raise TimeoutError(f"Timed out after {timeout:g}s waiting for the {which} display frame") from None
+            raise TimeoutError(f"Timed out after {timeout:g}s waiting for the first display frame") from None
         raise RuntimeError(self.reason)
 
-    async def observe(self, *, after_seq: int = -1) -> tuple[Frame, dict | None]:
+    async def observe(self) -> tuple[Frame, dict | None]:
         """Synthetic screens have no macOS app state."""
-        return await self.latest(after_seq=after_seq), None
+        return await self.latest(), None
 
 
 class View:

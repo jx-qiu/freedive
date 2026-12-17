@@ -40,7 +40,7 @@ The native client captures the display continuously during the instruction. Each
 - The gateway reserves 4,096 output tokens before admitting an update. If the update cannot fit, it declines it before decoding. The client finishes compaction and observes again. A first observation that cannot fit is an error.
 - Completion review, stopping and steering release the engine request. A rejected completion starts a fresh window. A connection failure stops the run so the agent cannot silently replay an action. The gateway expires an idle connection after 120 seconds.
 
-The gateway uses greedy decoding with reasoning disabled. The client checks each action before sending it. Only the first frame and a retry after empty model output require a new display frame. All streams use the gateway's 4,096-token output limit.
+The gateway uses greedy decoding with reasoning disabled. The client checks each action before sending it. An immediate EOS completes a turn with zero actions. The client appends the latest observation to the same session without waiting for a redraw. All streams use the gateway's 4,096-token output limit.
 
 In `.state/metrics.jsonl`, look for `backend=session`, `context_before`, `context_tokens`, `context_limit`, `images_sent`, `jpeg_bytes_sent` and `render_ms`. Session input usage counts the incremental update. A reset to zero in `context_before` marks a new window.
 
