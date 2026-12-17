@@ -147,7 +147,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.args.turns = 3
         await self.start()
         _, tokens, _ = await self.request()
-        tokens.put_nowait("timer 30000\nclick 1 20 30\n")
+        tokens.put_nowait("click 1 20 30\nwait 10000\n")
         tokens.put_nowait(None)
         _, partial, closed = await self.request()
         self.model.used = 10
@@ -166,7 +166,6 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.latest_image, jpeg("blue"))
         self.assertNotIn("Goal: Check the result", prompt)
         self.assertIn("interrupted: Desktop locked", prompt)
-        self.assertRegex(prompt, r"Timer [0-9]+ ms remaining")
         self.assertNotIn("Turn ", prompt)
         self.assertNotIn("sent: click 1 20 30", prompt)  # Already in the preceding completed turn.
         self.assertIn("cursor 1 20 30", prompt)
@@ -174,7 +173,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         tokens.put_nowait("done Verified")
         tokens.put_nowait(None)
         await asyncio.wait_for(screen.closed.wait(), 2)
-        self.assertEqual(screen.actions, ["click 1 20 30"])
+        self.assertEqual(screen.actions, ["click 1 20 30", "wait 10000"])
         self.enter("/quit")
         await asyncio.wait_for(self.task, 2)
         metrics = (self.state / "metrics.jsonl").read_text().splitlines()

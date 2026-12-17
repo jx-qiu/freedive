@@ -190,6 +190,14 @@ class CommandTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse("click 2 128 64", self.view, detail)
 
+    def test_wait_is_independent_of_target_and_image_scale(self):
+        for ms in (1, 500, 10000):
+            cmd = parse(f"wait {ms}", self.view)
+            self.assertEqual(cmd.args, (ms,))
+            self.assertIsNone(cmd.point)
+            self.assertIsNone(cmd.window_id)
+            self.assertEqual(native_line(cmd, 2, 3), f"wait {ms}")
+
     def test_literal_text_and_nonphysical_commands(self):
         typed = parse('type Search "Jev" 中文 🚀', self.view)
         self.assertEqual(typed.args, ('Search "Jev" 中文 🚀',))
@@ -203,7 +211,6 @@ class CommandTests(unittest.TestCase):
             ("done Finished", ("Finished",)),
             ("history 30", (30,)),
             ("history 20 341", (20, 341)),
-            ("timer 0", (0,)), ("timer 10000", (10000,)),
         ]:
             with self.subTest(line=line):
                 action = parse(line, self.view)
@@ -247,8 +254,8 @@ class CommandTests(unittest.TestCase):
             "inspect 1 255 127 2 1", "inspect 1 0 -1 1 1", "history 0", "history 31",
             "history 1 0", "history 1 1 1", "history -1 10",
             "press cmd+space", "press cmd+tab", "press cmd+backtick", 'search "Maya"', "follow 1",
-            "observe", "EOS", "wait 500", "timer", "timer -1", "timer 0.5", "timer 1 2",
-            "timer 1000000000", "press cmd+q", "shell whoami", "write missing",
+            "observe", "EOS", "timer 0", "timer 500", "wait", "wait -1", "wait 0",
+            "wait 0.5", "wait 1 2", "wait 10001", "press cmd+q", "shell whoami", "write missing",
             "type", "type ", "append  data", "read two words", "type a\nb", "note ", "done", "stop",
             "note \x00", "type " + "x" * 2001, "click 1 0 0\npress enter",
         ]:

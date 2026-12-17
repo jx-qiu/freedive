@@ -41,7 +41,7 @@ async def main():
             lines = ("open TextEdit", "press cmd+n", "press cmd+a", "press cmd+f",
                      "open Safari", "press cmd+l", "click 1 40 70", "double 1 40 70",
                      "right 1 40 70", "drag 1 40 70 to 1 90 95", "down w", "down mouse1",
-                     "delta -5 15", "up mouse1", "up w",
+                     "delta -5 15", "wait 50", "up mouse1", "up w",
                      "hold 1 40 70 left 25", "hold 1 40 70 right 25",
                      "press f2", "press 7", "press option+left", "hold shift+a+space 25",
                      "type Test", "press enter", "scroll 0 -100",

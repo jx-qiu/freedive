@@ -5,6 +5,8 @@ python -m tests.headless --trace --seed 17 [focus studio-pick ...].
 Only synthetic page pixels are sent to the configured vision model.
 """
 import asyncio
+from collections import deque
+from contextlib import suppress
 from dataclasses import replace
 
 from agent.vision import Screen
@@ -30,6 +32,8 @@ class WebKit(Screen):
     def __init__(self, playwright):
         super().__init__()
         self.playwright = playwright
+        self.pending = deque()
+        self.worker = None
 
     async def new_window(self):
         self.browser = await self.playwright.webkit.launch(headless=True)
@@ -57,16 +61,50 @@ class WebKit(Screen):
         jpeg = await self.page.screenshot(type="jpeg", quality=90)
         self.push(self.current.seq + 1 if self.current else 1, jpeg)
         self.keyboard_window = replace(self.current, window_id=self.owned, views={})
-        return self.current, dict(keyboard_target="WebKit", target_visibility="visible")
+        return self.current, dict(keyboard_target="WebKit", target_visibility="visible", pending=len(self.pending))
 
     async def dispatch(self, cmd, frame):
+        if cmd.verb == "press":
+            if len(cmd.args) != 1 or cmd.args[0] not in KEYS:
+                raise Boundary("shortcut")
+        elif cmd.verb not in {"wait", "type", "click", "double", "move", "scroll", "drag"} and not (
+            cmd.verb == "hold" and cmd.args[2] == "left"
+        ):
+            raise Boundary("outside_workspace")
+        # WebKit has no native FIFO. Defer only a wait and the commands behind it.
+        if not self.pending and cmd.verb != "wait":
+            return await self._post(cmd)
+        if len(self.pending) >= 13:  # One executing, twelve waiting.
+            raise Boundary("queue_full")
+        self.pending.append(cmd)
+        if len(self.pending) == 1:
+            self.worker = asyncio.create_task(self._drain())
+
+    async def _drain(self):
+        try:
+            while self.pending:
+                await self._post(self.pending[0])
+                self.pending.popleft()
+        except Exception:
+            self.stop("WebKit input failed")
+            raise
+
+    async def cancel_inputs(self):
+        if self.worker:
+            worker, self.worker = self.worker, None
+            worker.cancel()
+            self.pending.clear()
+            with suppress(asyncio.CancelledError):
+                await worker  # Propagate any Playwright failure to the trial.
+
+    async def _post(self, cmd):
         mouse, keyboard = self.page.mouse, self.page.keyboard
         verb, args = cmd.verb, cmd.args
-        if verb == "type":
+        if verb == "wait":
+            await asyncio.sleep(args[0] / 1000)
+        elif verb == "type":
             await keyboard.insert_text(args[0])
         elif verb == "press":
-            if len(args) != 1 or args[0] not in KEYS:
-                raise Boundary("shortcut")
             await keyboard.press(KEYS[args[0]])
         elif verb in {"click", "double"}:
             await mouse.click(*args, click_count=2 if verb == "double" else 1)
@@ -75,7 +113,7 @@ class WebKit(Screen):
         elif verb == "scroll":
             await mouse.move(*cmd.point)
             await mouse.wheel(*args[2:])
-        elif verb == "drag" or (verb == "hold" and args[2] == "left"):
+        elif verb in {"drag", "hold"}:
             await mouse.move(*cmd.point)
             await mouse.down()
             try:
@@ -85,8 +123,6 @@ class WebKit(Screen):
                     await asyncio.sleep(args[3] / 1000)
             finally:
                 await mouse.up()
-        else:
-            raise Boundary("outside_workspace")
 
 
 async def run_webkit(model, args, runner=run_skydive):
@@ -94,8 +130,15 @@ async def run_webkit(model, args, runner=run_skydive):
 
     async with async_playwright() as playwright:
         screen = WebKit(playwright)
+
+        async def run_trial(*params):
+            try:
+                return await runner(*params)
+            finally:
+                await screen.cancel_inputs()
+
         try:
-            return await run_cases(screen, model, args, browser_errors=(Error,), runner=runner)
+            return await run_cases(screen, model, args, browser_errors=(Error,), runner=run_trial)
         finally:
             if screen.context:
                 await screen.context.close()

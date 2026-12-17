@@ -1,5 +1,6 @@
 """Check the local dashboard transport and its independent outcome criteria."""
 
+import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr
 from copy import deepcopy
@@ -59,8 +60,59 @@ class HeadlessTests(IsolatedAsyncioTestCase):
                 await screen.dispatch(cmd, None)
         screen.page.keyboard.press.assert_not_awaited()
 
+    async def test_wait_queues_input_but_observations_continue(self):
+        screen = WebKit(None)
+        screen.page = Mock(keyboard=AsyncMock(), screenshot=AsyncMock(return_value=jpeg()))
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def pause(seconds):
+            if seconds == .25:
+                started.set()
+                await release.wait()
+
+        with patch("tests.headless.asyncio.sleep", side_effect=pause):
+            async with asyncio.timeout(1):
+                await screen.dispatch(Command("type", ("first",), ""), None)
+                await screen.dispatch(Command("wait", (250,), ""), None)
+                await screen.dispatch(Command("type", ("second",), ""), None)
+                await started.wait()
+                _, state = await screen.observe()
+                self.assertEqual(state["pending"], 2)
+                screen.page.keyboard.insert_text.assert_awaited_once_with("first")
+                with self.assertRaises(Boundary):
+                    await screen.dispatch(Command("press", ("cmd+s",), ""), None)
+                release.set()
+                await screen.worker
+                screen.page.keyboard.insert_text.assert_awaited_with("second")
+                self.assertFalse(screen.pending)
+
+    async def test_trial_cleanup_drops_pending_commands_and_surfaces_worker_errors(self):
+        screen = WebKit(None)
+        screen.page = Mock(keyboard=AsyncMock())
+        await screen.dispatch(Command("wait", (1000,), ""), None)
+        await screen.dispatch(Command("type", ("old",), ""), None)
+        await screen.cancel_inputs()
+        screen.page.keyboard.insert_text.assert_not_awaited()
+        screen.page.keyboard.insert_text.side_effect = RuntimeError("page lost")
+        await screen.dispatch(Command("wait", (1,), ""), None)
+        await screen.dispatch(Command("type", ("new",), ""), None)
+        await asyncio.wait_for(screen.stopped.wait(), 1)
+        with self.assertRaisesRegex(RuntimeError, "page lost"):
+            await screen.cancel_inputs()
+        screen.page.keyboard.insert_text.assert_awaited_once_with("new")
+
 
 class LiveBoundaryTests(IsolatedAsyncioTestCase):
+    async def test_wait_reaches_native_queue_without_targeting_a_field(self):
+        screen = Safari(execute=True)
+        screen._send = AsyncMock()
+        screen.push(1, jpeg())
+        for document in (None, 37):
+            screen.document = document
+            await screen.act(Command("wait", (250,), "wait 250"), screen.current)
+            self.assertEqual(screen._send.await_args.kwargs["cmds"][0]["line"], "wait 250")
+        self.assertEqual(screen._send.await_count, 2)
+
     async def test_latency_fixture_masks_desktop_pixels_and_app_names(self):
         screen = MaskedSafari(execute=True)
         screen.owned, screen.workspace = 37, Mock()

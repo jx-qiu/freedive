@@ -43,7 +43,7 @@ up KEY
 type TEXT
 press KEY
 hold KEY MS
-timer MS
+wait MS
 inspect N X Y WIDTH HEIGHT
 recall TURN
 note FACT
@@ -76,9 +76,9 @@ coordinates measured from its top left. Choose points in the selected image.
 Repeat the same image number at both ends of a drag.
 delta moves relative to the cursor. scroll turns the wheel there.
 Positive DX is right and positive DY is down. Use zero for the other axis.
-timer MS sets a countdown in milliseconds. Every timer command resets it.
-timer 0 cancels it. Commands run immediately, even after timer.
-To act later, end this batch. Act on a subsequent "timer: expired" observation.
+wait MS inserts a pause of 1 to 10000 milliseconds between queued inputs.
+It starts after earlier commands finish and delays later inputs across turns.
+Waits add up and count toward pending. You keep observing while they run.
 Use inspect for detail.
 Use recall to compare a listed past view on the next turn. Past views are read-only.
 write, append and read use one-word virtual file names in task memory.
@@ -92,10 +92,13 @@ you tried and exactly what you need from the user. Omit secrets.
 Return done or stop alone."""
 
 # Keep the output contract next to the current observation, after the task history.
-OUTPUT_RULES = ('Output command lines only. Return no text to observe again. '
-                'If the goal is verified, return done RESULT. '
-                f'When acting, group up to {MAX_ACTIONS} actions that need no intervening observation. '
-                'Send only actions due now. Never include a future action in the same batch as a timer.')
+OUTPUT_RULES = (f'Output command lines only. Group up to {MAX_ACTIONS} actions that need no intervening observation. '
+                'Once pending is zero and the goal is verified, return done RESULT alone. '
+                'Return no text to observe again. Place wait only between two inputs in this response. '
+                'End after the last input.')
+PENDING_RULES = ('Commands are still in progress. If you are waiting for them, respond with only seen and a '
+                 'brief visual observation, or return no text. Otherwise send only new inputs. '
+                 'Never send wait by itself.')
 
 # Validate action arguments before dispatch.
 _HOLD_MS = r'([1-9][0-9]{0,2}|[1-4][0-9]{3}|5000)'
@@ -109,7 +112,7 @@ _IMAGE_ARGS = {
     "drag": rf'{_XY} to IMAGE {_XY}', "inspect": rf'{_XY} {_XY}',
 }
 _POINTER = (_IMAGE_ARGS.keys() - {"inspect"}) | {"scroll", "delta"}
-PHYSICAL = _POINTER | {"open", "type", "press", "down", "up"}
+QUEUED = _POINTER | {"open", "type", "press", "down", "up", "wait"}
 
 _MODS = r'(ctrl\+)?(option\+)?(shift\+)?'
 _NAMES = '|'.join(map(re.escape, _NAMED_KEYS.split()))
@@ -239,9 +242,9 @@ def parse(line: str, view: View, second: View | None = None, cursor: Cursor | No
                 args += view.point(*map(int, tail[2:]))
             elif verb == "hold":
                 args += (tail[0], int(tail[1]))
-    elif verb == "timer":
-        if not re.fullmatch(r"0|[1-9][0-9]{0,8}", rest):
-            raise ValueError("Use timer MS with 0 to 999999999 milliseconds")
+    elif verb == "wait":
+        if not re.fullmatch(r"[1-9][0-9]{0,3}|10000", rest):
+            raise ValueError("Use wait MS with 1 to 10000 milliseconds")
         args = (int(rest),)
     elif verb == "recall":
         if not re.fullmatch(_TURN, rest):
@@ -286,11 +289,11 @@ def native_line(action: Command, sx: float = 1, sy: float = 1) -> str:
         key, = action.args
         name = "mouse " + _BUTTONS[key] if key in _BUTTONS else key
         return ("hold " if action.verb == "down" else "release ") + name
-    if action.verb in {"open", "type"}:
-        return action.verb + " " + action.args[0]
+    if action.verb in {"open", "type", "wait"}:
+        return f"{action.verb} {action.args[0]}"
     if action.verb == "press":
         if len(action.args) == 2:
             return f"hold {action.args[0]} {action.args[1]}"
         return "press " + action.args[0]
-    raise ValueError("Expected a physical command")
+    raise ValueError("Expected a queued command")
 

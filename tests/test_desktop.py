@@ -243,27 +243,31 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_generations_overlap_execution_without_results_or_post_input_frames(self):
         async with connected(execute=True) as (screen, ws, original):
-            model = Model(["down w\nmove 1 12 20\ndown mouse1"],
-                          ["delta 3 1\nup mouse1\nup w"], ["done Checked"])
+            model = Model(["down w\nmove 1 12 20\ndown mouse1\nwait 10000"],
+                          ["delta 3 1\nup mouse1\nup w"], ["done Early"], ["done Checked"])
             with closing(Memory(":memory:", "test", "Move")) as memory:
                 agent = Agent(screen, model, memory, log=lambda _: None)
                 run = asyncio.create_task(agent.run())
                 await observe(ws, held=[], pending=0)
-                for line in ("hold w", "move 12 20", "hold mouse 12 20 left"):
+                for line in ("hold w", "move 12 20", "hold mouse 12 20 left", "wait 10000"):
                     cmd, = (await receive(ws, "computer.commands"))["cmds"]
                     self.assertEqual(cmd["line"], line)
                 await observe(ws, held=["w", "mouse1"], pending=1)
                 for line in ("delta 15 21 3 1", "release mouse left", "release w"):
                     cmd, = (await receive(ws, "computer.commands"))["cmds"]
                     self.assertEqual(cmd["line"], line)
+                await observe(ws, held=["w", "mouse1"], pending=4)
                 await observe(ws, held=[], pending=0)
                 self.assertEqual(await asyncio.wait_for(run, 2), "Checked")
+                self.assertEqual(len(model.checks), 1)
                 self.assertIs(screen.current, original)
-                self.assertEqual([turn["frame"] for turn in agent.metrics], [7, 7, 7])
+                self.assertEqual([turn["frame"] for turn in agent.metrics], [7, 7, 7, 7])
                 prompt = model.requests[1][1]
                 self.assertIn("cursor 1 12 20", prompt)
                 self.assertIn('"held":["w","mouse1"]', prompt)
                 self.assertIn('"pending":1', prompt)
+                self.assertIn("Never send wait by itself", prompt)
+                self.assertNotIn("Never send wait by itself", model.requests[-1][1])
                 self.assertIn("cursor 1 15 21", model.requests[2][1])
 
     async def test_slow_decode_does_not_block_input_and_queue_keeps_only_latest(self):
@@ -513,7 +517,7 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
             state = dict(keyboard_target="Editor", target_visibility="on another display",
                          window_id=55, keyboard_window=base64.b64encode(jpeg()).decode())
             changed = state | dict(window_id=56, keyboard_window=base64.b64encode(jpeg("black")).decode())
-            model = Model(["press escape\ntimer 1000\nclick 2 60 70\npress enter"],
+            model = Model(["press escape\nwait 1000\nclick 2 60 70\npress enter"],
                           ["click 2 90 80"], ["done Selected"])
             with closing(Memory(":memory:", "test", "Select an item")) as memory:
                 agent = Agent(screen, model, memory, log=lambda _: None)
@@ -521,6 +525,8 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
                 await observe(ws, **state)
                 key, = (await receive(ws, "computer.commands"))["cmds"]
                 self.assertEqual(key["line"], "press escape")
+                delay, = (await receive(ws, "computer.commands"))["cmds"]
+                self.assertEqual(delay["line"], "wait 1000")
                 await observe(ws, **changed)
                 enter, = (await receive(ws, "computer.commands"))["cmds"]
                 self.assertEqual(enter["line"], "press enter")
@@ -541,7 +547,8 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
                     self.assertNotIn("Window replaced", prompt)
                     self.assertNotIn("rest of the batch", prompt)
                     self.assertNotIn("input_failed", prompt)
-                sent, skipped, later = agent.metrics[0]["actions"]
+                sent, delay, skipped, later = agent.metrics[0]["actions"]
+                self.assertEqual(delay["wait_ms"], 1000)
                 self.assertIn("send_ms", sent)
                 self.assertIn("send_ms", later)
                 self.assertNotIn("send_ms", skipped)

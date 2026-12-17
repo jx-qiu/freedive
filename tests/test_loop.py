@@ -299,41 +299,26 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(RuntimeError, r"Turn limit \(1\)"):
             await self.agent(Model([]), turns=1).run()
 
-    async def test_timer_does_not_block_streamed_input_or_zero_action_turns(self):
-        with patch("agent.loop.monotonic_ns", return_value=0) as clock:
-            def after_input():
-                self.screen.dispatch.assert_awaited_once()
-                model.used = 1  # Keep the live context across observations.
-                clock.return_value = 250_000_000
+    async def test_wait_is_queued_between_inputs_before_generation_finishes(self):
+        commands = ["press a", "wait 10000", "press b"]
 
-            def expire():
-                clock.return_value = 10_000_000_000
+        def check_dispatch():
+            self.assertEqual([c.args[0].line for c in self.screen.dispatch.await_args_list], commands)
 
-            model = Model(["timer 10000\npress a\n", after_input], [expire], [], ["done Checked"])
-            agent = self.agent(model, turns=4)
-            self.assertEqual(await asyncio.wait_for(agent.run(), 1), "Checked")
-        self.assertEqual(self.screen.dispatch.await_args.args[0].line, "press a")
-        self.assertEqual([m.get("timer_remaining_ms") for m in agent.metrics], [None, 9750, 0, None])
-        self.assertEqual(agent.metrics[0]["timer_ms"], 10000)
-        self.assertIn("Timer 9750 ms remaining.", model.requests[1][1])
-        self.assertIn("timer: expired", model.requests[2][1])
-        self.assertNotIn("timer:", model.requests[3][1])
-        self.assertIn("timer: started 10000 ms\nsent: press a\ntimer: expired", model.checks[-1][1])
+        model = Model(["press a\nwa", "it 10000\npress b\n", check_dispatch], ["done Checked"])
+        agent = self.agent(model)
+        self.assertEqual(await asyncio.wait_for(agent.run(), 1), "Checked")
+        self.assertIn("sent: press a\nsent: wait 10000\nsent: press b", model.checks[-1][1])
+        self.assertEqual(agent.metrics[0]["actions"][1]["wait_ms"], 10000)
 
-    async def test_timer_replacement_rearming_on_expiry_and_cancellation(self):
-        with patch("agent.loop.monotonic_ns", return_value=0) as clock:
-            def expire():
-                clock.return_value = 1_000_000_000
-
-            model = Model(["timer 5000\ntimer 1000\n", expire], ["timer 3000"], ["timer 0"], ["done OK"])
-            agent = self.agent(model, turns=4)
-            self.assertEqual(await asyncio.wait_for(agent.run(), 1), "OK")
-        self.assertIn("timer: expired", model.requests[1][1])
-        self.assertIn("Timer 3000 ms remaining.", model.requests[2][1])
-        self.assertNotIn("Timer ", model.requests[3][1])
-        self.assertIn("timer: cancelled", model.checks[-1][1])
-        self.assertTrue(all(m["first_action_ms"] is None for m in agent.metrics))
-        self.screen.dispatch.assert_not_awaited()
+    async def test_consecutive_waits_do_not_count_as_physical_input(self):
+        model = Model(["wait 5000\nwait 80"], [], ["done OK"])
+        agent = self.agent(model)
+        self.assertEqual(await asyncio.wait_for(agent.run(), 1), "OK")
+        self.assertEqual([c.args[0].line for c in self.screen.dispatch.await_args_list],
+                         ["wait 5000", "wait 80"])
+        self.assertNotIn("Last input sent", model.requests[1][1])
+        self.assertIsNone(agent.metrics[0]["first_action_ms"])
 
     async def test_zero_action_turns_observe_latest_without_waiting_for_a_redraw(self):
         def update():

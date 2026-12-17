@@ -164,9 +164,17 @@ A detail inspection temporarily replaces image 2 with a crop. The display stream
 
 At the end of a generation the planner uses the newest available images, even if they predate the last input. It never waits for an action acknowledgment or a redraw. The client waits for the first frame at startup. Consecutive observations can show the same frame. A stalled window stream can still trigger a capture refresh independently of input.
 
-`timer MS` starts or replaces one countdown in milliseconds. `timer 0` cancels it. The countdown starts when the planner reads the complete line. Inputs, inference and observations continue immediately. For example, `timer 1000` followed by `press a` in the same batch sends the key right away.
+`wait MS` inserts a delay of 1 to 10,000 milliseconds into the native input queue. For example, this sequence gives the first keypress at least half a second to take effect.
 
-Each observation shows the time remaining. The first observation at or after the deadline adds `timer: expired` once. To act after expiry, end the batch and check subsequent observations. The timer never schedules input or interrupts a generation. It survives context compaction and automatic unlock recovery. A new instruction starts without a timer. The task history records timer starts, cancellations and expiry so the reviewer can check their order against sent inputs.
+```text
+press a
+wait 500
+press b
+```
+
+The delay starts when the wait reaches the front of the queue, after earlier commands finish. Later inputs follow in order, even if they arrive in another turn. Consecutive waits add up. Each wait counts toward the batch limit and stays in `pending` until it finishes. Stopping the task or locking the desktop cancels the delay and discards queued inputs.
+
+Generation and observation continue during a wait. To check the screen before deciding what to send next, end the response. The agent checks completion only after observing an empty queue.
 
 The model gets separate estimated ages for the display and keyboard window and the time since the last input was sent. By default it ends the batch to observe immediately, even if earlier inputs are still pending. The [paired Safari benchmark](docs/phase2b.md) measures observation latency, image age and verified task completion.
 
@@ -193,12 +201,12 @@ The [independent research notes](https://github.com/leezhuuuuu/skydive-research/
 
 ## Tests and local state
 
-Each turn in `.state/metrics.jsonl` records its status, text source, recognized event counts and available token usage. Observation-only turns have status `ok` and an empty action list. `timer_ms` records the last timer setting in a turn, including zero for cancellation. `timer_remaining_ms` records the countdown shown to the model, with zero for expiry. The `planning`, `summaries` and `review` entries cover extra calls. Diagnostics omit prompts, images, raw events and exception messages.
+Each turn in `.state/metrics.jsonl` records its status, text source, recognized event counts and available token usage. Observation-only turns have status `ok` and an empty action list. Each `wait` action records the requested delay in `wait_ms`. Its `elapsed_ms` measures the time to send the command. The `planning`, `summaries` and `review` entries cover extra calls. Diagnostics omit prompts, images, raw events and exception messages.
 
 - `capture` records display wait, window snapshot time and dropped display frames. Display capture and window capture completion use the same native session clock. `window_minus_display_ms` is positive when the window timestamp is later.
 - `prefix_bytes` measures the text history appended before images. `context_before` and `context_tokens` give the window occupancy before and after the turn. `images_sent` and `jpeg_bytes_sent` count the uploaded images.
 - `ttft_ms` includes network and queue time. `stream_span_ms` measures the first through last text deltas. A bounded reader continues during command validation. `render_ms` measures the gateway's input rendering time.
-- `actions` records each physical command's verb, start and elapsed time, including window validation and sending when applicable. These times can overlap model output and exclude native execution.
+- `actions` records each queued command's verb, start and elapsed time, including window validation and sending when applicable. These times can overlap model output and exclude native execution.
 
 `make test` covers steering during a partial response, desktop observations, native command boundaries, interruption, compaction, and a 100-step memory test. `make pointer-test` exercises window visibility, Swift event routing, independent pointer movement and double Escape using synthetic windows and a recording backend. `make check` includes both suites, the [AppKit directory](tests/demo.py) and native dry-run commands using synthetic gray frames. These checks do not drive other apps or transmit desktop screenshots.
 

@@ -672,6 +672,43 @@ import Testing
         #expect(events == ["lock", "unlock", "lock", "unlock"])
     }
 
+    @MainActor private func drain(_ session: ClientSession) async throws {
+        for _ in 0..<200 {
+            if !session.busy { return }
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        Issue.record("Input queue did not drain")
+    }
+
+    @MainActor @Test func waitsCountFromThePreviousCommandAndPreserveHeldInput() async throws {
+        var config = SessionConfig()
+        config.mode = .dryRun
+        config.captureEnabled = false
+        let session = ClientSession(config: config)
+        var finished = [String]()
+        var previous = DispatchTime.now()
+        session.events.commandDone = { [unowned session] cmd, result in
+            let now = DispatchTime.now()
+            #expect(result.ok)
+            if cmd.line == "wait 40" {
+                #expect(now >= previous + .milliseconds(40))
+                #expect(result.planned.isEmpty && result.cursor == nil)
+                #expect(session.simulation.held.keys == ["w"])
+            }
+            previous = now
+            finished.append(cmd.line)
+        }
+        let lines = ["hold w", "wait 40", "wait 40", "release w"]
+        for (id, line) in lines.enumerated() {
+            session.handle(Envelope(type: EventType.commands, ts: 1, data: [
+                "cmds": [["cmd_id": .string(String(id)), "line": .string(line), "mode": "dry-run"]]
+            ]))
+        }
+        try await drain(session)
+        #expect(finished == lines)
+        #expect(session.simulation.held.isEmpty)
+    }
+
     @MainActor @Test func failedInputPreservesQueuedCommandsAndAcceptsMoreBeforeObservation() async throws {
         var config = SessionConfig()
         config.mode = .dryRun
@@ -700,20 +737,13 @@ import Testing
         session.events.commandDone = { cmd, result in
             finished.append("\(cmd.line) \(result.ok ? "ok" : result.error ?? "failed")")
         }
-        func drain() async throws {
-            for _ in 0..<200 {
-                if !session.busy { return }
-                try await Task.sleep(nanoseconds: 5_000_000)
-            }
-            Issue.record("Input queue did not drain")
-        }
         submit("press w")
         submit("press b")
-        try await drain()
+        try await drain(session)
         #expect(finished == ["press w key_already_down", "press b ok"])
         #expect(session.simulation.held.keys == ["w"])
         submit("release w")
-        try await drain()
+        try await drain(session)
         #expect(finished.last == "release w ok")
         #expect(session.simulation.held.isEmpty)
 

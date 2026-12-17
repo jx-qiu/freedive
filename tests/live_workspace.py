@@ -196,6 +196,9 @@ class Safari(Desktop):
             await self.observe()
 
     async def act(self, cmd, frame):
+        if cmd.verb == "wait":
+            # Only the native queue consumes this line. It targets no app or field.
+            return await super().act(cmd, frame)
         if self.document:
             if cmd.verb == "open":
                 if cmd.args != ("TextEdit",) and not (self.workspace and cmd.args == ("Safari",)):
