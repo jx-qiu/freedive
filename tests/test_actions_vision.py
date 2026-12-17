@@ -270,15 +270,17 @@ class CommandTests(unittest.TestCase):
 
 
 class VisionTests(unittest.TestCase):
-    def test_visual_budget_covers_every_display_without_changing_image_order(self):
+    def test_each_display_keeps_its_full_budget_and_image_order(self):
         frames = tuple(Frame.decode(1, jpeg(size), display_id=i)
-                       for size, i in [((2560, 1600), 45), ((1280, 960), 7), ((1080, 1920), 838)])
+                       for size, i in [((2560, 1663), 45), ((1440, 2560), 7), ((2560, 1440), 838)])
+        expected = [(1536, 998), (928, 1650), (1650, 928)]
         for count in (1, 2, 3):
             views = action_views(frames[:count])
-            self.assertEqual(len(views), count)
-            self.assertLessEqual(sum(ceil(v.size[0] / 32) * ceil(v.size[1] / 32) for v in views), 1536)
+            self.assertEqual([v.size for v in views], expected[:count])
             for index, view in enumerate(views, 1):
                 with self.subTest(count=count, index=index):
+                    with Image.open(BytesIO(view.jpeg)) as image:
+                        self.assertEqual(image.size, view.size)
                     x, y = (dimension // 2 for dimension in view.size)
                     cmd = parse(f"click {index} {x} {y}", views)
                     self.assertEqual(cmd.display_id, frames[index - 1].display_id)
@@ -301,13 +303,13 @@ class VisionTests(unittest.TestCase):
 
     def test_history_keeps_only_four_departed_views_per_instruction(self):
         history = Keyframes()
-        view = View(Frame.decode(1, jpeg()), 768)
+        view = View(Frame.decode(1, jpeg()))
         history.observe(1, (view,))
         history.observe(2, (view,))
         self.assertFalse(history.describe())
         for turn in range(3, 9):
             data = jpeg(patch=(0, 0, 256, 256)) if turn % 2 else jpeg()
-            history.observe(turn, (View(Frame.decode(turn, data), 768),))
+            history.observe(turn, (View(Frame.decode(turn, data)),))
         self.assertEqual([item.turn for item in history.frames], [4, 5, 6, 7])
         self.assertEqual(history.get(6).jpeg, view.jpeg)
         with self.assertRaises(ValueError):
@@ -316,15 +318,15 @@ class VisionTests(unittest.TestCase):
 
     def test_full_and_inspected_views_budget_pixels(self):
         screen = Screen()
-        screen.push(1, jpeg((1440, 880), patch=(100, 100, 200, 200)))
+        screen.push(1, jpeg((1600, 1024), patch=(100, 100, 200, 200)))
         frame = screen.current
-        normal = View(frame, 768)
-        hd = View(frame, 2048, (0, 0, 1440, 880))
+        normal = View(frame)
+        hd = View(frame, 2048, (0, 0, 1600, 1024))
         crop = View(frame, 2048, (100, 100, 200, 200))
         self.assertLess(normal.size[0], hd.size[0])
-        self.assertEqual(hd.size, (1440, 880))
+        self.assertEqual(hd.size, (1600, 1024))
         self.assertEqual(crop.size, (100, 100))
-        for view, budget in [(normal, 768), (hd, 2048), (crop, 2048)]:
+        for view, budget in [(normal, 1536), (hd, 2048), (crop, 2048)]:
             w, h = view.size
             self.assertLessEqual(ceil(w / 32) * ceil(h / 32), budget)
             with Image.open(BytesIO(view.jpeg)) as decoded:
@@ -358,10 +360,10 @@ class VisionTests(unittest.TestCase):
 
     def test_identical_heartbeat_keeps_fresh_timing_and_reuses_views(self):
         screen = Screen()
-        data = jpeg((1440, 880))
+        data = jpeg((1600, 1024))
         screen.push(1, data, captured=1.0)
         first = screen.current
-        normal = View(first, 768)
+        normal = View(first)
         region = (40, 40, 140, 130)
         detail = View(first, 2048, region)
         with patch.object(Image, "open", side_effect=AssertionError("decoded twice")):
@@ -370,7 +372,7 @@ class VisionTests(unittest.TestCase):
         self.assertIsNot(first, second)
         self.assertEqual((first.seq, first.captured), (1, 1.0))
         self.assertEqual((second.seq, second.captured), (2, 2.0))
-        self.assertIs(View(second, 768).jpeg, normal.jpeg)
+        self.assertIs(View(second).jpeg, normal.jpeg)
         self.assertIs(View(second, 2048, region).jpeg, detail.jpeg)
         self.assertIs(View(second, 2048).jpeg, first.source)
         self.assertIsNot(View(second, 2048, (0, 0, 100, 90)).jpeg, detail.jpeg)
@@ -378,14 +380,14 @@ class VisionTests(unittest.TestCase):
 
     def test_tiny_change_invalidates_cached_jpeg_even_if_thumbnail_is_similar(self):
         screen = Screen()
-        screen.push(1, jpeg((1440, 880)))
+        screen.push(1, jpeg((1600, 1024)))
         first = screen.current
-        old = View(first, 768)
-        screen.push(2, jpeg((1440, 880), patch=(10, 10, 25, 25)))
+        old = View(first)
+        screen.push(2, jpeg((1600, 1024), patch=(10, 10, 25, 25)))
         history = Keyframes()
         history.observe(1, action_views([first]))
         self.assertFalse(history.observe(2, action_views([screen.current])))
-        self.assertNotEqual(old.jpeg, View(screen.current, 768).jpeg)
+        self.assertNotEqual(old.jpeg, View(screen.current).jpeg)
 
     def test_non_jpeg_frames_are_refused(self):
         screen = Screen()

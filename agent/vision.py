@@ -11,6 +11,7 @@ from PIL import Image, ImageChops
 
 CHANGE_THRESHOLD = .08
 THUMBNAIL_SIZE = (128, 80)
+DISPLAY_TILES = 1536
 
 
 def _jpeg(image):
@@ -186,7 +187,7 @@ class UnavailableTarget(ValueError):
 
 
 class View:
-    def __init__(self, frame: Frame, budget: int, box: tuple[int, int, int, int] | None = None):
+    def __init__(self, frame: Frame, budget: int = DISPLAY_TILES, box: tuple[int, int, int, int] | None = None):
         self.frame = frame
         self.box = box or (0, 0, *frame.size)
         self.is_detail = box is not None
@@ -235,9 +236,8 @@ class View:
 
 
 def action_views(frames):
-    """Split the live visual budget evenly, keeping one full view per display."""
-    budget = min(768, 1536 // len(frames))
-    return tuple(View(frame, budget) for frame in frames)
+    """Keep each display at the same resolution regardless of monitor count."""
+    return tuple(View(frame) for frame in frames)
 
 
 @dataclass(frozen=True)

@@ -9,7 +9,7 @@ from PIL import Image
 
 from agent.actions import Cursor, parse
 from agent.desktop import Desktop, _launch
-from agent.vision import View, action_views, fit
+from agent.vision import DISPLAY_TILES, View, action_views, fit
 
 
 async def fixture(binary, mode, **kwargs):
@@ -30,7 +30,7 @@ async def main():
                 fresh, _ = await screen.observe((frames[0], region.args))
                 detail = View(fresh[0], 2048, region.args)
             for view in views:
-                assert view.size == fit(*view.frame.size, 768)
+                assert view.size == fit(*view.frame.size, DISPLAY_TILES)
                 assert view.jpeg is view.frame.source
                 assert view.frame.thumbnail.size == (128, 80)
             assert detail.size[0] > 400 and detail.jpeg is fresh[0].detail

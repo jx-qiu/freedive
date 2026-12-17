@@ -89,7 +89,7 @@ final class Client {
                 let displays = Display.active()
                 guard !displays.isEmpty else { throw ClientError("No active display") }
                 for display in displays {
-                    let capture = Capture(display, displayCount: displays.count)
+                    let capture = Capture(display)
                     guard let source = content.displays.first(where: { $0.displayID == capture.display.id }) else {
                         throw ClientError("Display unavailable")
                     }

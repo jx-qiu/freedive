@@ -43,10 +43,10 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
 
     var available: Bool { lock.withLock { !failed && latest != nil } }
 
-    init(_ display: Display, displayCount: Int) {
+    init(_ display: Display) {
         self.display = display
         let size = CGSize(width: display.shotWidth, height: display.shotHeight)
-        viewSize = ImageRenderer.fit(size, tiles: min(768, 1536 / displayCount))
+        viewSize = ImageRenderer.fit(size, tiles: 1536)
     }
 
     func start(_ source: SCDisplay, excluding own: [SCRunningApplication]) async throws {
@@ -118,10 +118,10 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
 
     /// Exercise the same transport, geometry and FIFO without capturing a desktop.
     static func fixture() -> [Capture] {
-        [Display(id: 11, x: 0, y: 0, width: 640, height: 400, shotWidth: 1280, shotHeight: 800),
+        [Display(id: 11, x: 0, y: 0, width: 1280, height: 800, shotWidth: 2560, shotHeight: 1600),
          Display(id: 22, x: -800, y: -60, width: 800, height: 600, shotWidth: 800, shotHeight: 600)]
             .map { display in
-                let source = Capture(display, displayCount: 2)
+                let source = Capture(display)
                 let image = CIImage(color: .gray).cropped(to: CGRect(x: 0, y: 0, width: display.shotWidth, height: display.shotHeight))
                 source.latest = try! Sample(seq: 1, captured: CACurrentMediaTime(), image: image, size: source.viewSize)
                 return source

@@ -3,15 +3,16 @@ import Testing
 @testable import SkydiveClient
 
 struct ImageRendererTests {
+    private func viewSize(_ w: Int, _ h: Int) -> CGSize {
+        Capture(Display(id: 1, x: 0, y: 0, width: Double(w), height: Double(h),
+                        shotWidth: w, shotHeight: h)).viewSize
+    }
+
     @Test func displayBudgetsPreserveAspectAndNeverUpscale() {
-        func fit(_ w: Int, _ h: Int, _ tiles: Int) -> CGSize {
-            ImageRenderer.fit(CGSize(width: w, height: h), tiles: tiles)
-        }
-        #expect(fit(2560, 1663, 512) == CGSize(width: 887, height: 576))
-        #expect(fit(1440, 2560, 512) == CGSize(width: 540, height: 960))
-        #expect(fit(2560, 1440, 512) == CGSize(width: 960, height: 540))
-        #expect(fit(2560, 1663, 768) == CGSize(width: 1084, height: 704))
-        #expect(fit(320, 200, 768) == CGSize(width: 320, height: 200))
+        #expect(viewSize(2560, 1663) == CGSize(width: 1536, height: 998))
+        #expect(viewSize(1440, 2560) == CGSize(width: 928, height: 1650))
+        #expect(viewSize(2560, 1440) == CGSize(width: 1650, height: 928))
+        #expect(viewSize(320, 200) == CGSize(width: 320, height: 200))
     }
 
     @Test func previewAndInspectionUseTheSameTopLeftOrigin() throws {
@@ -20,9 +21,9 @@ struct ImageRendererTests {
         let base = CIImage(color: .black).cropped(to: CGRect(x: 0, y: 0, width: 2560, height: 1663))
         let white = CIImage(color: .white).cropped(to: CGRect(x: 1920, y: 1263, width: 640, height: 400))
         let sample = try Sample(seq: 1, captured: 1, image: white.composited(over: base),
-                                size: CGSize(width: 887, height: 576))
+                                size: viewSize(2560, 1663))
         let preview = try #require(CIImage(data: sample.jpeg))
-        #expect(preview.extent.size == CGSize(width: 887, height: 576))
+        #expect(preview.extent.size == CGSize(width: 1536, height: 998))
         #expect(sample.thumbnail.count == 128 * 80)
         #expect(sample.thumbnail.filter { $0 > 220 }.count > 500)
         #expect(sample.thumbnail.filter { $0 < 20 }.count > 9000)

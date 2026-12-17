@@ -124,7 +124,7 @@ class Safari(Desktop):
 
     async def setup_action(self, line):
         frame = await self.latest()
-        error = await self.dispatch_and_wait(parse(line, [View(frame, 768)]), frame)
+        error = await self.dispatch_and_wait(parse(line, [View(frame)]), frame)
         if error:
             raise RuntimeError("Window setup command failed")
         await asyncio.sleep(.2)
