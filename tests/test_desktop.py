@@ -357,18 +357,20 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await asyncio.wait_for(run, 2), "Verified")
                 self.assertIn('"input_failed":true', model.requests[1][1])
                 self.assertNotIn("input_failed", model.requests[2][1])
+                self.assertIn("cursor 1 20 30", model.requests[1][1])
                 self.assertNotIn("private_native_error", memory.context())
                 for _, prompt, _ in model.requests + model.checks:
                     self.assertNotIn("private_native_error", prompt)
-                    self.assertNotIn("cursor 1 20 30", prompt)
 
-    async def test_screen_change_invalidates_click_and_typing(self):
+    async def test_screen_changes_allow_click_and_typing(self):
         async with connected(execute=True) as (screen, ws, old):
             await deliver_frame(screen, ws, 8, "black")
-            with patch.object(screen, "_send", wraps=screen._send) as output:
-                for command in (CLICK, Command("type", ("Test",), "type Test")):
-                    self.assertEqual(await screen.act(command, old), "Display changed")
-                output.assert_not_awaited()
+            for command in (CLICK, Command("type", ("Test",), "type Test")):
+                self.assertIsNone(await screen.act(command, old))
+                sent, = (await receive(ws, "computer.commands"))["cmds"]
+                self.assertEqual(sent["frame_seq"], 8)
+            screen.push(9, jpeg())
+            self.assertEqual(await screen.act(CLICK, old), "Display resized")
 
     async def test_only_input_state_reaches_full_detail_and_review_prompts(self):
         async with connected(execute=True) as (screen, ws, _):
@@ -436,8 +438,7 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
                                             window_grid=[320, 200])
                 await ws.send(json.dumps(dict(type="desktop.observation", ts=.29, data=detail_state)))
                 # A fresh check of the original window precedes the actual click.
-                self.assertEqual(await receive(ws, "desktop.observe"), {"validation": True})
-                await send(ws, "desktop.observation", **state)
+                await observe(ws, **state)
                 cmd, = (await receive(ws, "computer.commands"))["cmds"]
                 self.assertEqual(cmd["line"], "window 27 click 43 54")
                 await send(ws, "computer.command.results", results=[
@@ -485,7 +486,7 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(screen.keyboard_window.source, update)
         self.assertEqual(screen._snapshot.await_count, 2)
 
-    async def test_window_pointer_revalidates_identity_and_pixels_before_posting(self):
+    async def test_window_pointer_checks_identity_and_size_but_accepts_pixel_changes(self):
         async with connected(execute=True) as (screen, ws, _):
             state = dict(keyboard_target="Editor", target_visibility="covered",
                          window_id=55, keyboard_window=base64.b64encode(jpeg()).decode())
@@ -495,19 +496,23 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
             click = Command("click", (60, 70), "click 2 60 70", window_id=55)
             drag = Command("drag", (230, 110, 60, 70), "drag 2 230 110 to 2 60 70", window_id=55)
             changed = state | dict(keyboard_window=base64.b64encode(jpeg(patch=(46, 55, 75, 84))).decode())
+            resized = state | dict(window_grid=[160, 100])
             for cmd, fresh, reason in ((click, {}, "Window unavailable"),
                                        (click, state | dict(window_id=56), "Window replaced"),
-                                       (click, changed, "Window image changed"),
-                                       (drag, changed, "Window image changed")):
+                                       (click, resized, "Window resized"),
+                                       (click, changed, None), (drag, changed, None)):
                 task = asyncio.create_task(screen.act(cmd, frame_seen))
                 await observe(ws, **fresh)
                 self.assertEqual(await asyncio.wait_for(task, 1), reason)
+                if reason is None:
+                    sent, = (await receive(ws, "computer.commands"))["cmds"]
+                    self.assertTrue(sent["line"].startswith(f"window 55 {cmd.verb} "))
 
-    async def test_window_change_after_key_skips_only_the_unsent_suffix(self):
+    async def test_replaced_window_skips_only_the_individual_command(self):
         async with connected(execute=True) as (screen, ws, _):
             state = dict(keyboard_target="Editor", target_visibility="on another display",
                          window_id=55, keyboard_window=base64.b64encode(jpeg()).decode())
-            changed = state | dict(keyboard_window=base64.b64encode(jpeg("black")).decode())
+            changed = state | dict(window_id=56, keyboard_window=base64.b64encode(jpeg("black")).decode())
             model = Model(["press escape\nwait 1\nclick 2 60 70\npress enter"],
                           ["click 2 90 80"], ["done Selected"])
             with closing(Memory(":memory:", "test", "Select an item")) as memory:
@@ -516,28 +521,31 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
                 await observe(ws, **state)
                 key, = (await receive(ws, "computer.commands"))["cmds"]
                 self.assertEqual(key["line"], "press escape")
-                self.assertEqual(await receive(ws, "desktop.observe"), {"validation": True})
-                await send(ws, "desktop.observation", **changed)
+                await observe(ws, **changed)
+                enter, = (await receive(ws, "computer.commands"))["cmds"]
+                self.assertEqual(enter["line"], "press enter")
                 await observe(ws, **changed)  # Next turn
                 await observe(ws, **changed)  # Validate the new click
                 click, = (await receive(ws, "computer.commands"))["cmds"]
-                self.assertEqual(click["line"], "window 55 click 90 80")
+                self.assertEqual(click["line"], "window 56 click 90 80")
                 for _ in range(2):
                     await observe(ws, **changed)
                 self.assertEqual(await asyncio.wait_for(run, 2), "Selected")
                 self.assertIn("sent: press escape", memory.context())
-                self.assertNotIn("sent: press enter", memory.context())
-                self.assertIn("skipped: command 3 (click) and the rest of the batch", memory.since(0))
+                self.assertIn("sent: press enter", memory.context())
+                self.assertIn("skipped: command 3 (click)\n", memory.since(0))
                 self.assertIn("skipped: command 3 (click)", model.requests[1][1])
                 self.assertEqual(model.requests[1][2][1], jpeg("black"))
                 for _, prompt, _ in model.requests + model.checks:
                     self.assertNotIn("stale", prompt.lower())
-                    self.assertNotIn("Window image changed", prompt)
+                    self.assertNotIn("Window replaced", prompt)
+                    self.assertNotIn("rest of the batch", prompt)
                     self.assertNotIn("input_failed", prompt)
-                sent, skipped = agent.metrics[0]["actions"]
+                sent, skipped, later = agent.metrics[0]["actions"]
                 self.assertIn("send_ms", sent)
+                self.assertIn("send_ms", later)
                 self.assertNotIn("send_ms", skipped)
-                self.assertEqual(skipped["skipped"], "Window image changed")
+                self.assertEqual(skipped["skipped"], "Window replaced")
 
     async def test_nack_cancels_open_stream(self):
         async with connected(execute=True) as (screen, ws, _):

@@ -229,14 +229,12 @@ class Desktop(Screen):
             await self._clear_display()
 
     def _results(self, results):
-        # A failure drops the rest of the batch. Report it once, without native details.
+        # Report failures once per observation, without native details.
         if any(not result["ok"] for result in results):
             self.input_failed = True
 
     async def _snapshot(self, *, validation=False):
         options = {"detail_window": self.detail_window} if self.detail_window is not None else {}
-        if validation:
-            options["validation"] = True
         await self._send("desktop.observe", **options)
         try:
             state = await asyncio.wait_for(self.observations.get(), 2)
@@ -281,15 +279,15 @@ class Desktop(Screen):
     async def dispatch(self, cmd: Command, frame: Frame):
         start = monotonic()
         if cmd.window_id is not None:
-            # The display stream can't tell us whether a covered window changed.
+            # Check the addressable grid independently of changes to its contents.
             fresh, _ = await self._snapshot(validation=True)
             self.dispatch_metrics["validation_ms"] = round((monotonic() - start) * 1000)
             if not fresh or not self.keyboard_window:
                 return "Window unavailable"
             if fresh.window_id != cmd.window_id:
                 return "Window replaced"
-            if self.keyboard_window.stale(fresh, cmd):
-                return "Window image changed"
+            if not self.keyboard_window.same_grid(fresh):
+                return "Window resized"
         if self.locked.is_set():
             return "Desktop locked"
         sending = monotonic()

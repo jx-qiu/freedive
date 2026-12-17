@@ -7,7 +7,7 @@ from time import monotonic
 
 from .actions import MAX_ACTIONS, OUTPUT_RULES, PHYSICAL, SYSTEM, Cursor, parse
 from .persistent import ActionSession, WindowFull
-from .vision import Keyframes, View, action_views
+from .vision import Keyframes, UnavailableTarget, View, action_views
 
 DEFAULT_TURNS = 10_000
 
@@ -121,8 +121,8 @@ class Agent:
                 return result
         raise RuntimeError(f"Turn limit ({self.max_turns}) reached without completion")
 
-    def _replan(self, reason):
-        self.log(f"  Replanning · {reason}")
+    def _feedback(self, reason):
+        self.log(f"  Feedback · {reason}")
         self.memory.record("feedback", reason)
 
     @contextmanager
@@ -184,9 +184,9 @@ class Agent:
         if inspection:
             previous, box = inspection
             source = window if previous.window_id is not None else frame
-            if not source or previous.changed(source):
+            if not source or not previous.same_grid(source):
                 inspection = None
-                self._replan("Inspection reset after image changed")
+                self._feedback("Inspection reset after target or dimensions changed")
             else:
                 detail = await asyncio.to_thread(View, source, 2048, box)
                 if source is frame and not detail.is_crop:
@@ -205,8 +205,6 @@ class Agent:
             past_turn, jpeg = recalled
             images += (jpeg,)
             past += f"Image {len(images)}: past view from turn {past_turn}, read-only. Never target this image.\n"
-        if desktop and desktop.get("input_failed"):
-            self.cursor = None
         if self.cursor and (location := self.cursor.locate(view, second)):
             index, _, x, y = location
             context += f"cursor {index} {x} {y}\n"
@@ -256,9 +254,6 @@ class Agent:
         latency = f" · first action {first_action} ms" if first_action is not None else ""
         self.log(f"  {metric['elapsed_ms']} ms{latency}{tokens}")
         if result:
-            if not window and frame.changed(self.screen.current):
-                self._replan("Screen changed during final check")
-                return None
             if not self.screen.dry_run:
                 self.log("Checking completion")
                 # Independent review needs its own context and may need our slot.
@@ -270,13 +265,18 @@ class Agent:
                     latest, desktop = await self.screen.observe()
                     current = self.screen.keyboard_window
                     if not current or current.window_id != window.window_id:
-                        self._replan("Keyboard window changed during final check")
+                        self._feedback("Keyboard window changed during final check")
                         return None
                     context, extra, images = observation(View(latest, 768), View(current, 2048), desktop)
                     source = self.previous_view
                     if source and source.changed(current):
                         images += (View(source, 2048).jpeg,)
                         extra += "Image 3: earlier view of the same window. Image 2 is current.\n"
+                elif self.screen.current is not frame:
+                    latest = self.screen.current
+                    detail = View(latest, 2048, second.box) if second and frame.same_grid(latest) else None
+                    full = View(latest, 2048 if inspection and not second else 768)
+                    context, extra, images = observation(full, detail, desktop)
                 # Neither the plan nor the previous review is evidence.
                 evidence = f"{context}{extra}Proposed completion: {result}"
                 metric["review"] = []
@@ -317,6 +317,13 @@ class Agent:
                         self.memory.record("seen", observation)
                     count = 0
                     continue
+            except UnavailableTarget as exc:
+                self._feedback(f"Command {count} · {exc}")
+                continue
+            except ValueError as exc:
+                self._feedback(ascii(str(exc)[:180]))
+                break
+            try:
                 if verb in PHYSICAL:
                     if self.screen.dry_run:
                         self.log(f"  → dry run {cmd.line!r}")
@@ -339,8 +346,8 @@ class Agent:
                         skipped = f"command {count} ({cmd.line.partition(' ')[0]})"
                         metric["actions"][-1]["skipped"] = error
                         self.log(f"  Skipped {skipped} · {error}")
-                        self.memory.record("skipped", f"{skipped} and the rest of the batch")
-                        break
+                        self.memory.record("skipped", skipped)
+                        continue
                     self.last_input = monotonic()
                     if cmd.point:
                         grid = second if cmd.window_id is not None else view
@@ -352,7 +359,7 @@ class Agent:
                     done = args[0]
                 elif verb == "stop":
                     if count != 1:
-                        self._replan("Use stop alone on its own turn")
+                        self._feedback("Use stop alone on its own turn")
                         break
                     return Assistance(args[0]), count
                 elif verb == "inspect":
@@ -377,8 +384,8 @@ class Agent:
                     data = self.memory.read(args[0]) if verb == "read" else self.memory.history(*args)
                     self.memory.record("retrieved", data[:4096])
             except (ValueError, FileNotFoundError) as exc:
-                self._replan(ascii(str(exc)[:180]))
-                break
+                self._feedback(f"Command {count} · {ascii(str(exc)[:180])}")
+                continue
             if done:
                 break
 
@@ -386,6 +393,6 @@ class Agent:
         async for _ in commands:
             count += 1
         if done and count != 1:
-            self._replan("Use done alone on its own turn")
+            self._feedback("Use done alone on its own turn")
             done = None
         return done, count

@@ -36,10 +36,14 @@ index ee8b0be..45d2fd3 100644
 +        cfg.showsCursor = false
          cfg.queueDepth = 3
 diff --git a/app/Sources/FreefallClient/ClientSession.swift b/app/Sources/FreefallClient/ClientSession.swift
-index c7ebd87..a8ee5a8 100644
+index c7ebd87..96cd122 100644
 --- a/app/Sources/FreefallClient/ClientSession.swift
 +++ b/app/Sources/FreefallClient/ClientSession.swift
-@@ -112,2 +112,13 @@ public final class ClientSession {
+@@ -25,3 +25,2 @@ public struct SessionConfig {
+     public var autoConfirm: Bool? = nil
+-    public var staleMs: Double = 1500
+     /// The companion flies to each pointer or element action. It flies
+@@ -112,2 +111,12 @@ public final class ClientSession {
      public let executor: Executor
 +    private struct InputBinding {
 +        let pid: pid_t?
@@ -47,17 +51,20 @@ index c7ebd87..a8ee5a8 100644
 +        let window: WindowTarget?
 +    }
 +    private var observed: InputBinding?
-+    private var inputFailed = false
 +    private var bindings: [String: InputBinding] = [:]
 +    private let windowCapture = WindowCapture()
 +    private var desktopAccess: DesktopAccess?
 +    private var pausedDisplay: CGDirectDisplayID?
      public let connection: BrainConnection
-@@ -150,2 +161,3 @@ public final class ClientSession {
+@@ -125,3 +134,2 @@ public final class ClientSession {
+     var tap: UserInputTap?
+-    var history: FrameHistory
+     var frames: [UInt32: Mapping] = [:]
+@@ -150,2 +158,3 @@ public final class ClientSession {
      var inFlight: WireCommand?
 +    private var cancelInput: DispatchSemaphore?
      let work = DispatchQueue(label: "freefall.exec")
-@@ -154,10 +166,3 @@ public final class ClientSession {
+@@ -154,10 +163,3 @@ public final class ClientSession {
      lazy var voice = VoicePlayer()
 -    var lastState: ClientState?
 -    var lastFocus: (role: String, title: String, context: String)?
@@ -68,7 +75,11 @@ index c7ebd87..a8ee5a8 100644
 -    var stateTimer: Timer?
 -
      /// Speaks `say` lines; nil = silent. Replaceable (tests use a fake).
-@@ -234,3 +239,14 @@ public final class ClientSession {
+@@ -183,3 +185,2 @@ public final class ClientSession {
+         connection = BrainConnection(url: config.brainURL)
+-        history = FrameHistory(staleMs: config.staleMs)
+         let browser: () -> URL? = { [weak self] in
+@@ -234,3 +235,14 @@ public final class ClientSession {
 
 +    private var activationObserver: NSObjectProtocol?
 +
@@ -83,7 +94,7 @@ index c7ebd87..a8ee5a8 100644
 +            }
 +        }
          KeyboardLayout.shared.warmUp()
-@@ -243,4 +259,6 @@ public final class ClientSession {
+@@ -243,4 +255,6 @@ public final class ClientSession {
          connection.onClose = { [weak self] why in
 -            self?.events.disconnected(why)
 -            self?.close()
@@ -92,7 +103,7 @@ index c7ebd87..a8ee5a8 100644
 +            self.close()
 +            self.events.disconnected(why)
          }
-@@ -281,7 +299,18 @@ public final class ClientSession {
+@@ -281,7 +295,18 @@ public final class ClientSession {
      public func close() {
 +        connection.onClose = nil
 +        stopDesktop()
@@ -112,7 +123,7 @@ index c7ebd87..a8ee5a8 100644
 +            self.activationObserver = nil
 +        }
          appObservers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
-@@ -291,5 +320,24 @@ public final class ClientSession {
+@@ -291,5 +316,24 @@ public final class ClientSession {
          tap?.stop()
 -        stateTimer?.invalidate()
          blankTimer?.invalidate()
@@ -139,7 +150,7 @@ index c7ebd87..a8ee5a8 100644
 +            connection.close()
 +        }
      }
-@@ -308,3 +356,7 @@ public final class ClientSession {
+@@ -308,3 +352,7 @@ public final class ClientSession {
          if config.captureEnabled {
 -            startCapture()
 +            let access = DesktopAccess(onLock: { [weak self] in self?.pauseDesktop() },
@@ -148,7 +159,7 @@ index c7ebd87..a8ee5a8 100644
 +            access.start()
 +            if access.check() { startCapture() }
          } else if config.blankFrames {
-@@ -312,3 +364,19 @@ public final class ClientSession {
+@@ -312,3 +360,18 @@ public final class ClientSession {
          }
 -        stateTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.publishState() }
 +    }
@@ -166,10 +177,9 @@ index c7ebd87..a8ee5a8 100644
 +        capturing = false
 +        frames.removeAll()
 +        latest = nil
-+        history = FrameHistory(staleMs: config.staleMs)
 +        overlay?.model.set(state: .paused, text: "Waiting for unlock")
      }
-@@ -316,4 +384,11 @@ public final class ClientSession {
+@@ -316,4 +379,11 @@ public final class ClientSession {
      func startCapture() {
 -        let c = ScreenCapturer(options: configCapture(), clock: clock) { [weak self] f in
 -            DispatchQueue.main.async { self?.sendFrame(f) }
@@ -183,12 +193,16 @@ index c7ebd87..a8ee5a8 100644
 +                self.sendFrame(f)
 +            }
          }
-@@ -343,3 +418,3 @@ public final class ClientSession {
+@@ -343,3 +413,3 @@ public final class ClientSession {
      func captureStartFailed(_ source: ScreenCapturer, error: Error, permitted: Bool) {
 -        guard capturer === source, !source.stopped else { return }
 +        guard capturer === source, !source.stopped, desktopAccess?.check() != false else { return }
          capturing = false
-@@ -602,59 +677,48 @@ public final class ClientSession {
+@@ -538,3 +608,2 @@ public final class ClientSession {
+         send(EventType.mediaFrameMeta, f.meta)
+-        history.record(seq: f.seq, ts: f.ts, changedRect: f.changedRect)
+         frames[f.seq] = f.mapping
+@@ -602,59 +671,45 @@ public final class ClientSession {
 
 -    /// The frontmost app name the brain may see (it goes into the planner's
 -    /// context): in Private mode only the target's own name, never another
@@ -240,9 +254,7 @@ index c7ebd87..a8ee5a8 100644
 -        if case .object(var o) = data {
 -            o["drive_consent"] = .bool(config.driveConsent)
 -            data = .object(o)
-+    private func sendObservation(_ state: DesktopObservation, validation: Bool) {
-+        // A preflight check within a response cannot resume a failed batch.
-+        if !validation { inputFailed = false }
++    private func sendObservation(_ state: DesktopObservation) {
 +        var snapshot = state
 +        let held = (config.mode == .dryRun ? simulation : executor).held
 +        let names = ["return": "enter", "control": "ctrl", "delete": "backspace",
@@ -269,10 +281,9 @@ index c7ebd87..a8ee5a8 100644
 +        case "desktop.observe":
 +            guard desktopAccess?.check() != false else { return }
 +            observed = nil
-+            let validation = env.data["validation"] == .bool(true)
 +            guard config.captureEnabled, config.captureMode == .screen, let display = latest?.display else {
 +                let empty = DesktopObservation(display: .zero, windows: nil, frontmost: nil, keyboard: nil)
-+                sendObservation(empty, validation: validation)
++                sendObservation(empty)
 +                return
 +            }
 +            let pid = executor.targetPID(at: nil)
@@ -285,15 +296,15 @@ index c7ebd87..a8ee5a8 100644
 +                    focus: focus?.frame, clock: self.clock, capture: self.windowCapture, request: request)
 +                guard self.generation == ticket, self.desktopAccess?.check() != false else { return }
 +                self.observed = InputBinding(pid: pid, focus: focus, window: target)
-+                self.sendObservation(state, validation: validation)
++                self.sendObservation(state)
 +            }
          case EventType.sessionCreated:
-@@ -678,3 +742,3 @@ public final class ClientSession {
+@@ -678,3 +733,3 @@ public final class ClientSession {
          case EventType.commands:
 -            guard !takeoverPending else { return }  // old commands may still be in flight
-+            guard !stopped, !inputFailed, !takeoverPending, desktopAccess?.check() != false else { return }
++            guard !stopped, !takeoverPending, desktopAccess?.check() != false else { return }
              if let c = try? env.payload(CommandsEvent.self) {
-@@ -687,3 +751,15 @@ public final class ClientSession {
+@@ -687,3 +742,15 @@ public final class ClientSession {
                  }
 -                queue += fresh.map { var w = $0; if w.frame_seq == nil { w.frame_seq = c.frame_seq }; return w }
 +                // Never accumulate an unbounded backlog of stale gestures.
@@ -310,21 +321,21 @@ index c7ebd87..a8ee5a8 100644
 +                    queue.append(cmd)
 +                }
                  pump()
-@@ -959,3 +1035,3 @@ public final class ClientSession {
+@@ -959,3 +1026,3 @@ public final class ClientSession {
 
 -    /// Run queued commands one at a time; acknowledge each.
 +    /// Execute in order while the main thread keeps serving observations.
      func pump() {
-@@ -963,2 +1039,3 @@ public final class ClientSession {
+@@ -963,2 +1030,3 @@ public final class ClientSession {
          let cmd = queue.removeFirst()
 +        let binding = bindings.removeValue(forKey: cmd.cmd_id)
          inFlight = cmd
-@@ -966,3 +1043,3 @@ public final class ClientSession {
+@@ -966,3 +1034,3 @@ public final class ClientSession {
          // An Insert's `type` line, checked before any backend is picked.
 -        if insertPending, case .type? = CommandParser.parse(cmd.line)?.command {
 +        if insertPending, case .type? = CommandParser.parseInput(cmd.line)?.command {
              insertPending = false
-@@ -979,6 +1056,8 @@ public final class ClientSession {
+@@ -979,6 +1047,8 @@ public final class ClientSession {
          let ticket = generation
 -        let mapping = cmd.frame_seq.flatMap { frames[$0] } ?? latest
 -        let parsed = CommandParser.parse(cmd.line, width: mapping?.shotW, height: mapping?.shotH)
@@ -336,24 +347,31 @@ index c7ebd87..a8ee5a8 100644
 -            var reason = "unparsed"
 +            var reason = isWindow ? "invalid_window_target" : "unparsed"
              if case .rejected(let r)? = parsed?.result { reason = r }
-@@ -988,2 +1067,6 @@ public final class ClientSession {
+@@ -988,2 +1058,6 @@ public final class ClientSession {
          if command.element != nil {
 +            guard command.isShow else {
 +                finish(cmd, ExecOutcome(ok: false, error: "bad_command: element input is unavailable", via: "none"))
 +                return
 +            }
              runElement(cmd, command, backend: backend, ticket: ticket)
-@@ -997,3 +1080,3 @@ public final class ClientSession {
+@@ -992,4 +1066,2 @@ public final class ClientSession {
+         if case .copyRegion = command {
+-            // No screen point to act on, so no stale check: the picture is the
+-            // frame region the model chose, cut by the brain.
+             finish(cmd, backend.copyPicture(cmd.image.flatMap { Data(base64Encoded: $0.png) }))
+@@ -997,6 +1069,2 @@ public final class ClientSession {
          }
 -        if let pt = command.point, history.isStale(seq: cmd.frame_seq, now: clock.now(), point: pt) {
-+        if window == nil, let pt = command.point, history.isStale(seq: cmd.frame_seq, now: clock.now(), point: pt) {
-             finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
-@@ -1026,2 +1109,4 @@ public final class ClientSession {
+-            finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
+-            return
+-        }
+         // Never block the serial input queue (and therefore Stop) on a wait.
+@@ -1026,2 +1094,4 @@ public final class ClientSession {
          }
 +        let cancel = DispatchSemaphore(value: 0)
 +        cancelInput = cancel
          work.async { [weak self] in
-@@ -1029,3 +1114,6 @@ public final class ClientSession {
+@@ -1029,3 +1099,6 @@ public final class ClientSession {
              guard let self, self.generation == ticket else { return }
 -            let out = backend.execute(command, mapping: mapping)
 +            if let binding, binding.pid == backend.targetPID(at: nil) {
@@ -361,7 +379,7 @@ index c7ebd87..a8ee5a8 100644
 +            }
 +            let out = backend.execute(command, mapping: mapping, window: window, cancel: cancel)
              DispatchQueue.main.async {
-@@ -1037,6 +1125,3 @@ public final class ClientSession {
+@@ -1037,6 +1110,3 @@ public final class ClientSession {
 
 -    /// What the brain gets for one command: `error` and `observed` only,
 -    /// never `localNote`.
@@ -369,13 +387,13 @@ index c7ebd87..a8ee5a8 100644
 -    /// re-read and act on the executor's queue (never on the main thread).
 +    /// Resolve a read-only overlay mark.
      func runElement(_ cmd: WireCommand, _ command: Command, backend: Executor, ticket: UUID) {
-@@ -1054,4 +1139,3 @@ public final class ClientSession {
+@@ -1054,4 +1124,3 @@ public final class ClientSession {
              guard let self, self.generation == ticket else { return }
 -            let out = backend.executeElement(command, node: entry.ref, expected: entry.snapshot, mapping: mapping,
 -                                             axOnly: cmd.ax_only == true)
 +            let out = backend.executeElement(command, node: entry.ref, expected: entry.snapshot, mapping: mapping)
              DispatchQueue.main.async {
-@@ -1069,8 +1153,4 @@ public final class ClientSession {
+@@ -1069,8 +1138,4 @@ public final class ClientSession {
      func commandResult(_ cmd: WireCommand, _ out: ExecOutcome) -> CommandResult {
 -        var obs = out.observedJSON
 -        if case .object(var o) = obs, !out.planned.isEmpty, config.mode == .dryRun {
@@ -386,17 +404,9 @@ index c7ebd87..a8ee5a8 100644
 +        // Keep accessibility readback local to the executor.
 +        CommandResult(cmdID: cmd.cmd_id, ok: out.ok, at: out.postedAt ?? clock.now(), error: out.error)
      }
-@@ -1080,5 +1160,15 @@ public final class ClientSession {
+@@ -1080,5 +1145,7 @@ public final class ClientSession {
          inFlight = nil
 +        cancelInput = nil
-+        if !out.ok {
-+            // Drop both queued commands and any later lines still in transit.
-+            inputFailed = true
-+            queue.removeAll()
-+            bindings.removeAll()
-+            executor.releaseAll()
-+            simulation.releaseAll()
-+        }
          busy = !queue.isEmpty
 -        lastRanCmd = cmd.cmd_id
 -        send(EventType.commandResults, CommandResults(results: [commandResult(cmd, out)]))
@@ -404,11 +414,11 @@ index c7ebd87..a8ee5a8 100644
 +            send(EventType.commandResults, CommandResults(results: [commandResult(cmd, out)]))
 +        }
          // The local note may name another app: log and show it, never send it.
-@@ -1121,2 +1211,3 @@ public final class ClientSession {
+@@ -1121,2 +1188,3 @@ public final class ClientSession {
          queue.removeAll()
 +        bindings.removeAll()
          insertPending = false
-@@ -1129,2 +1220,5 @@ public final class ClientSession {
+@@ -1129,2 +1197,5 @@ public final class ClientSession {
          generation = UUID()
 +        // Wake a timed hold or drag before waiting for the input queue.
 +        cancelInput?.signal()

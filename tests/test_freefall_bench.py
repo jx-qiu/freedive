@@ -10,9 +10,11 @@ if find_spec("freefall"):
     from freefall.clock import SessionClock
     from freefall.commands import parse_line
     from freefall.types import DisplayGeometry, Frame
+    from agent.vision import Frame as WindowFrame
     from tests.freefall_bench import PageBackend
     from tests.freefall_native import WindowBackend
     from tests.live_workspace import Boundary
+    from tests.test_actions_vision import jpeg
 
 
 @skipUnless(find_spec("freefall"), "optional upstream Freefall checkout required")
@@ -71,9 +73,7 @@ class PageBackendTests(IsolatedAsyncioTestCase):
 @skipUnless(find_spec("freefall"), "optional upstream Freefall checkout required")
 class WindowBackendTests(IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        self.window = Mock(window_id=3)
-        self.window.pixels.size = (800, 600)
-        self.window.stale.return_value = False
+        self.window = WindowFrame.decode(1, jpeg((800, 600)), window_id=3)
         self.screen = Mock(keyboard_window=self.window, act=AsyncMock(return_value=None),
                            _snapshot=AsyncMock(return_value=(self.window, {})))
         backend = WindowBackend(self.screen)
@@ -86,7 +86,7 @@ class WindowBackendTests(IsolatedAsyncioTestCase):
         return await asyncio.to_thread(asyncio.run, self.executor.execute(cmd, self.frame))
 
     async def test_stale_pointer_is_never_sent(self):
-        self.screen._snapshot.return_value = (Mock(window_id=4), {})
+        self.screen._snapshot.return_value = (WindowFrame.decode(2, self.window.source, window_id=4), {})
         result = await self.send("click 15 87")
         self.assertIn("Stale", result.error)
         self.screen.act.assert_not_awaited()

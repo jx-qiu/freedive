@@ -607,7 +607,7 @@ import Testing
         #expect(events == ["lock", "unlock", "lock", "unlock"])
     }
 
-    @MainActor @Test func observationsStayAvailableWithPendingInputAndFailureDropsTheTail() async {
+    @MainActor @Test func failedInputPreservesQueuedCommandsAndAcceptsMoreBeforeObservation() async throws {
         var config = SessionConfig()
         config.mode = .dryRun
         config.captureEnabled = false
@@ -631,17 +631,27 @@ import Testing
         #expect(session.queue.isEmpty && session.inFlight == nil && session.simulation.held.isEmpty)
 
         #expect(session.simulation.execute(.hold(key: "w"), mapping: nil).ok)
-        let outcome: ExecOutcome = await withCheckedContinuation { continuation in
-            session.events.commandDone = { _, result in continuation.resume(returning: result) }
-            submit("press w")
-            submit("press b")
+        var finished = [String]()
+        session.events.commandDone = { cmd, result in
+            finished.append("\(cmd.line) \(result.ok ? "ok" : result.error ?? "failed")")
         }
-        #expect(outcome.error == "key_already_down")
-        #expect(session.queue.isEmpty && session.simulation.held.isEmpty)
-        session.handle(Envelope(type: "desktop.observe", ts: 3, data: ["validation": true]))
-        submit("press c")
-        #expect(session.inFlight == nil)
-        session.handle(Envelope(type: "desktop.observe", ts: 4))
+        func drain() async throws {
+            for _ in 0..<200 {
+                if !session.busy { return }
+                try await Task.sleep(nanoseconds: 5_000_000)
+            }
+            Issue.record("Input queue did not drain")
+        }
+        submit("press w")
+        submit("press b")
+        try await drain()
+        #expect(finished == ["press w key_already_down", "press b ok"])
+        #expect(session.simulation.held.keys == ["w"])
+        submit("release w")
+        try await drain()
+        #expect(finished.last == "release w ok")
+        #expect(session.simulation.held.isEmpty)
+
         submit("wait 1000")
         #expect(session.inFlight != nil)
         for _ in 0..<13 { submit("press d") }

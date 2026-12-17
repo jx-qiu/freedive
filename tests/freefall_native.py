@@ -116,9 +116,8 @@ class WindowBackend(Backend):
         async with self.lock:
             current, _ = await self.screen._snapshot()
             self.screen.keyboard_window = current
-            if action.point:
-                if current.window_id != window.window_id or window.stale(current, action):
-                    return "Stale window target. Observe again."
+            if action.point and not window.same_grid(current):
+                return "Stale window target. Observe again."
             return await self.screen.act(action, self.screen.current)
 
 

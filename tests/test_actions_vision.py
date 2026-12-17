@@ -327,32 +327,16 @@ class VisionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             fit(512, 256, 0)
 
-    def test_window_identity_and_pixels_can_change_between_display_frames(self):
+    def test_grid_depends_only_on_target_and_dimensions(self):
         source = jpeg()
         before = Frame.decode(7, source, window_id=12)
         other = Frame.decode(7, source, window_id=13)
-        changed = Frame.decode(7, jpeg(patch=(148, 68, 172, 92)), window_id=12)
-        self.assertTrue(before.changed(other))
-        self.assertFalse(before.changed(changed, (450, 200)))
-        self.assertTrue(before.changed(changed, (160, 80)))
-
-    def test_stale_target_is_distinct_from_an_unrelated_small_update(self):
-        screen = Screen()
-        screen.push(1, jpeg())
-        before = screen.current
-        screen.push(2, jpeg())
-        self.assertFalse(before.changed(screen.current, (160, 80)))
-        screen.push(3, jpeg(patch=(148, 68, 172, 92)))
-        changed = screen.current
-        self.assertFalse(before.changed(changed))
-        self.assertFalse(before.changed(changed, (450, 200)))
-        self.assertTrue(before.changed(changed, (160, 80)))
-        screen.push(4, jpeg(patch=(0, 0, 15, 15)))
-        self.assertTrue(before.changed(screen.current, (0, 0)))
-        screen.push(5, jpeg(patch=(0, 0, 256, 256)))
-        self.assertTrue(before.changed(screen.current, (450, 200)))
-        screen.push(6, jpeg((511, 256)))
-        self.assertTrue(before.changed(screen.current))
+        resized = Frame.decode(8, jpeg((511, 256)), window_id=12)
+        changed = Frame.decode(9, jpeg(patch=(0, 0, 256, 256)), window_id=12)
+        self.assertFalse(before.same_grid(other))
+        self.assertFalse(before.same_grid(resized))
+        self.assertTrue(before.same_grid(changed))
+        self.assertTrue(before.changed(changed))
 
     def test_identical_heartbeat_keeps_fresh_timing_and_reuses_views(self):
         screen = Screen()

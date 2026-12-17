@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 import re
 
-from .vision import View
+from .vision import UnavailableTarget, View
 
 MAX_ACTIONS = 6
 _BUTTONS = {"mouse1": "left", "mouse2": "right", "mouse3": "middle"}
@@ -68,9 +68,9 @@ mouse3 (middle). Multiple keys and one button can stay down across turns.
 Release before changing apps. Move first to set the agent cursor.
 Move with a button down to drag. cursor is the last requested position N X Y.
 held lists inputs currently down. pending counts unfinished commands.
-sent records attempts. skipped identifies the first unsent command in a batch.
-input_failed means an input failed, queued actions were dropped and held
-inputs released. Check the screen before continuing.
+sent records attempts. skipped identifies an unsent command.
+input_failed means at least one sent input failed. Later commands still run.
+Check the images and input state to decide how to recover.
 N is a bare integer selecting a current image, either 1 or 2. Each image has its own pixel
 coordinates measured from its top left. Choose points in the selected image.
 Repeat the same image number at both ends of a drag.
@@ -192,7 +192,7 @@ def parse(line: str, view: View, second: View | None = None, cursor: Cursor | No
     if verb in {"delta", "scroll", "down"}:
         location = cursor and cursor.locate(view, second)
         if not location:
-            raise ValueError("Set the cursor with move N X Y first")
+            raise UnavailableTarget("Set the cursor with move N X Y first")
         _, target, _, _ = location
         x, y = cursor.point
         if verb == "down":
@@ -204,7 +204,7 @@ def parse(line: str, view: View, second: View | None = None, cursor: Cursor | No
             l, t, r, b = target.box
             dx, dy = round(dx * (r - l) / target.size[0]), round(dy * (b - t) / target.size[1])
             if max(abs(dx), abs(dy)) > 4096:
-                raise ValueError("Relative movement exceeds 4096 source pixels")
+                raise UnavailableTarget("Relative movement exceeds 4096 source pixels")
             x = min(max(x + dx, 0), cursor.size[0] - 1)
             y = min(max(y + dy, 0), cursor.size[1] - 1)
         return Command(verb, (x, y, dx, dy), line, cursor.window_id)
@@ -219,7 +219,9 @@ def parse(line: str, view: View, second: View | None = None, cursor: Cursor | No
         return Command("press", (key, int(ms)), f"hold {key} {ms}")
     if verb in _IMAGE_ARGS:
         image, _, rest = rest.partition(" ")
-        if image == "2" and second:
+        if image == "2":
+            if not second:
+                raise UnavailableTarget("Select an image number from this observation")
             view = second
         elif image != "1":
             raise ValueError("Select an image number from this observation")

@@ -82,27 +82,13 @@ class Frame:
     def age_ms(self) -> int:
         return round((monotonic() - self.local_time) * 1000)
 
-    def stale(self, newer, command):
-        return self.changed(newer, command.point) or (
-            command.destination is not None and self.changed(newer, command.destination))
+    def same_grid(self, newer: "Frame") -> bool:
+        return self.window_id == newer.window_id and self.pixels.size == newer.pixels.size
 
-    def changed(self, newer: "Frame", point: tuple[int, int] | None = None) -> bool:
-        if self.window_id != newer.window_id:
-            return True
-        if self.pixels is newer.pixels:
-            return False
-        if self.pixels.size != newer.pixels.size:
-            return True
-        if _different(self.thumbnail, newer.thumbnail):
-            return True
-        if point:
-            x, y = point
-            patch = (max(0, x - 24), max(0, y - 24),
-                     min(x + 24, self.pixels.width), min(y + 24, self.pixels.height))
-            a = self.pixels.crop(patch).convert("L")
-            b = newer.pixels.crop(patch).convert("L")
-            return sum(ImageChops.difference(a, b).histogram()[40:]) > a.width * a.height * .12
-        return False
+    def changed(self, newer: "Frame") -> bool:
+        """Select distinct visual evidence for review, independently of input routing."""
+        return not self.same_grid(newer) or (
+            self.pixels is not newer.pixels and _different(self.thumbnail, newer.thumbnail))
 
 
 class Screen:
@@ -133,10 +119,8 @@ class Screen:
         if self.stopped.is_set():
             raise RuntimeError(self.reason)
         latest = self.current
-        targets_window = command.window_id is not None or (
-            self.keyboard_window is not None and command.verb in {"type", "press", "down"} and not command.point)
-        if command.verb != "up" and not targets_window and observed.stale(latest, command):
-            return "Display changed"
+        if command.point and command.window_id is None and not observed.same_grid(latest):
+            return "Display resized"
         return await self.dispatch(command, latest)
 
     async def latest(self, timeout: float = 8) -> Frame:
@@ -154,6 +138,10 @@ class Screen:
     async def observe(self) -> tuple[Frame, dict | None]:
         """Synthetic screens have no macOS app state."""
         return await self.latest(), None
+
+
+class UnavailableTarget(ValueError):
+    """An action needs coordinates or a cursor unavailable in this observation."""
 
 
 class View:
@@ -185,7 +173,7 @@ class View:
     def point(self, x: int, y: int):
         w, h = self.size
         if not (0 <= x < w and 0 <= y < h):
-            raise ValueError("Point outside current image")
+            raise UnavailableTarget("Point outside current image")
         l, t, r, b = self.box
         return l + int((x + .5) * (r - l) / w), t + int((y + .5) * (b - t) / h)
 
@@ -194,7 +182,7 @@ class View:
             raise ValueError("Empty inspection rectangle")
         width, height = self.size
         if x < 0 or y < 0 or x + w > width or y + h > height:
-            raise ValueError("Inspection rectangle outside current image")
+            raise UnavailableTarget("Inspection rectangle outside current image")
         l, t, r, b = self.box
         return (l + x * (r - l) // width, t + y * (b - t) // height,
                 l + ceil((x + w) * (r - l) / width), t + ceil((y + h) * (b - t) / height))

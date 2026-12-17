@@ -241,15 +241,23 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("Title OK", model.requests[2][1])
         self.assertEqual(self.memory.history(10).count("reported:"), 1)
 
-    async def test_screen_change_mid_batch_skips_remaining_actions(self):
+    async def test_screen_change_mid_batch_keeps_remaining_actions(self):
         model = Model(["type Maya\n", lambda: self.screen.push(2, jpeg("black")),
                        "press enter\n"], ["done Rechecked"])
         self.assertEqual(await self.agent(model).run(), "Rechecked")
-        self.screen.dispatch.assert_awaited_once()
-        self.assertEqual(self.screen.dispatch.await_args.args[0].line, "type Maya")
-        self.assertIn("skipped: command 2 (press) and the rest of the batch", model.requests[1][1])
-        self.assertNotIn("Display changed", model.requests[1][1])
-        self.assertNotIn("sent: press enter", self.memory.history(5))
+        self.assertEqual([call.args[0].line for call in self.screen.dispatch.await_args_list],
+                         ["type Maya", "press enter"])
+        self.assertNotIn("skipped:", model.requests[1][1])
+        self.assertIn("sent: press enter", self.memory.history(5))
+
+    async def test_unavailable_targets_and_failed_lookups_do_not_swallow_release(self):
+        model = Model(["down w\nmove 1 999 999\ndelta 5 0\nread missing\nrecall 9\nup w"],
+                      ["done Released"])
+        self.assertEqual(await self.agent(model).run(), "Released")
+        self.assertEqual([call.args[0].line for call in self.screen.dispatch.await_args_list],
+                         ["down w", "up w"])
+        for error in ("Point outside", "Set the cursor", "missing", "No saved view"):
+            self.assertIn(error, model.requests[1][1])
 
     async def test_unconstrained_stream_respects_batch_limit_and_stop_boundary(self):
         model = Model(["note ok\n" * 6 + "click 1 10 20"], ["note checking\nstop premature"],
@@ -346,20 +354,16 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.screen.dispatch.await_args.args[0].point, (100, 120))
         self.assertIn("dry-run: click 1 100 120", self.memory.history(1))
 
-    async def test_small_change_at_target_replans_before_dispatch(self):
+    async def test_small_change_at_target_keeps_click_and_next_key(self):
         def change():
-            before = self.screen.current
             self.screen.push(2, jpeg(patch=(80, 80, 120, 120)))
-            after = self.screen.current
-            self.assertFalse(before.changed(after))  # global change threshold not met
-            self.assertTrue(before.changed(after, (100, 100)))
 
         model = Model(["click 1 100 ", change, "100\npress enter\n"], ["done Rechecked"])
         agent = self.agent(model)
         self.assertEqual(await agent.run(), "Rechecked")
-        self.screen.dispatch.assert_not_awaited()
-        self.assertIn("skipped: command 1 (click)", model.requests[1][1])
-        self.assertEqual(agent.metrics[0]["actions"][0]["skipped"], "Display changed")
+        self.assertEqual([call.args[0].line for call in self.screen.dispatch.await_args_list],
+                         ["click 1 100 100", "press enter"])
+        self.assertNotIn("skipped:", model.requests[1][1])
         self.assertEqual([m["frame"] for m in agent.metrics], [1, 2])
 
     async def test_done_must_be_alone(self):
@@ -458,15 +462,15 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         await self.agent(model).run()
         self.assertEqual(len(model.checks[-1][2]), 2)
 
-    async def test_changed_screen_invalidates_pending_done(self):
-        model = Model(["done First\n", lambda: self.screen.push(2, jpeg("black"))],
-                      ["done Second"])
-        self.assertEqual(await self.agent(model).run(), "Second")
-        self.assertIn("Screen changed during final check", model.requests[1][1])
-        self.assertNotIn("reported: First", self.memory.history(10))
+    async def test_changed_screen_goes_to_reviewer_without_cancelling_done(self):
+        model = Model(["done First\n", lambda: self.screen.push(2, jpeg("black"))])
+        self.assertEqual(await self.agent(model).run(), "First")
+        self.assertEqual(model.checks[-1][2], (jpeg("black"),))
+        self.assertEqual(len(model.requests), 1)
 
     async def test_inspection_supplements_full_screen_for_one_turn(self):
-        model = Model(["inspect 1 10 20 80 50\npress enter\n"], [], ["done verified"])
+        model = Model(["inspect 1 10 20 80 50\npress enter\n", lambda: self.screen.push(2, jpeg("black"))],
+                      [], ["done verified"])
         self.assertEqual(await self.agent(model).run(), "verified")
         self.screen.dispatch.assert_awaited_once()
         self.assertEqual(self.screen.dispatch.await_args.args[0].line, "press enter")
