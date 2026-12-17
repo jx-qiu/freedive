@@ -353,7 +353,27 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(agent.metrics[0]["status"], "rejected")
         self.assertIsNone(agent.metrics[0]["first_action_ms"])
 
-    async def test_period_is_standalone_and_stops_streamed_dispatch(self):
+    async def test_final_period_is_silent_even_after_a_full_batch(self):
+        model = Model(["type .\n", "."], ["press a\n" * 6, " .  \r", "\n\n"], ["done Checked"])
+        agent = self.agent(model)
+        self.assertEqual(await agent.run(), "Checked")
+        self.assertEqual([c.args[0].line for c in self.screen.dispatch.await_args_list],
+                         ["type ."] + ["press a"] * 6)
+        for turn in agent.metrics:
+            self.assertEqual(turn["status"], "ok")
+            self.assertNotIn("rejections", turn)
+        self.assertNotIn("feedback:", self.memory.history(10))
+        self.assertTrue(all("feedback:" not in prompt for _, prompt, _ in model.requests))
+
+    async def test_final_period_preserves_a_rejected_target(self):
+        model = Model(["click 1 999 999\n."], ["done Checked"])
+        agent = self.agent(model)
+        self.assertEqual(await agent.run(), "Checked")
+        self.assertEqual(agent.metrics[0]["status"], "rejected")
+        self.assertEqual(agent.metrics[0]["rejections"], [{"line": 1, "reason": "target"}])
+        self.screen.dispatch.assert_not_awaited()
+
+    async def test_period_stops_dispatch_and_rejects_following_commands(self):
         model = Model([".\n", "press a"], ["type .\n.\n", "press b"], ["done Checked"])
         agent = self.agent(model)
         self.assertEqual(await agent.run(), "Checked")

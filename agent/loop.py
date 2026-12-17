@@ -327,7 +327,7 @@ class Agent:
             if self.screen.stopped.is_set():
                 raise RuntimeError(self.screen.reason)
             count += 1
-            if count > MAX_ACTIONS:
+            if count > MAX_ACTIONS and line.rstrip(" ") != ".":
                 reject("batch_limit", "Command limit reached. Observe again.")
                 break
             try:
@@ -405,10 +405,15 @@ class Agent:
         async for _ in commands:
             trailing = True
         if terminal:
-            if count == 1 and not trailing:
-                return (None, 0) if terminal.verb == "." else (terminal.args[0], count)
-            reason = "observe_mixed" if terminal.verb == "." else "done_mixed"
-            reject(reason, f"Use {terminal.verb} alone on its own turn")
+            if terminal.verb == ".":
+                if trailing:
+                    reject("observe_mixed", "End the turn after .")
+                else:
+                    count -= 1  # A final period adds no action, even after a full batch.
+            elif count == 1 and not trailing:
+                return terminal.args[0], count
+            else:
+                reject("done_mixed", "Use done alone on its own turn")
         if count and len(metric.get("rejections", ())) == count:
             metric["status"] = "rejected"
         return None, count

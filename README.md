@@ -88,7 +88,7 @@ The client connects to `/v1/skydive` over WebSocket on loopback. You can also pr
 - To cap an instruction at 15 active minutes, run `make live SKYDIVE_TIMEOUT=900` or pass `--timeout 900` to the CLI. The flag overrides `SKYDIVE_TIMEOUT`. The cap includes planning, model requests, input and compaction. Time waiting for user input or an unlocked desktop is excluded.
 - Individual display and model requests still have deadlines. A timeout stops the instruction and identifies what timed out. The agent never automatically replays sent input.
 
-The model can return **up to six actions per observation**, one per line. To observe again without acting, it returns a single period (`.`) as the entire response. The model reports completion or a blocker on a separate turn with `done` or `stop`.
+The model can return **up to six actions per observation**, one per line. A period (`.`) alone requests another observation without acting. The client silently ignores a final line containing only `.` after an action batch, even after six actions. The model reports completion or a blocker on a separate turn with `done` or `stop`.
 
 Arguments are bare. For example, a batch can replace the contents of a focused text field and submit it.
 
