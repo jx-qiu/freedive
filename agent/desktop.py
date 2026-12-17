@@ -52,7 +52,10 @@ class Desktop(Screen):
         self.locked = asyncio.Event()
         self._unlocked = asyncio.Event()
         self.window_seq = 0
-        self.settle = False
+        self.received_seq = -1
+        self.queued = None
+        self.decoder = None
+        self.dropped = 0
         self.start = monotonic()
 
     async def __aenter__(self):
@@ -109,9 +112,41 @@ class Desktop(Screen):
         self.updated.clear()
         self.ack_seq = -1
         self.posted_at = None
-        self.settle = False
+        self.received_seq = -1
+        self.dropped = 0
         self.locked.clear()
         await self._send("desktop.resume")
+
+    def _offer(self, seq, jpeg, captured, sent):
+        # Never queue a backlog of screenshots behind a slow decode. The WebSocket
+        # reader must remain free to deliver acknowledgments and stop signals.
+        if seq <= self.received_seq:
+            return
+        self.received_seq = seq
+        if self.queued is not None:
+            self.dropped += 1
+        self.queued = (seq, jpeg, captured, sent, monotonic())
+        if not self.decoder or self.decoder.done():
+            self.decoder = asyncio.create_task(self._decode_display())
+
+    async def _decode_display(self):
+        try:
+            while self.queued:
+                seq, jpeg, captured, sent, received = self.queued
+                self.queued = None
+                self.current = await asyncio.to_thread(
+                    Frame.decode, seq, jpeg, previous=self.current, received=received, captured=captured,
+                    encoding_s=sent - captured if captured is not None else 0)
+                self.updated.set()
+        except Exception as error:
+            self.stop(f"Display decode failed ({type(error).__name__})")
+
+    async def _clear_display(self):
+        self.queued = None
+        if self.decoder:
+            self.decoder.cancel()
+            await asyncio.gather(self.decoder, return_exceptions=True)
+            self.decoder = None
 
     async def _handle(self, ws):
         if ws.request.path != self.path or self.ws or ws.request.headers.get("Origin"):
@@ -141,16 +176,18 @@ class Desktop(Screen):
                         pending_frame = None
                         self._unlocked.clear()
                         self.locked.set()
+                        await self._clear_display()
                     case "desktop.unlocked" if self.locked.is_set():
                         self._unlocked.set()
                     case "media.frame.meta" if pending_frame:
                         _, sent, seq = MEDIA_HEADER.unpack_from(pending_frame)
                         if seq == data["seq"]:
                             captured = data.get("captured")
-                            self.push(seq, pending_frame[MEDIA_HEADER.size:], captured=captured,
-                                      encoding_s=sent - captured if captured is not None else 0)
+                            self._offer(seq, pending_frame[MEDIA_HEADER.size:], captured, sent)
                             pending_frame = None
                     case "desktop.observation" if not self.locked.is_set():
+                        if data.get("keyboard_window"):
+                            data["received"] = monotonic()
                         if data.get("window_captured") is not None:
                             data["window_age"] = env["ts"] - data["window_captured"]
                         self.observations.put_nowait(data)
@@ -163,6 +200,8 @@ class Desktop(Screen):
                             if fut and not fut.done():
                                 if ack["ok"]:
                                     self.posted_at = ack["at"]
+                                    # A pre-ACK frame can still be decoding.
+                                    self.ack_seq = self.received_seq
                                 fut.set_result(None if ack["ok"] else ack.get("error") or "command failed")
                     case "error":
                         self.stop("Client error: " + str(data.get("code", "capture")))
@@ -170,17 +209,25 @@ class Desktop(Screen):
             self.stop(f"Mac client protocol failed ({type(error).__name__})")
         finally:
             self.stop("Mac client disconnected")
+            await self._clear_display()
 
     async def _snapshot(self):
         options = {"detail_window": self.detail_window} if self.detail_window is not None else {}
+        if self.posted_at is not None:
+            options["after"] = self.posted_at
         await self._send("desktop.observe", **options)
         state = await asyncio.wait_for(self.observations.get(), 2)
         window = None
         if data := state.get("keyboard_window"):
             self.window_seq += 1
-            window = Frame.decode(self.window_seq, base64.b64decode(data, validate=True),
-                                  window_id=state["window_id"], captured=state.get("window_captured"),
-                                  encoding_s=state.get("window_age", 0), grid=state.get("window_grid"))
+            captured = state.get("window_captured")
+            if captured is not None and self.posted_at is not None and captured <= self.posted_at:
+                raise RuntimeError("Native window frame predates input")
+            window = await asyncio.to_thread(
+                Frame.decode, self.window_seq, base64.b64decode(data, validate=True),
+                previous=self.keyboard_window, window_id=state["window_id"], captured=captured,
+                received=state["received"], encoding_s=state.get("window_age", 0), grid=state.get("window_grid"))
+            window.window_source = state.get("window_source")
             if "window_capture_ms" in state:
                 window.capture_ms = round(state["window_capture_ms"], 2)
         fields = ("keyboard_target", "target_visibility", "frontmost_app", "visible_apps")
@@ -189,25 +236,29 @@ class Desktop(Screen):
 
     async def observe(self, *, after_seq: int = -1):
         start = monotonic()
-        await self.latest(after_seq=after_seq)
-        ready = monotonic()
-        self.observation_metrics = {"display_wait_ms": round((ready - start) * 1000)}
-        window, desktop = await self._snapshot()
-        sampled = monotonic()
-        self.observation_metrics["snapshot_ms"] = round((sampled - ready) * 1000)
-        # Any input can trigger a transition. Sample the same window until two
-        # successive views agree, with a hard bound for continuous animation.
-        if self.settle and self.keyboard_window and window and window.window_id == self.keyboard_window.window_id:
-            deadline = monotonic() + .65
-            while monotonic() < deadline:
-                await asyncio.sleep(.08)
-                newer, desktop = await self._snapshot()
-                stable = not newer or newer.window_id != window.window_id or not window.changed_region(newer)
-                window = newer
-                if stable:
-                    break
-        self.observation_metrics["settle_ms"] = round((monotonic() - sampled) * 1000)
-        self.settle = False
+        # The first display frame establishes the native coordinate mapping.
+        # Thereafter the two post-input barriers can complete independently.
+        async def sample_window():
+            if self.current is None:
+                await self.latest(after_seq=after_seq)
+            request = monotonic()
+            result = await self._snapshot()
+            return result, round((monotonic() - request) * 1000)
+
+        snapshot = asyncio.create_task(sample_window())
+        try:
+            await self.latest(after_seq=after_seq)
+            ready = monotonic()
+            (window, desktop), snapshot_ms = await snapshot
+        except BaseException:
+            snapshot.cancel()
+            await asyncio.gather(snapshot, return_exceptions=True)
+            raise
+        self.observation_metrics = dict(display_wait_ms=round((ready - start) * 1000),
+                                        snapshot_ms=snapshot_ms, display_dropped=self.dropped)
+        self.dropped = 0
+        if window:
+            self.observation_metrics["window_source"] = window.window_source
         self.keyboard_window = window
         return self.current, desktop
 
@@ -234,8 +285,6 @@ class Desktop(Screen):
                 cmd.verb == "press" and len(cmd.args) == 2) else 0
             error = await asyncio.wait_for(fut, 6 + duration)
             self.dispatch_metrics["ack_wait_ms"] = round((monotonic() - sent) * 1000, 2)
-            if not error:
-                self.settle = True
             return error
         finally:
             del self.pending[key]

@@ -7,6 +7,7 @@ from io import BytesIO
 import json
 from pathlib import Path
 import struct
+import threading
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
@@ -222,6 +223,62 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(current.seq, 8)
             self.assertGreaterEqual(current.age_ms, 30)
 
+    async def test_slow_decode_does_not_block_ack_and_queue_keeps_only_latest(self):
+        async with connected(execute=True) as (screen, ws, old):
+            started = asyncio.Event()
+            release = threading.Event()
+            loop = asyncio.get_running_loop()
+            decode = Frame.decode
+            decoded = []
+
+            def slow(seq, *args, **kwargs):
+                decoded.append(seq)
+                loop.call_soon_threadsafe(started.set)
+                release.wait(2)
+                return decode(seq, *args, **kwargs)
+
+            with patch.object(Frame, "decode", side_effect=slow):
+                action = asyncio.create_task(screen.act(CLICK, old))
+                cmd, = (await receive(ws, "computer.commands"))["cmds"]
+                await frame(ws, 8, "black")
+                await asyncio.wait_for(started.wait(), 1)
+                try:
+                    for seq in range(9, 15):
+                        await frame(ws, seq)
+                    await send(ws, "computer.command.results", results=[
+                        {"cmd_id": cmd["cmd_id"], "ok": True, "at": 0.20}])
+                    self.assertIsNone(await asyncio.wait_for(action, 1))
+                    self.assertEqual(screen.ack_seq, 14)
+                    self.assertEqual(screen.dropped, 5)
+                finally:
+                    release.set()
+                await screen.decoder
+                self.assertEqual(decoded, [8, 14])
+                self.assertFalse(screen.after_action(screen.current))
+            await frame(ws, 15)
+            self.assertEqual((await screen.latest(timeout=1)).seq, 15)
+
+    async def test_window_barrier_runs_while_waiting_for_the_display(self):
+        async with connected(execute=True) as (screen, ws, _):
+            screen.posted_at, screen.ack_seq = 0.2, 7
+            task = asyncio.create_task(screen.observe())
+            self.assertEqual(await receive(ws, "desktop.observe"), {"after": 0.2})
+            state = dict(window_id=55, window_captured=0.23, window_source="stream",
+                         keyboard_window=base64.b64encode(jpeg()).decode())
+            await ws.send(json.dumps(dict(type="desktop.observation", ts=.24, data=state)))
+            await frame(ws, 8, captured=.19, sent=.21)
+            await frame(ws, 9, captured=.25, sent=.26)
+            display, _ = await asyncio.wait_for(task, 1)
+            self.assertEqual(display.seq, 9)
+            self.assertEqual(screen.keyboard_window.captured, .23)
+            self.assertEqual(screen.observation_metrics["window_source"], "stream")
+            task = asyncio.create_task(screen.observe())
+            await receive(ws, "desktop.observe")
+            state["window_captured"] = .20
+            await ws.send(json.dumps(dict(type="desktop.observation", ts=.26, data=state)))
+            with self.assertRaisesRegex(RuntimeError, "predates input"):
+                await asyncio.wait_for(task, 1)
+
     async def test_only_latest_jpeg_is_paired_with_its_own_metadata(self):
         async with connected() as (screen, ws, old):
             screen.updated.clear()
@@ -347,9 +404,8 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
                 await send(ws, "computer.command.results", results=[
                     {"cmd_id": cmd["cmd_id"], "ok": True, "at": 1}])
                 await frame(ws, 9, captured=2, sent=2.1)
-                await observe(ws, **state)
-                # Two matching samples to settle, then one for completion review.
-                for _ in range(3):
+                # The next action and its independent review each read one sample.
+                for _ in range(2):
                     await observe(ws, **(state | dict(keyboard_window=base64.b64encode(jpeg("blue")).decode())))
                 self.assertEqual(await asyncio.wait_for(run, 2), "Selected")
                 detail = "Image 2: detail of keyboard window (Editor), 160x120 pixels.\n"
@@ -372,14 +428,14 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
                     self.assertGreaterEqual(action[name], 0)
                 self.assertNotIn("click 2 6 8", json.dumps(action))
 
-    async def test_keyboard_input_waits_for_a_stable_window(self):
+    async def test_keyboard_input_consumes_one_post_action_sample(self):
         screen = Desktop(execute=False)
         original = jpeg()
         update = jpeg(patch=(12, 12, 24, 24))
         screen.push(1, original)
         screen._snapshot = AsyncMock(side_effect=[
             (Frame.decode(1, image, window_id=27), None)
-            for image in (original, original, update, update)
+            for image in (original, update)
         ])
 
         async def ack(kind, cmds):
@@ -391,7 +447,7 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
         screen.push(2, original)
         await screen.observe()
         self.assertEqual(screen.keyboard_window.source, update)
-        self.assertEqual(screen._snapshot.await_count, 4)
+        self.assertEqual(screen._snapshot.await_count, 2)
 
     async def test_window_pointer_revalidates_identity_and_pixels_before_posting(self):
         async with connected(execute=True) as (screen, ws, _):

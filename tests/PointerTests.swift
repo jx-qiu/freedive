@@ -5,6 +5,36 @@ import Testing
 @testable import FreefallCore
 
 @Suite struct PointerTests {
+    @Test func windowSlotUsesFreshestPixelsAndIgnoresLateCallbacks() {
+        let frames = WindowSamples()
+        func push(_ time: Double, _ value: UInt8) {
+            frames.publish(WindowSample(jpeg: Data([value]), captured: time, source: "stream"))
+        }
+        var received = [Double]()
+        func read(_ after: Double?, _ now: Double) {
+            frames.read(after: after, now: now) { received.append($0?.captured ?? -1) }
+        }
+        push(0.98, 1)
+        push(1.0, 2)
+        push(0.99, 1)
+        read(nil, 1.01)
+        #expect(received == [1.0])
+        read(1.01, 1.02)
+        push(1.01, 3)   // exactly at the posting barrier
+        push(1.03, 2)   // the app hasn't repainted yet
+        #expect(received == [1.0])
+        push(1.04, 3)
+        #expect(received == [1.0, 1.04])
+        read(1.05, 1.06)
+        push(1.12, 3)   // a real unchanged frame after the grace period
+        #expect(received.last == 1.12)
+        read(nil, 2.0)  // an old sample cannot satisfy a revalidation
+        frames.expire()
+        frames.expire()
+        push(2.02, 4)
+        #expect(received == [1.0, 1.04, 1.12, -1])
+    }
+
     @Test func applicationNamesNeverResolveToFolderAliases() {
         let executor = FreefallClient.Executor(mode: .dryRun, poster: RecordingPoster())
         for name in ["Home", "Music"] {

@@ -48,13 +48,20 @@ class Frame:
     window_id: int | None = None
     detail: Image.Image | None = field(default=None, repr=False)
     capture_ms: float | None = None
+    window_source: str | None = None
     encoding_ms: float = 0
     # Keep only the normal view and the most recent inspection for this image.
     views: dict[str, tuple[tuple[int, ...], bytes]] = field(default_factory=dict, repr=False)
 
     @classmethod
-    def decode(cls, seq, jpeg, *, window_id=None, captured=None, encoding_s=0, grid=None):
-        received = monotonic() - encoding_s
+    def decode(cls, seq, jpeg, *, window_id=None, captured=None, encoding_s=0, grid=None,
+               previous=None, received=None):
+        local_time = (monotonic() if received is None else received) - encoding_s
+        # Idle samples advance the barrier without repeating image processing.
+        if (previous and previous.window_id == window_id and previous.source == jpeg
+                and (not grid or tuple(grid) == previous.pixels.size) and previous.detail is None):
+            return replace(previous, seq=seq, captured=captured, local_time=local_time,
+                           encoding_ms=round(encoding_s * 1000, 2), capture_ms=None, window_source=None)
         with Image.open(BytesIO(jpeg)) as image:
             if image.format != "JPEG" or image.width * image.height > 16_000_000:
                 raise ValueError("Bad source frame")
@@ -68,7 +75,7 @@ class Frame:
             rgb = rgb.resize(tuple(grid), Image.Resampling.LANCZOS)
             jpeg = _jpeg(rgb)
         thumb = rgb.resize((128, 80), Image.Resampling.BILINEAR).convert("L")
-        return cls(seq, rgb, thumb, captured, received, jpeg, window_id, detail,
+        return cls(seq, rgb, thumb, captured, local_time, jpeg, window_id, detail,
                    encoding_ms=round(encoding_s * 1000, 2))
 
     @property
@@ -130,13 +137,7 @@ class Screen:
     def push(self, seq: int, jpeg: bytes, *, captured: float | None = None, encoding_s: float = 0):
         if self.current and seq <= self.current.seq:
             return
-        if self.current and jpeg == self.current.source:
-            # An identical heartbeat still satisfies a post-action capture barrier.
-            self.current = replace(self.current, seq=seq, captured=captured, local_time=monotonic() - encoding_s,
-                                   encoding_ms=round(encoding_s * 1000, 2))
-            self.updated.set()
-            return
-        self.current = Frame.decode(seq, jpeg, captured=captured, encoding_s=encoding_s)
+        self.current = Frame.decode(seq, jpeg, previous=self.current, captured=captured, encoding_s=encoding_s)
         self.updated.set()
 
     async def act(self, command, observed: Frame):
@@ -150,7 +151,7 @@ class Screen:
             return "Stale target. Observe again."
         error = await self.dispatch(command, latest)
         if not error:
-            self.ack_seq = self.current.seq
+            self.ack_seq = max(self.ack_seq, self.current.seq)
         return error
 
     def after_action(self, frame: Frame) -> bool:

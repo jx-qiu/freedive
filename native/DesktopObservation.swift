@@ -36,6 +36,7 @@ struct WindowTarget {
 
 struct ObservationRequest: Decodable {
     let detail_window: CGWindowID?
+    let after: Double?
 }
 
 /// The agent routes keys independently of the user's frontmost app.
@@ -48,6 +49,7 @@ struct DesktopObservation: Encodable {
     var keyboard_window: Data?
     var window_captured: Double?
     var window_capture_ms: Double?
+    var window_source: String?
     var window_grid: [Int]?
     var window_id: CGWindowID?
 
@@ -55,8 +57,9 @@ struct DesktopObservation: Encodable {
         CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]
     }
 
+    @MainActor
     static func read(display: DisplayGeometry, keyboardPID: pid_t?, focus: CGRect?,
-                     clock: SessionClock, detail: CGWindowID?) async -> (Self, WindowTarget?) {
+                     clock: SessionClock, capture: WindowCapture, request: ObservationRequest?) async -> (Self, WindowTarget?) {
         let target = keyboardPID.flatMap { NSRunningApplication(processIdentifier: $0) }
         let windows = Self.windows()
         var state = Self(display: CGRect(x: display.x, y: display.y, width: display.widthPt, height: display.heightPt),
@@ -65,12 +68,17 @@ struct DesktopObservation: Encodable {
                              guard !app.isTerminated, let name = app.localizedName ?? app.bundleIdentifier else { return nil }
                              return (app.processIdentifier, name, app.isHidden)
                          }, focus: focus)
-        if let pid = keyboardPID, state.keyboard_target != nil, state.target_visibility != "hidden",
-           let id = windowID(windows ?? [], pid: pid, focus: focus),
-           let (jpeg, target, captured, duration) = try? await snapshot(pid: pid, id: id, clock: clock, detail: id == detail) {
-            state.keyboard_window = jpeg
-            state.window_captured = captured
-            state.window_capture_ms = duration
+        let start = clock.now()
+        guard let pid = keyboardPID, state.keyboard_target != nil, state.target_visibility != "hidden",
+              let windows, let id = windowID(windows, pid: pid, focus: focus) else {
+            capture.stop()
+            return (state, nil)
+        }
+        if let (sample, target) = await capture.read(pid: pid, id: id, windows: windows, clock: clock, request: request) {
+            state.keyboard_window = sample.jpeg
+            state.window_captured = sample.captured
+            state.window_capture_ms = clock.ms(since: start)
+            state.window_source = sample.source
             state.window_grid = [target.mapping.shotW, target.mapping.shotH]
             state.window_id = id
             return (state, target)
@@ -96,30 +104,6 @@ struct DesktopObservation: Encodable {
             return id
         }
         return nil
-    }
-
-    private static func snapshot(pid: pid_t, id: CGWindowID, clock: SessionClock,
-                                 detail: Bool) async throws -> (Data, WindowTarget, Double, Double)? {
-        let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
-        guard let window = content.windows.first(where: {
-            $0.windowID == id && $0.owningApplication?.processID == pid
-        }), !window.frame.isEmpty else { return nil }
-        let filter = SCContentFilter(desktopIndependentWindow: window)
-        let cfg = SCStreamConfiguration()
-        let (width, height) = Mapping.frameSize(widthPt: window.frame.width, heightPt: window.frame.height,
-                                                scale: Double(filter.pointPixelScale), maxEdge: 1280)
-        // Both resolutions use the same input grid.
-        (cfg.width, cfg.height) = detail ? Mapping.frameSize(widthPt: window.frame.width,
-            heightPt: window.frame.height, scale: Double(filter.pointPixelScale), maxEdge: 2560) : (width, height)
-        cfg.showsCursor = false
-        cfg.ignoreShadowsSingleWindow = true
-        let start = clock.now()
-        let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
-        let captured = clock.now()
-        guard let jpeg = NSBitmapImageRep(cgImage: image).representation(using: .jpeg, properties: [.compressionFactor: 0.9])
-        else { return nil }
-        return (jpeg, WindowTarget(pid: pid, id: id, bounds: window.frame, width: width, height: height),
-                captured, (captured - start) * 1000)
     }
 
     init(display: CGRect, windows: [[String: Any]]?, frontmost: String?,

@@ -195,7 +195,7 @@ class Agent:
             self.previous_view = None
         elif prior_window.changed(window):
             self.previous_view = prior_window
-        view, second = action_views(frame, window, desktop)
+        view, second = await asyncio.to_thread(action_views, frame, window, desktop)
         inspection = self.crop
         self.crop = None
         if inspection:
@@ -205,7 +205,7 @@ class Agent:
                 inspection = None
                 self._replan("Inspection reset after image changed")
             else:
-                detail = View(source, 2048, box)
+                detail = await asyncio.to_thread(View, source, 2048, box)
                 if source is frame and not detail.is_crop:
                     view = detail
                 else:
@@ -215,7 +215,7 @@ class Agent:
         if window:
             window.detail = None  # The rendered crop has all the samples we need.
         width, height = view.size
-        context, extra, images = observation(view, second, desktop, prior_window)
+        context, extra, images = await asyncio.to_thread(observation, view, second, desktop, prior_window)
         live_images = images
         recalled, self.recalled = self.recalled, None
         past = self.keyframes.describe()
