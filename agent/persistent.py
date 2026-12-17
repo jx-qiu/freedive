@@ -231,23 +231,51 @@ class ActionSession:
         self.cursor = 0
         self.rollover = None
         self.interrupted = False
+        self.new_goal = False
 
-    async def resume(self):
-        self.interrupted = True
+    async def instruct(self, text):
+        # A checkpoint is tied to the goal it summarized. Commit finished work
+        # or let the next boundary summarize the new goal with the same history.
+        if self.rollover and self.rollover.done():
+            await self.boundary([])
+        else:
+            await self._cancel_rollover()
+        self.memory.instruct(text)
+        self.new_goal = True
+
+    async def resume(self, *, interrupted=True):
+        self.interrupted = interrupted
         return await self.window.resume()
 
     def stream(self, system, prompt, images, identities):
-        prefix = (self.memory.since(self.cursor, interrupted=self.interrupted)
-                  if self.window.used else self.memory.context())
-        self.interrupted = False
+        if self.window.used:
+            prefix = self.memory.since(self.cursor, interrupted=self.interrupted)
+            if self.new_goal:
+                prefix += f"Goal: {self.memory.goal}\n"
+        else:
+            prefix = self.memory.context()
+        self.interrupted = self.new_goal = False
         # Commands can be dispatched before the model finishes generating.
         self.cursor = self.memory.cursor()
         return self.window.stream(system, prompt, images, prefix=prefix, identities=identities)
 
-    async def aclose(self):
+    async def complete(self, *args, **kwargs):
+        """Reserve a separate slot for a plan or review when possible."""
+        if self.window.used:
+            if self.window.slots < 2:
+                await self.window.aclose()
+            elif self.window.slots == 2 and self.rollover:
+                await asyncio.shield(self.rollover)
+        return await self.model.complete(*args, **kwargs)
+
+    async def _cancel_rollover(self):
         if self.rollover:
             self.rollover.cancel()
             await asyncio.gather(self.rollover, return_exceptions=True)
+            self.rollover = None
+
+    async def aclose(self):
+        await self._cancel_rollover()
         await self.window.aclose()
 
     async def _checkpoint(self, summaries):

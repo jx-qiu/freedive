@@ -1,6 +1,7 @@
 """Operate all Mac displays with one or more text instructions."""
 import argparse
 import asyncio
+from contextlib import closing
 import math
 import os
 import secrets
@@ -64,122 +65,79 @@ async def read_line(reader):
 
 
 async def session(args, model, state, reader=None, log=print, *, panel=None):
-    """One desktop and inference session per instruction, including its pauses."""
-    task_id = args.task_id or secrets.token_hex(6)
+    """Own one desktop, memory, action stream and trace for the entire process."""
+    session_id = secrets.token_hex(8)
+    task_id = args.task_id or session_id
     log(f"Session {task_id!r}")
+    interactive = bool(reader or panel)
     if reader:
         log("Enter instructions at any time. /stop pauses, /resume continues, /quit exits.")
-    initial = args.task
-    memory = None
-    interactive = bool(reader or panel)
-    pending = asyncio.create_task(read_line(reader)) if reader else None
-    disconnected = asyncio.create_task(panel.wait()) if panel else None
     if panel:
         message = (f"All active displays will be sent to {model.url.hostname} · {args.model}\n"
                    "Screenshots and model conversations are saved locally.\n"
                    "Move the mouse or press a key to pause.")
 
-    async def terminal_line():
-        nonlocal pending
-        text = await asyncio.shield(pending)
-        pending = asyncio.create_task(read_line(reader)) if text != "/quit" else None
-        return text
+    text = args.task
+    while not text or text in ("/stop", "/resume"):
+        if text:
+            message = "No active instruction. Enter a new instruction."
+            log(message)
+        if panel:
+            text = await instruction(panel, task_id, message, initial=True, can_resume=False)
+        elif reader:
+            log("Ready for an instruction")
+            text = await read_line(reader)
+        else:
+            return 2
+    if text == "/quit":
+        return
 
-    async def controls(screen):
-        """Resume in place. Only a new instruction or quit ends the current run."""
+    async def controls():
         while True:
             if panel:
                 await screen.manual_pause.wait()
-                text = await instruction(panel, task_id, f"Paused · {screen.pause_reason}",
-                                         initial=False, can_resume=True)
+                reason = screen.pause_reason if agent.idle else f"Paused · {screen.pause_reason}"
+                text = await instruction(panel, task_id, reason, initial=False, can_resume=not agent.idle)
             else:
-                text = await terminal_line()
+                text = await read_line(reader)
+            if text == "/quit":
+                return
             if text == "/stop":
                 if not screen.manual_pause.is_set():
                     await screen.pause("User requested a pause.")
             elif text == "/resume":
-                if screen.manual_pause.is_set():
+                if screen.manual_pause.is_set() and not agent.idle:
                     screen.allow_resume()
             else:
-                return text
+                await agent.send(text)
 
-    async def run_instruction(screen):
-        nonlocal initial
-        model.trace = RunTrace(state, screen.session, task_id)
-        agent = Agent(screen, model, memory, max_turns=args.turns, plan=args.plan, log=log)
-        try:
-            if not interactive:
-                result = await agent.run(timeout=args.timeout)
-                if args.execute:
+    with closing(Memory(state / "tasks.sqlite", task_id, text, budget=args.budget)) as memory:
+        async with Desktop(execute=args.execute) as screen:
+            model.trace = RunTrace(state, session_id, task_id)
+            agent = Agent(screen, model, memory, max_turns=args.turns, plan=args.plan, log=log)
+            tasks = []
+            try:
+                if not interactive:
+                    result = await agent.run(timeout=args.timeout)
                     paused = isinstance(result, Assistance)
-                    await screen.report(result.message if paused else result, paused=paused)
-                return result
+                    message = result.message if paused else result
+                    if args.execute:
+                        await screen.report(message, paused=paused)
+                    log(f"Paused · {message}" if paused else f"Finished · {message}")
+                    return 2 if paused else None
 
-            work = asyncio.create_task(agent.run(timeout=args.timeout, interactive=True))
-            control = asyncio.create_task(controls(screen))
-            try:
-                waiting = (work, control, disconnected) if disconnected else (work, control)
-                await asyncio.wait(waiting, return_when=asyncio.FIRST_COMPLETED)
-                if disconnected and disconnected.done():
-                    initial = "/quit"
-                    return
-                if control.done():
-                    initial = control.result()
-                    if not work.done():
-                        memory.record("interrupted", "New input. Recheck the screen before continuing.")
-                        return
-                return work.result()
+                tasks = [asyncio.create_task(agent.run(timeout=args.timeout, interactive=True)),
+                         asyncio.create_task(controls())]
+                if panel:
+                    tasks.append(asyncio.create_task(panel.wait()))
+                done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                for task in done:
+                    task.result()
             finally:
-                work.cancel()
-                control.cancel()
-                await asyncio.gather(work, control, return_exceptions=True)
-        finally:
-            model.trace.flush_metrics(agent.metrics)
-
-    try:
-        while initial or interactive:
-            if initial:
-                text, initial = initial, None
-            elif panel:
-                if disconnected.done():
-                    return
-                text = await instruction(panel, task_id, message, initial=memory is None, can_resume=False)
-            else:
-                log("Ready for an instruction")
-                text = await terminal_line()
-            if text == "/quit":
-                return
-            if text in ("/stop", "/resume"):
-                message = "No active instruction. Enter a new instruction."
-                log(message)
-                if not interactive:
-                    return 2
-                continue
-            if memory:
-                memory.instruct(text)
-            else:
-                memory = Memory(state / "tasks.sqlite", task_id, text, budget=args.budget)
-            try:
-                async with Desktop(execute=args.execute) as screen:
-                    result = await run_instruction(screen)
-                if result is None:
-                    continue
-                if isinstance(result, Assistance):
-                    log(f"Paused · {result.message}")
-                    return 2
-                message = f"Finished · {result}"
-            except (RuntimeError, TimeoutError) as error:
-                if not interactive:
-                    raise
-                message = f"Stopped · {str(error) or 'Timed out'}"
-            log(message)
-    finally:
-        if memory:
-            memory.close()
-        for task in (pending, disconnected):
-            if task:
-                task.cancel()
-                await asyncio.gather(task, return_exceptions=True)
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                model.trace.flush_metrics(agent.metrics)
 
 
 async def main(args):

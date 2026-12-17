@@ -91,7 +91,10 @@ class Agent:
         self.memory = memory
         self.session = ActionSession(model, memory, SUMMARY)
         self.max_turns = max_turns
-        self.first_turn = first_turn
+        self.next_turn = first_turn
+        self.instruction_start = 1
+        self.idle = False
+        self.instructions = []
         self.plan = plan
         self.log = log
         self.crop = None
@@ -102,8 +105,15 @@ class Agent:
         self.queued_cursor = None
         self.last_input = None
 
+    async def send(self, text):
+        """Stop dispatch first. The loop consumes new instructions between turns."""
+        if not self.screen.manual_pause.is_set():
+            await self.screen.pause("New instruction.")
+        self.instructions.append(text)
+        self.screen.allow_resume()
+
     async def run(self, *, timeout=None, interactive=False) -> str | Assistance:
-        """Keep the action session alive until the instruction ends."""
+        """Keep one desktop and action session until quit or a one-shot result."""
         plan = asyncio.create_task(self._operate(timeout, interactive))
         stop = asyncio.create_task(self.screen.stopped.wait())
         try:
@@ -129,17 +139,26 @@ class Agent:
                 reason = self.screen.pause_reason
                 if self.screen.manual_pause.is_set() and not interactive:
                     return Assistance(reason)
-                self.log(f"Paused · {reason}")
+                self.log(reason if self.idle else f"Paused · {reason}")
                 self.crop = self.recalled = self.queued_cursor = None
                 if self.model.trace:
                     self.model.trace.flush_metrics(self.metrics)
                 await self.screen.resume()
-                self.memory.record("interrupted", f"{reason} Resumed. The last response may contain unsent "
-                                   "commands. Sent inputs may have been interrupted. Check the current screen.")
+                if not self.idle:
+                    self.memory.record("interrupted", f"{reason} Resumed. The last response may contain unsent "
+                                       "commands. Sent inputs may have been interrupted. Check the current screen.")
+                if self.instructions:
+                    instructions, self.instructions = self.instructions, []
+                    for text in instructions:
+                        await self.session.instruct(text)
+                    self.instruction_start = self.next_turn
+                    self.guidance = ""
+                    remaining = timeout
                 self.log("Resuming · checking the desktop again")
 
             start = monotonic()
-            work = asyncio.create_task(self._plan(resuming))
+            work = asyncio.create_task(self._plan(resuming, interrupted=not self.idle))
+            self.idle = False
             pause = asyncio.create_task(self.screen.paused.wait())
             try:
                 done, _ = await asyncio.wait((work, pause), timeout=remaining, return_when=asyncio.FIRST_COMPLETED)
@@ -147,20 +166,28 @@ class Agent:
                     remaining -= monotonic() - start
                     if not done or remaining <= 0:
                         raise TimeoutError(f"Instruction time limit reached ({timeout:g} active seconds)")
-                if not self.screen.paused.is_set() and work in done:
-                    result = work.result()
-                    if not interactive or not isinstance(result, Assistance):
-                        return result
-                    await self.screen.pause(result.message)
+                if self.screen.paused.is_set():
+                    continue
+                result = work.result()
+                if not interactive:
+                    return result
+                self.idle = not isinstance(result, Assistance)
+                message = f"Finished · {result}" if self.idle else result.message
+            except (RuntimeError, TimeoutError) as error:
+                if not interactive or self.screen.stopped.is_set():
+                    raise
+                self.idle = True
+                message = f"Stopped · {str(error) or 'Timed out'}"
             finally:
                 work.cancel()
                 pause.cancel()
                 await asyncio.gather(work, pause, return_exceptions=True)
+            await self.screen.pause(message)
 
-    async def _plan(self, resuming):
-        if resuming and not await self.session.resume():
+    async def _plan(self, resuming, *, interrupted):
+        if resuming and not await self.session.resume(interrupted=interrupted):
             self.log("Inference window unavailable · rebuilding from task memory")
-        for turn in range(self.first_turn + len(self.metrics), self.max_turns + 1):
+        for turn in range(self.next_turn, self.instruction_start + self.max_turns):
             if self.screen.paused.is_set():
                 return
             try:
@@ -186,6 +213,7 @@ class Agent:
             entry.update(status=status, elapsed_ms=round((monotonic() - start) * 1000),
                          usage=source.usage, **source.diagnostics)
             self.metrics.append(entry)
+            self.next_turn = entry["turn"] + 1
 
         try:
             yield start, entry
@@ -193,8 +221,7 @@ class Agent:
             record("rotate")
             raise
         except asyncio.CancelledError:
-            if entry["actions"] or self.screen.paused.is_set():
-                record("interrupted")
+            record("interrupted")
             raise
         except Exception as error:
             # Exception messages may include user or model text.
@@ -213,9 +240,9 @@ class Agent:
         if await self.session.boundary(summaries):
             self.log(f"  Compacted history into window {self.memory.window_index}")
 
-        if turn == 1 and self.plan and not self.guidance and not self.session.window.used:
+        if self.plan and turn == self.instruction_start and not self.guidance:
             self.log("Planning")
-            plan = await self.model.complete(PLAN, self.memory.context(), metrics=planning)
+            plan = await self.session.complete(PLAN, self.memory.context(), metrics=planning)
             if plan:
                 self.guidance = f"Proposed steps (adapt to observations):\n{plan[:2048]}\n"
 
@@ -288,8 +315,6 @@ class Agent:
                 if pending:
                     return None
                 self.log("Checking completion")
-                # Independent review needs its own context and may need our slot.
-                await self.session.window.aclose()
                 latest, desktop = await self.screen.observe()
                 if len(latest) != len(frames) or any(not a.same_grid(b) for a, b in zip(frames, latest)):
                     self._feedback("Display configuration changed during final check")
@@ -304,8 +329,8 @@ class Agent:
                 # Neither the plan nor the previous review is evidence.
                 evidence = f"{context}{extra}Proposed completion: {result}"
                 metric["review"] = []
-                review = await self.model.complete(REVIEW, evidence, images, prefix=self.memory.context() + "\n",
-                                                   metrics=metric["review"])
+                review = await self.session.complete(REVIEW, evidence, images, prefix=self.memory.context() + "\n",
+                                                     metrics=metric["review"])
                 findings, _, verdict = review.rpartition("\n")
                 if not findings or verdict.strip() != "OK":
                     self.log("  Checking the outstanding requirements again")

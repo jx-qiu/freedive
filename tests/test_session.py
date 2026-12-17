@@ -22,9 +22,8 @@ from tests.test_loop import Model, jpeg
 class VirtualDesktop(Screen):
     dry_run = False
 
-    def __init__(self, number):
+    def __init__(self):
         super().__init__()
-        self.session = str(number)
         self.actions = []
         self.reports = []
         self.closed = asyncio.Event()
@@ -73,7 +72,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
 
     def desktop(self, execute):
         self.assertTrue(execute)
-        self.desktops.append(VirtualDesktop(len(self.desktops)))
+        self.desktops.append(VirtualDesktop())
         return self.desktops[-1]
 
     async def stream(self, system, prompt, images=(), **kwargs):
@@ -133,8 +132,17 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         _, tokens, closed = await self.request()
         tokens.put_nowait("type draft\npress ent")
         screen = self.desktops[0]
-        await asyncio.wait_for(screen.closed.wait(), 2)
+        await asyncio.wait_for(screen.waiting_for_resume.wait(), 2)
+        self.assertFalse(screen.closed.is_set())
         self.assertTrue(closed.is_set())
+        self.assertEqual(screen.actions, ["type draft"])
+        self.enter("Check what was entered")
+        prompt, tokens, _ = await self.request()
+        self.assertIn("Goal: Check what was entered", prompt)
+        self.assertIn("type draft", prompt)
+        tokens.put_nowait("done Checked")
+        tokens.put_nowait(None)
+        await asyncio.wait_for(screen.waiting_for_resume.wait(), 2)
         self.assertEqual(screen.actions, ["type draft"])
         self.enter("/quit")
         await asyncio.wait_for(self.task, 2)
@@ -142,6 +150,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         while not self.logs.empty():
             logs.append(self.logs.get_nowait())
         self.assertIn("Stopped · Instruction time limit reached (0.3 active seconds)", logs)
+        self.assertIn("Finished · Checked", logs)
         self.assertEqual(len(self.desktops), 1)
 
     async def test_lock_suspends_deadline_and_resumes_from_fresh_pixels_and_receipts(self):
@@ -175,7 +184,8 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("unfinished", prompt)
         tokens.put_nowait("done Verified")
         tokens.put_nowait(None)
-        await asyncio.wait_for(screen.closed.wait(), 2)
+        await asyncio.wait_for(screen.waiting_for_resume.wait(), 2)
+        self.assertFalse(screen.closed.is_set())
         self.assertEqual(screen.actions, ["click 1 20 30", "hold space 500"])
         self.enter("/quit")
         await asyncio.wait_for(self.task, 2)
@@ -200,34 +210,33 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("type draft", prompt)
         self.assertEqual(screen.actions, ["type draft"])
         tokens.put_nowait(None)
-        await asyncio.wait_for(screen.closed.wait(), 2)
+        await asyncio.wait_for(screen.waiting_for_resume.wait(), 2)
+        self.assertFalse(screen.closed.is_set())
         self.enter("/quit")
         await asyncio.wait_for(self.task, 2)
         metrics = (self.state / "metrics.jsonl").read_text().splitlines()
         self.assertEqual([json.loads(line)["turn"] for line in metrics], [1, 2])
 
-    async def test_terminal_input_cancels_a_pending_unlock(self):
-        async def paused(goal):
-            self.enter(goal)
-            prompt, _, _ = await self.request()
-            self.assertIn(f"Goal: {goal}", prompt)
-            return await self.lock_desktop()
-
+    async def test_new_instruction_while_locked_still_waits_for_unlock_and_manual_resume(self):
+        self.args.task = "Check a window"
         await self.start()
-        first = await paused("Check a window")
-        second = await paused("Check another window")
-        self.assertTrue(first.closed.is_set())
+        await self.request()
+        screen = await self.lock_desktop()
+        self.enter("Check another window")
         self.enter("/stop")
-        await asyncio.wait_for(second.manual_pause.wait(), 2)
-        second.unlock()
+        await asyncio.wait_for(screen.manual_pause.wait(), 2)
+        screen.unlock()
         await asyncio.sleep(0)
-        self.assertFalse(second.closed.is_set())
-        self.assertTrue(second.paused.is_set())
-        await paused("Read the title")
+        self.assertTrue(screen.paused.is_set())
+        self.assertTrue(self.pending.empty())
+        self.enter("/resume")
+        prompt, _, _ = await self.request()
+        self.assertIn("Goal: Check another window", prompt)
+        self.assertEqual(self.desktops, [screen])
         self.enter("/quit")
         await asyncio.wait_for(self.task, 2)
-        self.assertEqual(len(self.desktops), 3)
-        self.assertTrue(all(d.closed.is_set() and not d.actions for d in self.desktops))
+        self.assertTrue(screen.closed.is_set())
+        self.assertFalse(screen.actions)
 
     async def test_steer_mid_generation_then_follow_up_after_completion(self):
         await self.start()
@@ -240,8 +249,9 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.enter("改用 TextEdit。")
         second, tokens, _ = await self.request()
         self.assertTrue(closed.is_set())
-        self.assertTrue(self.desktops[0].closed.is_set())
-        self.assertEqual(self.desktops[0].actions, [])
+        screen = self.desktops[0]
+        self.assertFalse(screen.closed.is_set())
+        self.assertEqual(screen.actions, [])
         self.assertTrue(second.startswith("Goal: 改用 TextEdit。"))
         self.assertIn("previous request: Open Safari", second)
         self.assertIn("remember this", second)
@@ -249,20 +259,22 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         tokens.put_nowait(None)
         third, tokens, _ = await self.request()
         self.assertIn("open TextEdit", third)
-        self.assertEqual(self.desktops[1].actions, ["open TextEdit", "press enter"])
+        self.assertEqual(screen.actions, ["open TextEdit", "press enter"])
         tokens.put_nowait("done TextEdit ready")
         tokens.put_nowait(None)
-        await asyncio.wait_for(self.desktops[1].closed.wait(), 2)
+        await asyncio.wait_for(screen.waiting_for_resume.wait(), 2)
+        self.assertFalse(screen.closed.is_set())
         self.enter("Now switch back")
         fourth, _, _ = await self.request()
         self.assertIn("reported: TextEdit ready", fourth)
         self.enter("/quit")
         await asyncio.wait_for(self.task, 2)
-        self.assertTrue(all(d.closed.is_set() for d in self.desktops))
+        self.assertEqual(self.desktops, [screen])
+        self.assertTrue(screen.closed.is_set())
         with closing(Memory(self.state / "tasks.sqlite", "job", "Now switch back")) as m:
             self.assertIn("previous request: 改用 TextEdit。", m.history(10))
         metrics = (self.state / "metrics.jsonl").read_text().splitlines()
-        self.assertEqual([json.loads(line)["turn"] for line in metrics], [1, 2])
+        self.assertEqual([json.loads(line)["turn"] for line in metrics], [1, 2, 3, 4])
         self.assertEqual({json.loads(line)["reasoning_effort"] for line in metrics}, {"none"})
 
     async def test_terminal_paste_is_one_instruction_after_return(self):
@@ -308,7 +320,8 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("blocked: The document is locked.", prompt)
         tokens.put_nowait("done The title is Résumé.")
         tokens.put_nowait(None)
-        await asyncio.wait_for(screen.closed.wait(), 2)
+        await asyncio.wait_for(screen.waiting_for_resume.wait(), 2)
+        self.assertFalse(screen.closed.is_set())
         self.assertEqual(self.desktops, [screen])
         self.assertFalse(screen.reports)
         self.enter("/quit")
@@ -323,7 +336,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("document is locked", raw)
         self.assertEqual([json.loads(line)["status"] for line in raw.splitlines()], ["paused", "ok"])
         self.assertEqual([json.loads(line)["turn"] for line in raw.splitlines()], [1, 2])
-        self.assertEqual({json.loads(line)["session"] for line in raw.splitlines()}, {screen.session})
+        self.assertEqual({json.loads(line)["session"] for line in raw.splitlines()}, {self.model.trace.session})
 
     async def test_noninteractive_assistance_returns_a_distinct_exit_status(self):
         self.args.task = "Check the document"
@@ -410,12 +423,85 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(base64.b64decode(update["images"][0]), jpeg("blue"))
             self.assertIn("interrupted:", update["prefix"])
         logs = [json.loads(line) for line in (self.state / "metrics.jsonl").read_text().splitlines()]
-        self.assertEqual([row["turn"] for row in logs], [1, 2, 3])
-        self.assertEqual([row["status"] for row in logs], ["interrupted", "paused", "ok"])
-        self.assertEqual({row["session"] for row in logs}, {screen.session})
+        self.assertEqual([row["turn"] for row in logs], [1, 2, 3, 4])
+        self.assertEqual([row["status"] for row in logs], ["interrupted", "paused", "ok", "interrupted"])
+        self.assertEqual({row["session"] for row in logs}, {self.model.trace.session})
         paths = [self.state / row["trace"] for row in logs]
         self.assertEqual([json.loads(p.read_text())["previous"] for p in paths],
-                         [None, paths[0].name, paths[1].name])
+                         [None, paths[0].name, paths[1].name, paths[2].name])
+
+    async def test_steering_and_follow_up_keep_one_action_stream_across_review(self):
+        self.args.task = "Check the title"
+        self.args.task_id = None
+        self.args.turns = 1
+        actions, reviews = [], []
+        release = asyncio.Event()
+        first_input = asyncio.Event()
+
+        async def handler(ws):
+            await ws.send(json.dumps(dict(type="ready", version=1, limit=10000, slots=2)))
+            async for packet in ws:
+                request = json.loads(packet)
+                if request["system"] == REVIEW:
+                    reviews.append((ws, request))
+                    text = "The evidence is visible.\nOK"
+                else:
+                    actions.append((ws, request))
+                    if len(actions) == 1:
+                        await ws.send(json.dumps(dict(type="delta", text="press a\npress ")))
+                        first_input.set()
+                        await release.wait()
+                        text = "b"
+                    else:
+                        text = "done Verified"
+                await ws.send(json.dumps(dict(type="delta", text=text)))
+                await ws.send(json.dumps(dict(type="end", input_tokens=10, output_tokens=3,
+                                              context_tokens=13 * len(actions), render_ms=0)))
+
+        server = await self.enterAsyncContext(serve(handler, "127.0.0.1", 0))
+        self.model = cli.SessionModel(f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/v1", "test")
+        await self.start()
+        async with asyncio.timeout(4):
+            await first_input.wait()
+            screen = self.desktops[0]
+            while not screen.actions:
+                await asyncio.sleep(.001)
+            self.enter("Check the date instead")
+            while not (self.state / "metrics.jsonl").exists():
+                await asyncio.sleep(.001)
+            release.set()
+            for index in range(2):
+                while (await self.logs.get()) != "Finished · Verified":
+                    pass
+                self.assertFalse(screen.closed.is_set())
+                if index == 0:
+                    self.enter("/resume")  # Finished work cannot resume without a prompt.
+                    self.enter("Check the date instead")  # Repeating the same goal still sends it.
+            self.enter("/quit")
+            await self.task
+
+        self.assertEqual(self.desktops, [screen])
+        self.assertEqual(screen.actions, ["press a"])
+        self.assertEqual(len(actions), 3)
+        self.assertEqual(len({ws for ws, _ in actions}), 1)
+        self.assertEqual(len({ws for ws, _ in reviews}), 2)
+        for _, request in actions[1:]:
+            self.assertIsNone(request["system"])
+            self.assertEqual(request["prefix"].count("Goal: Check the date instead"), 1)
+            self.assertEqual(base64.b64decode(request["images"][0]), jpeg("blue"))
+        self.assertIn("interrupted:", actions[1][1]["prefix"])
+        self.assertNotIn("interrupted:", actions[2][1]["prefix"])
+        for _, request in reviews:
+            self.assertIn("Goal: Check the date instead", request["prefix"])
+        metrics = [json.loads(row) for row in (self.state / "metrics.jsonl").read_text().splitlines()]
+        self.assertEqual([row["turn"] for row in metrics], [1, 2, 3])
+        folder, = (self.state / "runs").iterdir()
+        self.assertEqual({row["session"] for row in metrics}, {folder.name})
+        self.assertEqual({row["task"] for row in metrics}, {folder.name})
+        files = sorted(folder.glob("*.json"))
+        records = [json.loads(file.read_text()) for file in files]
+        self.assertEqual([row["kind"] for row in records], ["action", "action", "review", "action", "review"])
+        self.assertEqual([row["previous"] for row in records], [None, files[0].name, None, files[1].name, None])
 
     async def test_failed_turn_diagnostics_are_persisted_without_response_content(self):
         self.enterContext(patch.object(cli, "ROOT", self.state))
@@ -512,7 +598,9 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
 
         runner = asyncio.create_task(cli.main(self.args))
         try:
-            self.assertTrue((await receive())["initial"])
+            initial = await receive()
+            self.assertTrue(initial["initial"])
+            self.assertFalse(initial["canResume"])
             self.assertEqual(launch.call_args.args[1], "--controller")
             os.write(master, b"Unintended keyboard input\n")
             goal = "Read the title\n/stop\nCheck the date"
@@ -538,7 +626,16 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             result = await receive()
             self.assertIn("Finished · A test", result["message"])
             self.assertFalse(result["canResume"])
-            self.assertFalse(self.desktops[-1].reports)
+            self.assertEqual(result["session"], initial["session"])
+            self.assertFalse(screen.reports)
+            self.assertFalse(screen.closed.is_set())
+            output.feed_data(b'"Check one more thing"\n')
+            prompt, _, _ = await self.request()
+            self.assertIn("Goal: Check one more thing", prompt)
+            self.assertIn("reported: A test", prompt)
+            self.assertEqual(self.desktops, [screen])
+            screen.suspend("Physical input detected")
+            self.assertTrue((await receive())["canResume"])
             output.feed_data(b'"/quit"\n')
             await asyncio.wait_for(runner, 2)
             self.assertTrue(closed.is_set())

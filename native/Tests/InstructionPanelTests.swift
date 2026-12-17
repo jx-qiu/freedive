@@ -27,6 +27,7 @@ struct InstructionPanelTests {
         #expect(editor.readSelection(from: board))
         #expect(replies.isEmpty)
         #expect(editor.string == command + "\n")
+        #expect(panel.actionButton.isEnabled)
         editor.insertNewline(nil)
         #expect(replies == [command])
         #expect(panel.orders == ["initial", "hidden"])
@@ -44,15 +45,15 @@ struct InstructionPanelTests {
         #expect(panel.orders == ["initial"])
         #expect(panel.field.frame.width > 350)
         #expect(panel.message.enclosingScrollView!.frame.height > 10)
-        #expect(!panel.resumeButton.isEnabled)
-        panel.resume()
+        #expect(panel.actionButton.title == "Send")
+        #expect(!panel.actionButton.isEnabled)
         panel.field.stringValue = "   "
-        panel.run()
+        panel.sendInstruction()
         #expect(replies.isEmpty)
 
         panel.field.stringValue = "  打开 \"File\"  "
-        panel.run()
-        panel.run()
+        panel.sendInstruction()
+        panel.sendInstruction()
         #expect(panel.orders == ["initial", "hidden"])
         #expect(panel.field.stringValue.isEmpty)
         #expect(replies == ["打开 \"File\""])
@@ -65,13 +66,34 @@ struct InstructionPanelTests {
         #expect(panel.message.isSelectable && !panel.message.isEditable)
         #expect(panel.message.enclosingScrollView!.frame.height < 200)
         #expect(panel.orders.last == "background")
-        #expect(panel.resumeButton.isEnabled)
-        panel.resume()
-        panel.resume()
+        #expect(panel.actionButton.title == "Resume")
+        #expect(panel.actionButton.isEnabled)
+        panel.actionButton.performClick(nil)
         panel.present(next)
         panel.close()
         #expect(panel.orders.suffix(4) == ["background", "hidden", "background", "hidden"])
         #expect(replies.suffix(2) == ["/resume", "/quit"])
+    }
+
+    @Test func pausedEditingSwitchesBetweenResumeAndSend() throws {
+        _ = NSApplication.shared
+        var replies: [String] = []
+        let panel = InvisiblePanel { replies.append($0) }
+        panel.present(InstructionPrompt(message: "Paused", initial: false, canResume: true, session: "job"))
+        panel.makeFirstResponder(panel.field)
+        let editor = try #require(panel.field.currentEditor() as? NSTextView)
+        editor.insertText("a", replacementRange: editor.selectedRange())
+        #expect(panel.actionButton.title == "Send")
+        editor.deleteBackward(nil)
+        #expect(panel.actionButton.title == "Resume")
+        editor.insertText("Read it again", replacementRange: editor.selectedRange())
+        editor.insertNewline(nil)
+        #expect(replies == ["Read it again"])
+        panel.present(InstructionPrompt(message: "Finished", initial: false, canResume: false, session: "job"))
+        #expect(panel.actionButton.title == "Send")
+        #expect(!panel.actionButton.isEnabled)
+        panel.sendInstruction()
+        #expect(replies == ["Read it again"])
     }
 
     @Test func repliesAreOneLineOfJSON() throws {

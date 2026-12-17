@@ -23,12 +23,12 @@ make live
 
 1. Enable Screen Recording, Accessibility and Input Monitoring for the terminal or client identified in System Settings → Privacy & Security. Check all three with `make doctor`. Input Monitoring is required for live takeover.
 2. Run `make live`. The ignored `local.mk` on this Mac supplies the endpoint and model. The native panel shows the destination host and waits for your instruction. When launched from a foreground terminal, the controller tries to minimize its focused window and restores that window on quit.
-3. Type or paste an instruction, then press Return or click **Run**. A multiline paste stays together as one instruction, even when it ends with a newline. The panel disappears before capture and input begin. Image 1 is the main display. Each other active, unmirrored display gets its own numbered image. A layout change pauses control. Use **Resume** to capture the new layout.
-4. To steer the agent, take over and type a correction in the panel. Each new instruction gets fresh observations and keeps the session’s text memory.
+3. Type or paste an instruction, then press Return or click **Send**. A multiline paste stays together as one instruction, even when it ends with a newline. The panel disappears before capture and input begin. Image 1 is the main display. Each other active, unmirrored display gets its own numbered image. A layout change pauses control.
+4. To steer the agent, take over and type a correction in the panel. Leave the field empty to **Resume** the paused task. After completion, type a follow-up and choose **Send**. Return always performs the button’s current action.
 
 **Both `make live` and `make preview` send images of every active display, task text and input state to the configured provider. They also save screenshots and conversations locally in `.state/runs/`.** Hide sensitive material and notifications on all monitors before starting. An inspected region or historical image may also be sent. Use the [current gateway](docs/sessions.md) so requests with more than three images can be processed.
 
-`make preview` simulates actions and ends after the first command batch. In terminals that support bracketed paste, press Return after pasting to submit the whole instruction. `make demo` runs a local AppKit fixture and scripted model without desktop capture.
+`make preview` simulates the first command batch of each instruction and waits for another prompt. In terminals that support bracketed paste, press Return after pasting to submit the whole instruction. `make demo` runs a local AppKit fixture and scripted model without desktop capture.
 
 ### Example conversation
 
@@ -42,7 +42,7 @@ Include the original expression on the same line.
 
 | Input | Behavior |
 | --- | --- |
-| New instruction | Starts from a fresh observation of all displays. Earlier instructions remain in history. |
+| **Send** | Appends the instruction to the same session, refreshes all displays and resets the instruction’s turn and time budgets. |
 | Physical mouse movement, clicks, scrolling or key presses | Pauses capture and input until you choose **Resume** or enter a new instruction. |
 | Mac locks, the display sleeps, or you switch users | Pauses capture and input. Work resumes automatically when your desktop is active and unlocked again. |
 | Escape during execution | Pauses current work and brings back the panel. |
@@ -55,7 +55,7 @@ In interactive live mode, the panel returns after capture and input have stopped
 
 With noninteractive input, a result card stays up for up to eight seconds. A request for assistance exits with status 2. The terminal retains the message and session ID for continuing with `--task-id`.
 
-Leave `make live` running to resume in place. A manual pause, a request for help from the model, and a Mac lock all suspend capture, discard queued commands and release held inputs. The desktop process, agent, inference context, visual history and run directory stay open. In-flight replies drain without dispatching further actions. Resume sends fresh images and a record of the interruption. Unlocking the Mac clears only the lock. A manual pause still requires **Resume**. A new instruction starts a separate run with the existing task memory.
+Each interactive agent process owns one session until you quit. Pauses, corrections and follow-ups share the desktop process, model context, visual history and run directory. Compaction bounds the model context. A manual pause, a request for help and a Mac lock all suspend capture, discard queued commands and release held inputs. In-flight replies drain without dispatching further actions. Unlocking the Mac clears only the lock. A manual pause still requires **Resume** or **Send**.
 
 The [gateway](docs/sessions.md#what-persists) keeps an idle session for 24 hours by default. Set `SKYDIVE_GATEWAY_IDLE_SECONDS` on the vLLM server to change this. If the connection expires during a pause, resume rebuilds context from task memory and fresh images in the same run.
 
@@ -177,11 +177,11 @@ The [independent research notes](https://github.com/leezhuuuuu/skydive-research/
 
 ## Tests and local state
 
-Every live and preview instruction creates a directory under `.state/runs/<session>/` when inference starts. To find the latest run, use `ls -td .state/runs/*/ | head -1`. Each numbered JSON file records one request, including planning, actions, summaries and completion checks. The number is the request order. Use `turn` for the agent turn and `task` to group instructions. The `trace` paths in `.state/metrics.jsonl` are relative to `.state/`.
+Each live or preview process writes all its instructions to one directory under `.state/runs/<session>/`. The directory name matches the displayed session ID by default. With `--task-id`, a new process reuses the selected text memory and gets a separate trace directory. To find the latest run, use `ls -td .state/runs/*/ | head -1`. Each numbered JSON file records one request in order, including planning, actions, summaries and completion checks. The `trace` paths in `.state/metrics.jsonl` are relative to `.state/`.
 
 Follow `previous` to reconstruct a streaming context. Each fresh context begins with `system`. Each update contains `prefix`, numbered image labels and JPEGs in model order, then `prompt`. The JPEGs include all display views, inspection crops and recalled images. Slots in `reused_slots` receive an unchanged-image label and refer to earlier pixels. Their files share storage through hard links. The `output` field preserves the model reply, including partial text on interruption. Check the action metrics to see which inputs were dispatched.
 
-The client appends new turns to `.state/metrics.jsonl` at each pause and when the run ends. Turn numbers continue across resumes, including interrupted model requests. Each turn records its status, text source, recognized event counts and available token usage. Observation-only turns have status `ok` and an empty action list. The `planning`, `summaries` and `review` entries cover extra calls. The metrics file omits prompts, image bytes, raw events and exception messages.
+The client appends new turns to `.state/metrics.jsonl` at each pause, completion and exit. Turn numbers continue across resumes and follow-ups, including interrupted model requests. Each turn records its status, text source, recognized event counts and available token usage. Observation-only turns have status `ok` and an empty action list. The `planning`, `summaries` and `review` entries cover extra calls. The metrics file omits prompts, image bytes, raw events and exception messages.
 
 - `displays` records each display ID, frame number, resolution, capture timestamp and estimated age. `encode_ms` measures native resizing, JPEG encoding and thumbnail generation. `capture.snapshot_ms` measures the request through receipt of all selected images and thumbnails.
 - `prefix_bytes` measures the text history appended before images. `context_before` and `context_tokens` give the window occupancy before and after the turn. `images_sent` and `jpeg_bytes_sent` count the uploaded images.

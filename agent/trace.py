@@ -18,17 +18,16 @@ class RunTrace:
         self.task = task
         self.turn = None
         self.number = 0
-        self.written = 0
 
     def flush_metrics(self, metrics):
         """Make completed and interrupted turns available during a pause."""
-        if self.written == len(metrics):
+        if not metrics:
             return
         with (self.state / "metrics.jsonl").open("a") as file:
-            for event in metrics[self.written:]:
+            for event in metrics:
                 print(json.dumps({"task": self.task, "session": self.session,
                                   "reasoning_effort": "none", **event}), file=file)
-        self.written = len(metrics)
+        metrics.clear()
 
     def start(self, message, images, previous):
         self.number += 1

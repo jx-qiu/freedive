@@ -214,24 +214,24 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_plan_and_rejected_review_each_get_a_fresh_stream(self):
         plan = FakeEngine(["Check the marker."])
-        first = FakeEngine(["done First"])
+        actions = FakeEngine(["done First", "done Second"])
         reject = FakeEngine(["Needs more evidence."])
-        second = FakeEngine(["done Second"])
         approve = FakeEngine(["The marker is visible.\nOK"])
-        self.script = iter([plan, first, reject, second, approve])
+        self.script = iter([plan, actions, reject, approve])
         screen = Screen()
         screen.dry_run = False
         screen.push(1, jpeg())
         agent = Agent(screen, self.model, self.memory, plan=True, log=lambda _: None)
         self.assertEqual(await agent.run(), "Second")
         self.assertEqual([e.updates[0]["system"] for e in self.connections],
-                         [PLAN, SYSTEM, REVIEW, SYSTEM, REVIEW])
+                         [PLAN, SYSTEM, REVIEW, REVIEW])
         self.assertEqual(plan.updates[0]["images"], [])
-        self.assertIn("Check the marker.", first.updates[0]["prompt"])
+        self.assertIn("Check the marker.", actions.updates[0]["prompt"])
         self.assertNotIn("Check the marker.", reject.updates[0]["prompt"])
-        self.assertIn("Needs more evidence.", second.updates[0]["prompt"])
+        self.assertIsNone(actions.updates[1]["system"])
+        self.assertIn("Needs more evidence.", actions.updates[1]["prompt"])
         self.assertNotIn("Needs more evidence.", approve.updates[0]["prompt"])
-        for engine in (first, reject, second, approve):
+        for engine in (actions, reject, approve):
             self.assertTrue(engine.updates[0]["images"][0])
             await asyncio.wait_for(engine.closed.wait(), 1)
 
@@ -401,6 +401,59 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(new.updates[0]["images"][0])
         self.assertTrue(new.updates[0]["system"])
         self.assertEqual(len(summaries), 1)
+
+    async def test_new_goal_during_and_after_compaction(self):
+        self.model.watermark = .2
+        old, new = FakeEngine(["press a", "press b"]), FakeEngine(["press c"])
+        self.script = iter([old, new])
+        self.memory.note("first note")
+        await self.ask([jpeg()], [1])
+        pending = asyncio.Event()
+
+        async def summarize(system, prompt, *, metrics):
+            if "Goal: Inspect the mark" in prompt:
+                pending.set()
+                await asyncio.Future()
+            return "Progress through the second goal"
+
+        with patch.object(self.model, "complete", summarize):
+            self.assertFalse(await self.session.boundary([]))
+            await asyncio.wait_for(pending.wait(), 1)
+            stale = self.session.rollover
+            await self.session.instruct("Read the label")
+            self.assertTrue(stale.cancelled())
+            await self.ask([jpeg()], [1])
+            self.assertIsNone(old.updates[1]["system"])
+            self.assertIn("Goal: Read the label", old.updates[1]["prefix"])
+            self.assertTrue(await self.session.boundary([], full=True))
+        await self.session.instruct("Compare the results")
+        await self.ask([jpeg()], [1])
+        self.assertEqual(self.memory.window_index, 1)
+        update, = new.updates
+        self.assertEqual(update["system"], "rules")
+        self.assertEqual(update["prefix"].count("Goal: Compare the results"), 1)
+        self.assertIn("Progress through the second goal", update["prefix"])
+        self.assertIn("previous request: Read the label", update["prefix"])
+
+    async def test_single_slot_review_releases_the_window_and_keeps_history(self):
+        old, new = FakeEngine(["done Ready"]), FakeEngine(["press c"])
+        old.slots = new.slots = 1
+        self.script = iter([old, new])
+        await self.ask([jpeg()], [1])
+
+        async def verify(*args, **kwargs):
+            await asyncio.wait_for(old.closed.wait(), 1)
+            return "Confirmed.\nOK"
+
+        with patch.object(self.model, "complete", verify):
+            await self.session.complete(REVIEW, "Check", metrics=[])
+        self.memory.record("reported", "Ready")
+        await self.session.instruct("Continue")
+        await self.ask([jpeg()], [1])
+        update, = new.updates
+        self.assertEqual(update["system"], "rules")
+        self.assertIn("Goal: Continue", update["prefix"])
+        self.assertIn("reported: Ready", update["prefix"])
 
     async def test_single_slot_releases_waiting_request_before_summary(self):
         self.model.watermark = .2

@@ -5,7 +5,6 @@ from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
-import secrets
 from time import monotonic
 
 from PIL import Image
@@ -57,7 +56,6 @@ class Desktop(Screen):
         super().__init__()
         self.dry_run = not execute
         self.overlay = execute and overlay
-        self.session = secrets.token_hex(16)
         self.displays = {}
         self.observations = asyncio.Queue()
         self.reported = asyncio.Event()

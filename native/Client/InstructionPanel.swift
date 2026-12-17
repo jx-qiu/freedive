@@ -9,9 +9,10 @@ struct InstructionPrompt: Decodable {
 
 /// Lives in the controller process. A reply hands the desktop back to the agent.
 @MainActor
-class InstructionPanel: NSPanel {
+class InstructionPanel: NSPanel, NSTextFieldDelegate {
     let field = NSTextField()
-    let resumeButton = NSButton()
+    let actionButton = NSButton()
+    private var canResume = false
     private let session = NSTextField(labelWithString: "")
     private let scroll = NSTextView.scrollableTextView()
     var message: NSTextView { scroll.documentView as! NSTextView }
@@ -49,8 +50,9 @@ class InstructionPanel: NSPanel {
         field.usesSingleLineMode = false
         field.cell?.wraps = true
         field.heightAnchor.constraint(equalToConstant: 64).isActive = true
+        field.delegate = self
         field.target = self
-        field.action = #selector(run)
+        field.action = #selector(sendInstruction)
         initialFirstResponder = field
 
         session.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
@@ -61,13 +63,11 @@ class InstructionPanel: NSPanel {
         let quit = NSButton(title: "Quit", target: self, action: #selector(close))
         quit.keyEquivalent = "q"
         quit.keyEquivalentModifierMask = .command
-        resumeButton.title = "Resume"
-        resumeButton.bezelStyle = .rounded
-        resumeButton.target = self
-        resumeButton.action = #selector(resume)
-        let run = NSButton(title: "Run", target: self, action: #selector(run))
-        run.keyEquivalent = "\r"
-        let controls = NSStackView(views: [session, quit, resumeButton, run])
+        actionButton.bezelStyle = .rounded
+        actionButton.target = self
+        actionButton.action = #selector(sendInstruction)
+        actionButton.keyEquivalent = "\r"
+        let controls = NSStackView(views: [session, quit, actionButton])
         let stack = NSStackView(views: [scroll, field, controls])
         stack.orientation = .vertical
         stack.alignment = .leading
@@ -84,7 +84,8 @@ class InstructionPanel: NSPanel {
         message.string = prompt.message
         message.scrollRangeToVisible(NSRange(location: 0, length: 0))
         session.stringValue = "Session \(prompt.session)"
-        resumeButton.isEnabled = prompt.canResume
+        canResume = prompt.canResume
+        updateAction()
         awaitingInstruction = true
         let bounds = screen.visibleFrame
         let width = min(560, bounds.width - 36)
@@ -117,13 +118,22 @@ class InstructionPanel: NSPanel {
         return super.performKeyEquivalent(with: event)
     }
 
-    @objc func run() {
-        let command = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !command.isEmpty { submit(command) }
+    private var instruction: String {
+        field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    @objc func resume() {
-        if resumeButton.isEnabled { submit("/resume") }
+    func controlTextDidChange(_ notification: Notification) { updateAction() }
+
+    private func updateAction() {
+        let empty = instruction.isEmpty
+        actionButton.title = empty && canResume ? "Resume" : "Send"
+        actionButton.isEnabled = !empty || canResume
+    }
+
+    @objc func sendInstruction() {
+        let text = instruction
+        guard !text.isEmpty || canResume else { return }
+        submit(text.isEmpty ? "/resume" : text)
     }
 
     override func close() { submit("/quit") }
