@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 import Foundation
 import Testing
@@ -5,6 +6,118 @@ import Testing
 @testable import FreefallCore
 
 @Suite struct PointerTests {
+    // Record the focus notifications separately from the user's requested input.
+    private final class FocusRecorder {
+        let focus = BackgroundFocus()
+        var owners: FocusOwners? = FocusOwners(front: 7, keyboard: 7)
+        var start = 1
+        var log = [String]()
+
+        init() {
+            focus.owners = { [unowned self] in self.owners }
+            focus.identity = { [unowned self] in ProcessIdentity(pid: $0, startSec: self.start, startUsec: 0) }
+            focus.notify = { [unowned self] target, subtype in
+                self.log.append((subtype == .applicationActivated ? "on " : "off ") + String(target.window))
+            }
+            focus.select = { [unowned self] in self.log.append("key " + String($0.window)) }
+        }
+    }
+
+    @Test func backgroundRoutesEveryInteractionThroughTheEventPoster() throws {
+        let recorder = FocusRecorder()
+        let poster = RecordingPoster()
+        let executor = FreefallClient.Executor(mode: .background, poster: poster)
+        let pid: pid_t = 900001
+        executor.backgroundFocus = recorder.focus
+        executor.allowActivation = false
+        executor.windowPID = { _ in pid }
+        let bounds = CGRect(x: -300, y: -120, width: 300, height: 120)
+        let target = WindowTarget(pid: pid, id: 9, bounds: bounds, width: 300, height: 120)
+        executor.currentWindows = { [[kCGWindowLayer as String: 0, kCGWindowOwnerPID as String: pid,
+                                      kCGWindowNumber as String: target.id, kCGWindowBounds as String: bounds.dictionaryRepresentation]] }
+        func check(_ line: String, _ kinds: [OSEvent.Kind], window: Bool = false) throws {
+            poster.clear()
+            let cmd = try #require(CommandParser.parseInput(line)?.command)
+            let result = executor.execute(cmd, mapping: target.mapping, window: window ? target : nil)
+            #expect(result.ok && result.via == "pid-events")
+            #expect(poster.log.map(\.0.kind) == kinds)
+            #expect(poster.log.map(\.0) == result.planned)
+        }
+
+        #expect(executor.inputBackend == "pid-events")
+        try check("move 50 60", [.mouseMove])
+        try check("scroll 50 60 0 80", [.mouseMove, .scroll])
+        #expect(recorder.log.isEmpty)
+        try check("click 50 60", [.mouseMove, .mouseDown, .mouseUp])
+        #expect(poster.log.allSatisfy { $0.1 == .window(pid, 9, origin: bounds.origin) })
+        try check("press cmd+a", [.keyDown, .keyDown, .keyUp, .keyUp])
+        #expect(poster.log.compactMap(\.0.key) == ["cmd", "a", "a", "cmd"])
+        try check("type hello 世界", [.unicode])
+        #expect(poster.log.first?.0.text == "hello 世界")
+        try check("press enter", [.keyDown, .keyUp])
+        try check("press escape", [.keyDown, .keyUp])
+        try check("hold shift", [.keyDown])
+        try check("hold mouse 50 60 left", [.mouseMove, .mouseDown], window: true)
+        try check("move 70 70", [.mouseDrag], window: true)
+        #expect(recorder.log == ["on 9", "key 9"])
+        executor.releaseAll()
+        #expect(executor.held.isEmpty)
+        #expect(recorder.log == ["on 9", "key 9", "off 9"])
+        try check("click 50 60", [.mouseMove, .mouseDown, .mouseUp], window: true)
+        executor.releaseAll()
+        #expect(recorder.log.suffix(3) == ["on 9", "key 9", "off 9"])
+    }
+
+    @Test func backgroundFocusTracksWindowChangesAndRealTakeover() throws {
+        let recorder = FocusRecorder()
+        let a = SyntheticFocus(pid: 900001, window: 9)
+        let b = SyntheticFocus(pid: a.pid, window: 10)
+        let real = SyntheticFocus(pid: 7, window: 15)
+        let focus = recorder.focus
+        try focus.prepare(real, holding: false, cancel: nil)
+        #expect(recorder.log.isEmpty)
+        try focus.prepare(a, holding: false, cancel: nil)
+        try focus.prepare(a, holding: true, cancel: nil)
+        #expect(throws: FocusError.changed) { try focus.prepare(b, holding: true, cancel: nil) }
+        try focus.prepare(b, holding: false, cancel: nil)
+        #expect(recorder.log == ["on 9", "key 9", "off 9", "on 10", "key 10"])
+        recorder.owners = FocusOwners(front: 7, keyboard: b.pid)
+        focus.end()
+        #expect(recorder.log.last == "key 10")
+        recorder.owners = FocusOwners(front: 7, keyboard: 7)
+        try focus.prepare(a, holding: false, cancel: nil)
+        focus.userActivated(a.pid)
+        focus.end()
+        #expect(recorder.log.last == "key 9")
+        try focus.prepare(b, holding: false, cancel: nil)
+        recorder.start += 1
+        #expect(throws: FocusError.changed) { try focus.prepare(b, holding: false, cancel: nil) }
+        #expect(recorder.log.last == "key 10")
+    }
+
+    @Test func cancelledOrFailedFocusNeverDispatchesTheRequestedClick() throws {
+        let recorder = FocusRecorder()
+        let poster = RecordingPoster()
+        let executor = FreefallClient.Executor(mode: .background, poster: poster)
+        executor.backgroundFocus = recorder.focus
+        let bounds = CGRect(x: 0, y: 0, width: 240, height: 180)
+        let pid: pid_t = 900001
+        let grid = WindowTarget(pid: pid, id: 12, bounds: bounds, width: 240, height: 180)
+        executor.windowPID = { _ in pid }
+        executor.currentWindows = { [[kCGWindowLayer as String: 0, kCGWindowOwnerPID as String: pid,
+                                      kCGWindowNumber as String: grid.id, kCGWindowBounds as String: bounds.dictionaryRepresentation]] }
+        let click = Command.click(x: 60, y: 90, button: .left, count: 1)
+        let cancel = DispatchSemaphore(value: 0)
+        recorder.focus.select = { _ in cancel.signal() }
+        #expect(!executor.execute(click, mapping: grid.mapping, window: nil, cancel: cancel).ok)
+        recorder.focus.select = { _ in throw FocusError.selection }
+        #expect(executor.execute(click, mapping: grid.mapping).error == "window_selection_failed")
+        recorder.owners = nil
+        #expect(executor.execute(click, mapping: grid.mapping).error == "focus_owner_unavailable")
+        #expect(recorder.log == ["on 12", "off 12", "on 12", "off 12"])
+        #expect(poster.log.isEmpty && executor.targetPID(at: nil) == nil)
+    }
+
     @Test func literalTextArrivesUnchanged() {
         for text in ["  a  ", "#1", "‘text’", ":hi", "`code`", "\"quoted\"", "a\\nb", "你好"] {
             #expect(CommandParser.parseInput("type " + text)?.command == .type(text: text))
@@ -70,7 +183,6 @@ import Testing
     @Test func controllerDoesNotReceiveInputOrBecomeKeyboardTarget() {
         let poster = RecordingPoster()
         let executor = FreefallClient.Executor(mode: .background, poster: poster)
-        executor.preferAX = false
         executor.controller = ControlHost(pid: 900001, url: URL(fileURLWithPath: "/Applications/Console.app"))
         executor.windowPID = { _ in 900001 }
         let display = DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 300, heightPt: 100, scale: 2)
@@ -86,7 +198,6 @@ import Testing
     @Test func keyboardFollowsClicksAndOpensOnly() {
         let poster = RecordingPoster()
         let executor = FreefallClient.Executor(mode: .background, poster: poster)
-        executor.preferAX = false
         let a: pid_t = 900001, b: pid_t = 900002
         let display = DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 300, heightPt: 100, scale: 2)
         let mapping = Mapping(shotW: 600, shotH: 200, display: display)
@@ -177,7 +288,6 @@ import Testing
     @Test func windowPointerUsesTheCapturedGridAndNeverTargetsACoveringApp() throws {
         let poster = RecordingPoster()
         let executor = FreefallClient.Executor(mode: .background, poster: poster)
-        executor.preferAX = false
         let pid: pid_t = 900001, other: pid_t = 900002
         let bounds = CGRect(x: -450, y: -900, width: 600, height: 400)
         let target = WindowTarget(pid: pid, id: 81, bounds: bounds, width: 1200, height: 800)
@@ -236,22 +346,9 @@ import Testing
         #expect(poster.log.isEmpty)
     }
 
-    @Test func scrollbarsUseContentTravelAndClampAtBothEnds() {
-        let next = FreefallClient.Executor.scrollValue
-        #expect(next(100, 0, 0, 0, 500, 900) == 0.25)
-        #expect(next(600, 0, 0, 0, 897, 1151) == 1)
-        #expect(next(-120, 0.5, 0, 1, 500, 980) == 0.25)
-        #expect(next(-500, 0.5, 0, 1, 500, 980) == 0)
-        #expect(next(100, 15, 10, 50, 500, 900) == 25)
-        #expect(next(10, 3, 0, 0, 500, 900) == nil)
-        #expect(next(10, 0, 0, 1, 500, 500) == nil)
-        #expect(next(10, 0, 0, 1, 0, 500) == nil)
-    }
-
     @Test func keyboardHoldsOverlapAndReleaseInReverse() throws {
         let poster = RecordingPoster()
         let executor = FreefallClient.Executor(mode: .background, poster: poster)
-        executor.preferAX = false
         executor.resolveOpen = { _ in .app(path: "/tmp/Test.app") }
         executor.performOpen = { _, _ in .success(900001) }
         #expect(executor.execute(.open(target: "Test"), mapping: nil).ok)
@@ -276,7 +373,6 @@ import Testing
     @Test func persistentInputsSurviveMovesTapsAndIndependentReleases() throws {
         let poster = RecordingPoster()
         let executor = FreefallClient.Executor(mode: .background, poster: poster)
-        executor.preferAX = false
         executor.windowPID = { _ in 900001 }
         let display = DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 300, heightPt: 100, scale: 1)
         let mapping = Mapping(shotW: 300, shotH: 100, display: display)
@@ -330,7 +426,6 @@ import Testing
         }
         let poster = StopPoster()
         let executor = FreefallClient.Executor(mode: .background, poster: poster)
-        executor.preferAX = false
         let bounds = CGRect(x: -350, y: -70, width: 300, height: 200)
         let target = WindowTarget(pid: 900001, id: 31, bounds: bounds, width: 300, height: 200)
         executor.currentWindows = { [[kCGWindowLayer as String: 0, kCGWindowOwnerPID as String: target.pid,
@@ -517,10 +612,10 @@ import Testing
         #expect(session.stopped && session.queue.isEmpty && session.inFlight == nil)
     }
 
-    @MainActor @Test func commandResultsKeepAccessibilityReadbackInTheClient() {
+    @MainActor @Test func commandResultsKeepLocalMetadataInTheClient() {
         let session = ClientSession(config: SessionConfig())
         let command = WireCommand(cmdID: "c1", line: "click 20 30", frameSeq: 1, mode: "background")
-        let outcome = ExecOutcome(ok: true, via: "ax-focus", postedAt: 2, observed: ["title": "Private"])
+        let outcome = ExecOutcome(ok: true, via: "pid-events", postedAt: 2, observed: ["title": "Private"])
         let result = session.commandResult(command, outcome)
         #expect(result.ok && result.cmd_id == "c1" && result.at == 2)
         #expect(result.observed == nil)

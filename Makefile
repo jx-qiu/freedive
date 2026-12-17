@@ -41,7 +41,7 @@ test: .venv/.installed
 
 client: $(CLIENT)
 
-NATIVE_SOURCES = native/DesktopObservation.swift native/WindowStream.swift native/DesktopAccess.swift native/ControlHost.swift
+NATIVE_SOURCES = native/DesktopObservation.swift native/WindowStream.swift native/DesktopAccess.swift native/ControlHost.swift native/SyntheticFocus.swift
 
 $(FREEFALL)/.patched: native/freefall.patch Makefile
 	mkdir -p .build
@@ -54,7 +54,7 @@ $(FREEFALL)/.patched: native/freefall.patch Makefile
 
 $(CLIENT): $(FREEFALL)/.patched $(NATIVE_SOURCES)
 	cp $(NATIVE_SOURCES) $(FREEFALL)/app/Sources/FreefallClient/
-	swift build --package-path $(FREEFALL)/app --product freefall-client -c debug
+	swift build --package-path $(FREEFALL)/app --build-system native --product freefall-client -c debug
 
 doctor: client
 	$(CLIENT) doctor
