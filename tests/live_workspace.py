@@ -227,7 +227,24 @@ class Safari(Desktop):
         return await super().act(cmd, frame)
 
 
-async def trial(screen, model, name, args):
+async def run_skydive(screen, model, name, prompt, args):
+    with closing(Memory(":memory:", name, prompt)) as memory:
+        agent = Agent(screen, model, memory, max_turns=args.turns, log=print if args.trace else lambda _: None)
+        answer = ""
+        try:
+            answer = await asyncio.wait_for(agent.run(), args.timeout)
+            status = "finished"
+        except Boundary as error:
+            status = "boundary_" + str(error)
+        except TimeoutError:
+            status = "timeout"
+        except RuntimeError as error:
+            status = ("turn_limit" if str(error).startswith("Turn limit") else
+                      "model_stop" if str(error).startswith("Model requested") else type(error).__name__)
+        return status, len(agent.metrics), bool(answer), answer
+
+
+async def trial(screen, model, name, args, runner=run_skydive):
     path = None
     if name in file_tasks.LEVELS:
         folder = Path(mkdtemp(dir=".build", prefix="sample-"))
@@ -243,7 +260,7 @@ async def trial(screen, model, name, args):
     else:
         header, page = "Work queue", None
     surface = Workspace(page) if not path or name == "file-transfer" else nullcontext()
-    with surface as workspace, closing(Memory(":memory:", name, prompt)) as memory:
+    with surface as workspace:
         if workspace:
             if screen.document:
                 await screen.setup_action('open "Safari"')
@@ -256,19 +273,8 @@ async def trial(screen, model, name, args):
             await screen.open_document(path)
             if args.trace:
                 print("Test document", screen.document, path, flush=True)
-        agent = Agent(screen, model, memory, max_turns=args.turns, log=print if args.trace else lambda _: None)
         start = monotonic()
-        answer = ""
-        try:
-            answer = await asyncio.wait_for(agent.run(), args.timeout)
-            status = "finished"
-        except Boundary as error:
-            status = "boundary_" + str(error)
-        except TimeoutError:
-            status = "timeout"
-        except RuntimeError as error:
-            status = ("turn_limit" if str(error).startswith("Turn limit") else
-                      "model_stop" if str(error).startswith("Model requested") else type(error).__name__)
+        status, turns, accepted, answer = await runner(screen, model, name, prompt, args)
         try:
             state = await asyncio.to_thread(workspace.checkpoint) if workspace else None
             if path:
@@ -277,7 +283,7 @@ async def trial(screen, model, name, args):
                 external = check(state) if page is None or state.get("seed") == args.seed else None
         except TimeoutError:
             external = None  # Unconfirmed state is neither success nor a false positive.
-        return result_row(name, args.seed, status, len(agent.metrics), monotonic() - start, bool(answer), external)
+        return result_row(name, args.seed, status, turns, monotonic() - start, accepted, external)
 
 
 def result_row(name, seed, status, turns=0, seconds=0, review=False, external=None):
@@ -286,7 +292,7 @@ def result_row(name, seed, status, turns=0, seconds=0, review=False, external=No
                 review=review, external=external, false_positive=review and external is False)
 
 
-async def run_cases(screen, model, args, *, browser_errors=()):
+async def run_cases(screen, model, args, *, browser_errors=(), runner=run_skydive):
     requested = args.cases
     results = []
     for name in requested:
@@ -297,7 +303,7 @@ async def run_cases(screen, model, args, *, browser_errors=()):
                 await screen.new_window()
                 if args.trace:
                     print("Test window", screen.owned, flush=True)
-            result = await trial(screen, model, name, args)
+            result = await trial(screen, model, name, args, runner)
         except (OSError, subprocess.SubprocessError, RuntimeError, *browser_errors) as error:
             # The runner could not establish a valid trial. Never continue
             # posting input when window ownership or setup is uncertain.

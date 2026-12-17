@@ -11,7 +11,7 @@ import os
 
 from agent.responses import Responses
 from agent.vision import Screen
-from .live_workspace import Boundary, options, run_cases
+from .live_workspace import Boundary, options, run_cases, run_skydive
 
 
 KEYS = dict(tab="Tab", enter="Enter", space="Space", escape="Escape", backspace="Backspace",
@@ -94,21 +94,26 @@ class WebKit(Screen):
             raise Boundary("outside_workspace")
 
 
-async def main(args):
+async def run_webkit(model, args, runner=run_skydive):
     from playwright.async_api import Error, async_playwright
 
-    client = Responses(args.base_url, args.model, os.getenv(args.api_key_env), reasoning=args.reasoning)
-    async with aclosing(client) as model, async_playwright() as playwright:
-        await model.detect_vllm()
-        print("Headless WebKit fixture images to", model.url.hostname, flush=True)
+    async with async_playwright() as playwright:
         screen = WebKit(playwright)
         try:
-            return await run_cases(screen, model, args, browser_errors=(Error,))
+            return await run_cases(screen, model, args, browser_errors=(Error,), runner=runner)
         finally:
             if screen.context:
                 await screen.context.close()
             if hasattr(screen, "browser"):
                 await screen.browser.close()
+
+
+async def main(args):
+    client = Responses(args.base_url, args.model, os.getenv(args.api_key_env), reasoning=args.reasoning)
+    async with aclosing(client) as model:
+        await model.detect_vllm()
+        print("Headless WebKit fixture images to", model.url.hostname, flush=True)
+        return await run_webkit(model, args)
 
 
 if __name__ == "__main__":
