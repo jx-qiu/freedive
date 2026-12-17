@@ -102,7 +102,9 @@ Live commands run with the permissions of that shell. Terminal output is visible
 
 ## How the agent sees the desktop
 
-During an instruction, ScreenCaptureKit continuously streams the display to the local agent over a loopback WebSocket, at up to 30 fps. Consecutive byte-identical JPEGs reuse the decoded image, its normal view and the latest inspection. Each capture still has its own sequence number and timestamp. Each action turn samples the newest eligible frame. If a live image and its target and geometry are unchanged, the agent sends a short text marker for that slot. The model never has to request a screenshot. Only selected images go to the provider. New frames continue to arrive locally while the model generates a response.
+During an instruction, ScreenCaptureKit captures the display and the current keyboard window independently at up to 30 fps. The display streams over a loopback WebSocket. One decoder works off the event loop and keeps only the newest pending JPEG. This lets input acknowledgments and stop signals through during image processing. The [native window stream](native/WindowStream.swift) encodes in parallel and sends the selected sample over loopback when the agent observes or validates a target. A change of app, window or bounds replaces that stream.
+
+The model receives observations at turn boundaries. Matching JPEGs can reuse decoded pixels and rendered views. When the image, target and geometry are unchanged, the agent can send a short text marker for that slot. Capturing new frames locally during generation and input adds no images to the current generation.
 
 Each visual turn gets a fresh [desktop snapshot](native/DesktopObservation.swift) alongside the image. The agent's `keyboard_target` starts empty and can differ from the user's frontmost app. Visibility distinguishes visible, covered, hidden, on another display, no window on display and unknown.
 
@@ -116,9 +118,9 @@ For direct mouse input the client also supplies a window number and window-relat
 
 A detail inspection temporarily replaces image 2 with a crop. The display stream already captures up to 2,560 pixels on its long edge. For an inspection of the keyboard window, the [observation request](native/freefall.patch) asks ScreenCaptureKit for up to 2,560 pixels on the next capture of that window, subject to its actual size and scale. The crop uses those extra samples while pointer actions keep the normal window coordinate mapping. A major visual change or a different target cancels the inspection.
 
-After input, the planner compares the frame's capture time with the time macOS posted the action. If a newer frame is already buffered, it is eligible immediately, even if it arrived before the command acknowledgment. Otherwise the planner waits for the stream. When capture timestamps are unavailable, it uses the next frame after acknowledgment.
+The planner checks both streams concurrently against the time macOS posted the input. A frame can qualify even if it beat the acknowledgment. Display frames without a timestamp must arrive after acknowledgment. On the window stream, changed pixels qualify immediately. For unchanged pixels the client allows two frame periods from the input for an app to redraw. It also rejects buffered window samples older than two periods. After 100 ms without an eligible sample, it requests a separate screenshot and rebinds the stream on the next observation.
 
-After input, if the keyboard window stays the same, the client samples it until two successive views look stable, with a 650 ms polling budget. The model gets a bounding box for visible changes, separate estimated ages for the display and keyboard window and the time since the last input. It can issue `wait 200` to check again.
+The model gets a bounding box for visible changes, separate estimated ages for the display and keyboard window and the time since the last input. It can issue `wait 200` to check again. The [paired Safari benchmark](docs/phase2b.md) measures observation latency, image age and verified task completion.
 
 ## Agent design
 

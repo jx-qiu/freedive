@@ -15,8 +15,11 @@ from urllib.request import urlopen
 
 from agent.actions import Command
 from agent.desktop import Desktop
+from agent.vision import Frame
 from tests.headless import WebKit
+from tests.latency import MaskedSafari
 from tests.live_workspace import Boundary, LEVELS, Safari, options, run_cases
+from tests.test_loop import jpeg
 from tests import desk, file_tasks, studio
 from tests.workspace import CASES, TASKS, Workspace
 
@@ -49,6 +52,23 @@ class HeadlessTests(IsolatedAsyncioTestCase):
 
 
 class LiveBoundaryTests(IsolatedAsyncioTestCase):
+    async def test_latency_fixture_masks_desktop_pixels_and_app_names(self):
+        screen = MaskedSafari(execute=True)
+        screen.owned, screen.workspace = 37, Mock()
+        screen.keyboard_window = Frame.decode(4, jpeg("blue"), window_id=37)
+        display = Frame.decode(8, jpeg("red"), captured=1.25)
+        state = dict(keyboard_target="Safari", target_visibility="on another display",
+                     visible_apps=["Private"], frontmost_app="Private")
+        with patch.object(Desktop, "observe", return_value=(display, state)):
+            masked, metadata = await screen.observe()
+            self.assertEqual(masked.pixels.getextrema(), ((112, 112),) * 3)
+            self.assertNotEqual(masked.source, display.source)
+            self.assertEqual((masked.seq, masked.captured), (8, 1.25))
+            self.assertEqual(metadata, dict(keyboard_target="Safari", target_visibility="on another display"))
+            screen.owned = 38
+            with self.assertRaises(Boundary):
+                await screen.observe()
+
     async def test_private_marker_and_focus_guard_never_appear_in_observations(self):
         screen = Safari(execute=True)
         screen.owned, screen.workspace, screen.markers = 37, Mock(), {"Work queue"}
