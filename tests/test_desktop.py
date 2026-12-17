@@ -108,6 +108,26 @@ class Planner(Model):
 
 
 class DesktopTests(unittest.IsolatedAsyncioTestCase):
+    async def test_report_waits_for_dismissal_or_new_input_without_consuming_it(self):
+        for paused in (True, False):
+            async with connected(execute=True) as (screen, ws, _):
+                incoming = asyncio.get_running_loop().create_future()
+                task = asyncio.create_task(screen.report("job", "结果", paused=paused, incoming=incoming))
+                self.assertEqual(await receive(ws, "task.updated"), {
+                    "task_id": "job", "state": "paused" if paused else "done", "title": "结果"})
+                await send(ws, "desktop.reported")
+                await asyncio.wait_for(screen.reported.wait(), 1)
+                self.assertIsNone(screen.current)
+                self.assertFalse(task.done())
+                if paused:
+                    incoming.set_result("/resume")
+                else:
+                    screen.proc.stdout.feed_eof()
+                await asyncio.wait_for(task, 1)
+                self.assertEqual(incoming.done(), paused)
+                if paused:
+                    self.assertEqual(incoming.result(), "/resume")
+
     async def test_display_and_snapshot_timeouts_identify_the_pending_operation(self):
         screen = Desktop(execute=False)
         with self.assertRaisesRegex(TimeoutError, "first display frame"):

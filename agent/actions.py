@@ -79,14 +79,18 @@ Use inspect for detail.
 Use recall to compare a listed past view on the next turn. Past views are read-only.
 write, append and read use one-word virtual file names in task memory.
 Notes and virtual files persist. History retrieves up to 30 events.
-Verify the user's requested outcomes before reporting completion.
-Try viable alternatives before requesting user-only help. Return done
-or stop alone."""
+Verify the requested outcomes before using done. Briefly tell the user
+what you achieved and how you verified it.
+Include the requested answer or where to find the result. If progress stalls,
+review what changed and try viable alternatives. Use stop only when you
+are confident you need the user's help. Explain what is blocking you, what
+you tried and exactly what you need from the user. Omit secrets.
+Return done or stop alone."""
 
 # Keep the output contract next to the current observation, after the task history.
 OUTPUT_RULES = ('Output command lines only. '
                 'If the goal is verified, return done RESULT. '
-                f'Otherwise group up to {MAX_ACTIONS} actions that need no intervening observation.')
+                f'When acting, group up to {MAX_ACTIONS} actions that need no intervening observation.')
 
 # Validate action arguments before dispatch.
 _HOLD_MS = r'([1-9][0-9]{0,2}|[1-4][0-9]{3}|5000)'

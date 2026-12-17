@@ -25,6 +25,7 @@ class VirtualDesktop(Screen):
         super().__init__()
         self.session = str(number)
         self.actions = []
+        self.reports = []
         self.closed = asyncio.Event()
         self.locked = asyncio.Event()
         self.waiting_for_unlock = asyncio.Event()
@@ -40,6 +41,9 @@ class VirtualDesktop(Screen):
     async def dispatch(self, cmd, frame):
         self.actions.append(cmd.line)
         asyncio.get_running_loop().call_later(.01, self.push, frame.seq + 1, jpeg("black"))
+
+    async def report(self, task_id, message, *, paused, incoming):
+        self.reports.append((task_id, message, paused))
 
     async def resume(self):
         self.waiting_for_unlock.set()
@@ -251,6 +255,43 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         metrics = (self.state / "metrics.jsonl").read_text().splitlines()
         self.assertEqual([json.loads(line)["turn"] for line in metrics], [1, 2])
         self.assertEqual({json.loads(line)["reasoning_effort"] for line in metrics}, {"none"})
+
+    async def test_assistance_pauses_until_resume_then_reports_verified_success(self):
+        self.args.task = "Check the document"
+        await self.start()
+        _, tokens, _ = await self.request()
+        tokens.put_nowait("stop The document is locked. Please unlock it.")
+        tokens.put_nowait(None)
+        first = self.desktops[0]
+        await asyncio.wait_for(first.closed.wait(), 2)
+        self.assertEqual(first.reports, [("job", "The document is locked. Please unlock it.", True)])
+        self.assertTrue(self.pending.empty())
+        self.enter("/resume")
+        prompt, tokens, _ = await self.request()
+        self.assertIn("Goal: Check the document", prompt)
+        self.assertIn("blocked: The document is locked.", prompt)
+        tokens.put_nowait("done The title is Résumé.")
+        tokens.put_nowait(None)
+        second = self.desktops[1]
+        await asyncio.wait_for(second.closed.wait(), 2)
+        self.assertEqual(second.reports, [("job", "The title is Résumé.", False)])
+        self.enter("/quit")
+        await asyncio.wait_for(self.task, 2)
+        logs = []
+        while not self.logs.empty():
+            logs.append(self.logs.get_nowait())
+        self.assertIn("Paused · The document is locked. Please unlock it.", logs)
+        self.assertIn("Finished · The title is Résumé.", logs)
+        self.assertFalse(any(line.startswith("Stopped") for line in logs))
+        raw = (self.state / "metrics.jsonl").read_text()
+        self.assertNotIn("document is locked", raw)
+        self.assertEqual([json.loads(line)["status"] for line in raw.splitlines()], ["paused", "ok"])
+
+    async def test_noninteractive_assistance_returns_a_distinct_exit_status(self):
+        self.args.task = "Check the document"
+        result = await cli.session(self.args, Model(["stop Please unlock the document."]),
+                                   self.state, log=self.logs.put_nowait)
+        self.assertEqual(result, 2)
 
     async def test_native_escape_and_stop_require_explicit_new_input(self):
         self.args.task = "Review the window"

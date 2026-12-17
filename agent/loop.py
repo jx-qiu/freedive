@@ -1,6 +1,7 @@
 """One desktop agent with a resumable vLLM context."""
 import asyncio
 from contextlib import aclosing, contextmanager
+from dataclasses import dataclass
 import json
 from time import monotonic
 
@@ -76,6 +77,11 @@ class EmptyResponse(RuntimeError):
         self.frame_seq = frame_seq
 
 
+@dataclass(frozen=True)
+class Assistance:
+    message: str
+
+
 class Agent:
     def __init__(self, screen, model, memory, *, max_turns=DEFAULT_TURNS, first_turn=1, plan=False, log=print):
         self.screen = screen
@@ -96,7 +102,7 @@ class Agent:
         self.last_input = None
         self.last_seen = None
 
-    async def run(self):
+    async def run(self) -> str | Assistance:
         """Closing the window or a native input NACK cancels an in-flight request."""
         plan = asyncio.create_task(self._plan())
         stop = asyncio.create_task(self.screen.stopped.wait())
@@ -166,7 +172,7 @@ class Agent:
             record("empty" if isinstance(error, EmptyResponse) else "failed")
             raise
         else:
-            record("ok")
+            record(entry.get("status", "ok"))
 
     async def _turn(self, turn, after_seq):
         summaries = []
@@ -255,7 +261,7 @@ class Agent:
             stream = self.session.stream(SYSTEM, prompt, images, identities)
             async with aclosing(lines(stream)) as commands:
                 try:
-                    done, count = await self._dispatch(commands, view, second, start, metric)
+                    result, count = await self._dispatch(commands, view, second, start, metric)
                 except WindowFull:
                     self.crop, self.recalled = inspection, recalled
                     raise
@@ -263,6 +269,10 @@ class Agent:
                 self.crop = inspection
                 self.recalled = recalled
                 raise EmptyResponse(frame.seq)
+            if isinstance(result, Assistance):
+                metric["status"] = "paused"
+                self.memory.record("blocked", result.message)
+                return result
             self.guidance = ""
         usage = metric["usage"]
         first_action = metric["first_action_ms"]
@@ -271,7 +281,7 @@ class Agent:
             tokens += f" · {usage['output_tokens']} output tokens"
         latency = f" · first action {first_action} ms" if first_action is not None else ""
         self.log(f"  {metric['elapsed_ms']} ms{latency}{tokens}")
-        if done:
+        if result:
             if not window and frame.changed(self.screen.current):
                 self._replan("Screen changed during final check")
                 return None
@@ -294,7 +304,7 @@ class Agent:
                         images += (View(source, 2048).jpeg,)
                         extra += "Image 3: earlier view of the same window. Image 2 is current.\n"
                 # Neither the plan nor the previous review is evidence.
-                evidence = f"{context}{extra}Proposed completion: {done}"
+                evidence = f"{context}{extra}Proposed completion: {result}"
                 metric["review"] = []
                 review = await self.model.complete(REVIEW, evidence, images, prefix=self.memory.context() + "\n",
                                                    metrics=metric["review"])
@@ -306,8 +316,8 @@ class Agent:
                         reason = "Missing evidence for completion."
                     self.guidance = f"Unverified: {reason[:512]}\n"
                     return None
-            self.memory.record("reported", done)
-        return done
+            self.memory.record("reported", result)
+        return result
 
     async def _dispatch(self, commands, view, second, start, metric):
         done = None
@@ -363,8 +373,7 @@ class Agent:
                     if count != 1:
                         self._replan("Use stop alone on its own turn")
                         break
-                    self.memory.record("blocked", args[0])
-                    raise RuntimeError(f"Model requested assistance: {args[0]!r}")
+                    return Assistance(args[0]), count
                 elif verb == "inspect":
                     self.log(f"  → inspect {args[2] - args[0]}×{args[3] - args[1]}")
                     self.crop = (second.frame if cmd.window_id is not None else view.frame, args)

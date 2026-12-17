@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, patch
 
 from PIL import Image
 
-from agent.loop import Agent, PLAN, REVIEW, SUMMARY, SYSTEM
+from agent.loop import Agent, Assistance, PLAN, REVIEW, SUMMARY, SYSTEM
 from agent.memory import Memory
 from agent.persistent import SessionModel
 from agent.vision import Frame, Screen
@@ -96,8 +96,11 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_model_can_still_request_user_only_input(self):
         model = Model(["stop Sign in to continue\n", "click 1 10 20\n"])
-        with self.assertRaisesRegex(RuntimeError, "Sign in to continue"):
-            await self.agent(model).run()
+        agent = self.agent(model)
+        self.assertEqual(await agent.run(), Assistance("Sign in to continue"))
+        self.assertEqual(agent.metrics[0]["status"], "paused")
+        self.assertNotIn("error", agent.metrics[0])
+        self.assertFalse(model.checks)
         self.assertIn("blocked: Sign in to continue", self.memory.history(1))
         self.screen.dispatch.assert_not_awaited()
         self.assertEqual(len(model.requests), 1)

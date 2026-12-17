@@ -648,6 +648,36 @@ import Testing
         #expect(session.stopped && session.queue.isEmpty && session.inFlight == nil)
     }
 
+    @MainActor @Test func taskReportsLeaveOnlyADismissibleCard() throws {
+        for (state, heading) in [("paused", "Paused · Your help is needed"), ("done", "Finished")] {
+            var config = SessionConfig()
+            config.mode = .dryRun
+            config.captureEnabled = false
+            let overlay = OverlayController()
+            let session = ClientSession(config: config, overlay: overlay)
+            session.events.task = { [weak session] task in session?.showReport(task) {} }
+            var acknowledged = false
+            session.connection.sentTap = { event in
+                if event.type == "desktop.reported" {
+                    acknowledged = session.stopped && session.simulation.held.isEmpty
+                }
+            }
+            #expect(session.simulation.execute(.hold(key: "w"), mapping: nil).ok)
+            let message = "Résumé 已保存"
+            session.handle(Envelope(type: EventType.taskUpdated, ts: 1, data: [
+                "task_id": "job", "state": .string(state), "title": .string(message)
+            ]))
+            #expect(acknowledged && !overlay.model.visible)
+            let store = overlay.drawing.store
+            let card = try #require(store.items.first)
+            #expect(card.spec.shape == .answer && card.keep)
+            #expect(card.spec.text == "# \(heading)\n\(message)")
+            store.dismiss(id: card.id)
+            #expect(store.items.isEmpty)
+            session.connection.sentTap = nil
+        }
+    }
+
     @MainActor @Test func commandResultsKeepLocalMetadataInTheClient() {
         let session = ClientSession(config: SessionConfig())
         let command = WireCommand(cmdID: "c1", line: "click 20 30", frameSeq: 1, mode: "background")

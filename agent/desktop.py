@@ -10,6 +10,7 @@ import sys
 from time import monotonic
 
 from websockets.asyncio.server import serve
+from websockets.exceptions import ConnectionClosed
 
 from .actions import Command, native_line
 from .vision import Frame, Screen
@@ -49,6 +50,7 @@ class Desktop(Screen):
         self.ws = None
         self.input_failed = False
         self.observations = asyncio.Queue()
+        self.reported = asyncio.Event()
         self.locked = asyncio.Event()
         self._unlocked = asyncio.Event()
         self.window_seq = 0
@@ -100,6 +102,21 @@ class Desktop(Screen):
     def stop(self, reason):
         super().stop(reason)
         self._unlocked.set()
+
+    async def report(self, task_id, message, *, paused, incoming):
+        """Leave only the result card up until dismissal or the next instruction."""
+        try:
+            await self._send("task.updated", task_id=task_id, state="paused" if paused else "done",
+                             title=message)
+            await asyncio.wait_for(self.reported.wait(), 2)
+        except (ConnectionClosed, TimeoutError):
+            print("Overlay unavailable. The message is in the terminal.", file=sys.stderr)
+            return
+        if incoming:
+            await asyncio.wait((self.logs, incoming), return_when=asyncio.FIRST_COMPLETED)
+        else:
+            await asyncio.wait((self.logs,), timeout=8)
+        await self.ws.close()
 
     async def resume(self):
         """Start a new capture only after the old agent and pending inputs are gone."""
@@ -175,6 +192,10 @@ class Desktop(Screen):
                 env = json.loads(msg)
                 data = env["data"]
                 match env["type"]:
+                    case "desktop.reported":
+                        await self._clear_display()
+                        self.current = self.keyboard_window = None
+                        self.reported.set()
                     case "desktop.locked":
                         pending_frame = None
                         self._unlocked.clear()

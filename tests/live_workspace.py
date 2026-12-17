@@ -16,7 +16,7 @@ from time import monotonic
 
 from agent.actions import parse
 from agent.desktop import Desktop
-from agent.loop import Agent
+from agent.loop import Agent, Assistance
 from agent.memory import Memory
 from agent.persistent import SessionModel
 from agent.vision import View
@@ -256,15 +256,18 @@ async def run_skydive(screen, model, name, prompt, args):
         agent = Agent(screen, model, memory, max_turns=args.turns, log=print if args.trace else lambda _: None)
         answer = ""
         try:
-            answer = await asyncio.wait_for(agent.run(), args.timeout)
-            status = "finished"
+            result = await asyncio.wait_for(agent.run(), args.timeout)
+            if isinstance(result, Assistance):
+                status = "model_stop"
+            else:
+                answer = result
+                status = "finished"
         except Boundary as error:
             status = "boundary_" + str(error)
         except TimeoutError:
             status = "timeout"
         except RuntimeError as error:
-            status = ("turn_limit" if str(error).startswith("Turn limit") else
-                      "model_stop" if str(error).startswith("Model requested") else type(error).__name__)
+            status = "turn_limit" if str(error).startswith("Turn limit") else type(error).__name__
         if args.trace:
             for row in agent.metrics:
                 print(json.dumps({"case": name, "metrics": row}), flush=True)

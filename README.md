@@ -55,6 +55,10 @@ Include the original expression on the same line.
 
 Actions already posted to macOS cannot be recalled. The agent shuts down capture between instructions. It never sends a partially received command after an interruption.
 
+In live mode, the terminal and a dismissible overlay card show the agent's final message. **Finished** includes the result after the independent check passes. **Paused** explains the blocker and what the agent needs from you. The model decides when it needs help after trying viable alternatives. Dismissing the card leaves work paused. Enter `/resume` to continue with a fresh observation or type a new instruction. Either also closes the card.
+
+With noninteractive input, the card stays up for up to eight seconds. A request for assistance exits with status 2. The terminal retains the message and session ID for continuing with `--task-id`.
+
 Leave `make live` running and keep the model endpoint available for automatic resume. On lock, the agent releases held keys and mouse buttons and discards unfinished commands. After unlock it checks a fresh screen with the task history, including any input whose result was still unknown. It restores the keyboard target only if the same app process is still running. A manual stop stays in effect after unlock.
 
 The native client looks up the app hosting the instruction prompt through the process tree and blocks agent input to that process. If the agent opens the same app, macOS launches a separate background instance and the client reuses it for the rest of that instruction. This keeps commands meant for a shell from becoming new instructions. Apps that refuse a separate instance can return `cannot_isolate_instruction_window`. This separates keyboard input only. Both instances still have access to the same files.

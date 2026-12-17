@@ -15,16 +15,25 @@ from urllib.request import urlopen
 
 from agent.actions import Command
 from agent.desktop import Desktop
-from agent.vision import Frame
+from agent.vision import Frame, Screen
 from tests.headless import WebKit
 from tests.latency import MaskedSafari
-from tests.live_workspace import Boundary, LEVELS, Safari, options, run_cases
-from tests.test_loop import jpeg
+from tests.live_workspace import Boundary, LEVELS, Safari, options, run_cases, run_skydive
+from tests.test_loop import Model, jpeg
 from tests import desk, file_tasks, studio
 from tests.workspace import CASES, TASKS, Workspace
 
 
 class HeadlessTests(IsolatedAsyncioTestCase):
+    async def test_assistance_is_not_an_accepted_answer(self):
+        args = options(["--base-url", "http://localhost:8000/v1", "--model", "fixture"], headless=True)
+        screen = Screen()
+        screen.dry_run = False
+        screen.push(1, jpeg())
+        result = await run_skydive(screen, Model(["stop Please unlock the document."]),
+                                   "test", "Read the document", args)
+        self.assertEqual(result, ("model_stop", 1, False, ""))
+
     def test_only_browser_cases_can_run_headless_and_live_requires_opt_in(self):
         args = ["--base-url", "http://localhost:8000/v1/responses", "--model", "fixture"]
         web = options(args, headless=True)

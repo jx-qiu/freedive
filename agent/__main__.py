@@ -8,7 +8,7 @@ import secrets
 import sys
 
 from .desktop import Desktop, ROOT
-from .loop import DEFAULT_TURNS, Agent
+from .loop import DEFAULT_TURNS, Agent, Assistance
 from .memory import Memory
 from .persistent import SessionModel
 
@@ -94,7 +94,14 @@ async def run_instruction(args, model, memory, incoming, state, log):
                     memory.record("interrupted", "New input. Recheck the screen before continuing.")
                     return
             result = await work
-            log(f"Finished · {result!r}")
+            paused = isinstance(result, Assistance)
+            message = result.message if paused else result
+            log(f"{'Paused' if paused else 'Finished'} · {message}")
+            if paused and incoming:
+                log("Enter /resume after helping, or give a new instruction.")
+            if args.execute:
+                await screen.report(memory.task_id, message, paused=paused, incoming=incoming)
+            return result
         finally:
             work.cancel()
             await asyncio.gather(work, return_exceptions=True)
@@ -135,7 +142,9 @@ async def session(args, model, state, reader=None, log=print):
             else:
                 memory = Memory(state / "tasks.sqlite", task_id, text, budget=args.budget)
             try:
-                await run_instruction(args, model, memory, incoming, state, log)
+                result = await run_instruction(args, model, memory, incoming, state, log)
+                if not reader and isinstance(result, Assistance):
+                    return 2
             except (RuntimeError, TimeoutError) as error:
                 if not reader:
                     raise
@@ -175,7 +184,7 @@ async def main(args):
 
 if __name__ == "__main__":
     try:
-        asyncio.run(main(options()))
+        sys.exit(asyncio.run(main(options())))
     except KeyboardInterrupt:
         sys.exit("Stopped")
     except (ValueError, RuntimeError, OSError) as error:
