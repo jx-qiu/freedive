@@ -23,12 +23,12 @@ make live
 
 1. Enable Screen Recording, Accessibility and Input Monitoring for the terminal or client identified in System Settings → Privacy & Security. Check all three with `make doctor`. Input Monitoring is required for live takeover.
 2. Run `make live`. The ignored `local.mk` on this Mac supplies the endpoint and model. The native panel shows the destination host and waits for your instruction. When launched from a foreground terminal, the controller tries to minimize its focused window and restores that window on quit.
-3. Enter an instruction and press Return or **Run**. The panel disappears before capture and input begin. Image 1 is the main display. Each other active, unmirrored display gets its own numbered image. If the layout changes, control stops. Use `/resume` to capture the new layout.
+3. Type or paste an instruction, then press Return or click **Run**. A multiline paste stays together as one instruction, even when it ends with a newline. The panel disappears before capture and input begin. Image 1 is the main display. Each other active, unmirrored display gets its own numbered image. A layout change pauses control. Use **Resume** to capture the new layout.
 4. To steer the agent, take over and type a correction in the panel. Each new instruction gets fresh observations and keeps the session’s text memory.
 
-**Both `make live` and `make preview` send images of every active display, task text and input state to the configured provider.** Hide sensitive material and notifications on all monitors before starting. An inspected region or historical image may also be sent. Use the [current gateway](docs/sessions.md) so requests with more than three images can be processed.
+**Both `make live` and `make preview` send images of every active display, task text and input state to the configured provider. They also save screenshots and conversations locally in `.state/runs/`.** Hide sensitive material and notifications on all monitors before starting. An inspected region or historical image may also be sent. Use the [current gateway](docs/sessions.md) so requests with more than three images can be processed.
 
-`make preview` simulates actions and ends after the first command batch. `make demo` runs a local AppKit fixture and scripted model without desktop capture.
+`make preview` simulates actions and ends after the first command batch. In terminals that support bracketed paste, press Return after pasting to submit the whole instruction. `make demo` runs a local AppKit fixture and scripted model without desktop capture.
 
 ### Example conversation
 
@@ -43,10 +43,10 @@ Include the original expression on the same line.
 | Input | Behavior |
 | --- | --- |
 | New instruction | Starts from a fresh observation of all displays. Earlier instructions remain in history. |
-| Physical mouse movement, clicks, scrolling or key presses | Stops live input and cancels the generation. |
+| Physical mouse movement, clicks, scrolling or key presses | Pauses capture and input until you choose **Resume** or enter a new instruction. |
 | Mac locks, the display sleeps, or you switch users | Pauses capture and input. Work resumes automatically when your desktop is active and unlocked again. |
-| Escape during execution | Stops current work and brings back the panel. |
-| **Resume** or `/resume` | Retries the current instruction with the latest state. |
+| Escape during execution | Pauses current work and brings back the panel. |
+| **Resume** or `/resume` | Continues the current run with fresh observations and the same remaining turn and time budgets. |
 | **Quit** or `/quit` | Ends the live session. |
 
 Actions already posted to macOS cannot be recalled. The agent shuts down capture between instructions. It never sends a partially received command after an interruption.
@@ -55,9 +55,9 @@ In interactive live mode, the panel returns after capture and input have stopped
 
 With noninteractive input, a result card stays up for up to eight seconds. A request for assistance exits with status 2. The terminal retains the message and session ID for continuing with `--task-id`.
 
-Leave `make live` running for automatic resume. On lock, the client stops capture, clears queued commands and releases held inputs. The same agent keeps its streaming context and visual history. Any response already in progress finishes without dispatching further actions. On unlock, the agent sends fresh images and a record of the interruption. A manual stop stays in effect after unlock.
+Leave `make live` running to resume in place. A manual pause, a request for help from the model, and a Mac lock all suspend capture, discard queued commands and release held inputs. The desktop process, agent, inference context, visual history and run directory stay open. In-flight replies drain without dispatching further actions. Resume sends fresh images and a record of the interruption. Unlocking the Mac clears only the lock. A manual pause still requires **Resume**. A new instruction starts a separate run with the existing task memory.
 
-The [gateway](docs/sessions.md#what-persists) keeps an idle session for 24 hours by default. Set `SKYDIVE_GATEWAY_IDLE_SECONDS` on the vLLM server to change this. A lost connection, including during system sleep, can still end the session. If the session is unavailable at unlock, the agent rebuilds context from task memory and fresh images.
+The [gateway](docs/sessions.md#what-persists) keeps an idle session for 24 hours by default. Set `SKYDIVE_GATEWAY_IDLE_SECONDS` on the vLLM server to change this. If the connection expires during a pause, resume rebuilds context from task memory and fresh images in the same run.
 
 The interactive controller uses Accessibility to minimize the foreground launcher's focused window and restore it on exit. If the foreground app is outside its process tree or the window cannot be minimized, it leaves it alone. The panel hides before execution. Live mode ignores terminal input and discards pending keystrokes on exit so they cannot run later in the launching shell.
 
@@ -140,7 +140,7 @@ Live commands run with the permissions of that shell. Terminal output is visible
 
 ## How the agent sees the desktop
 
-[ScreenCaptureKit](native/Client/Capture.swift) streams each active display independently at up to 30 fps, with a long edge of up to 2,560 pixels. Each stream keeps its latest JPEG. The planner samples all streams at turn boundaries, even if an earlier input is still queued. Identical images can reuse decoded pixels and rendered views.
+[ScreenCaptureKit](native/Client/Capture.swift) streams each active display independently at up to 30 fps, with a long edge of up to 2,560 pixels. The [Swift renderer](native/Client/ImageRenderer.swift) uses Core Image on Metal to resize each new frame, encode the model JPEG and produce a 128 × 80 grayscale thumbnail for change detection. It retains the latest source frame for high-resolution inspections. At turn boundaries, Python forwards the JPEG bytes without decoding them, even while earlier inputs are queued.
 
 The [observation builder](agent/loop.py) labels each display with its image size and estimated age. The model sees held keys and buttons, queue depth, any input failure, the pointer location when available, and the time since the last input. It reads app names and controls from the images.
 
@@ -178,7 +178,7 @@ The reviewer receives neither the proposed plan nor previous review feedback. It
 
 - [Session](agent/__main__.py) reads live instructions from an idle-only [nonactivating panel](native/Client/InstructionPanel.swift) over a private pipe. It keeps the launcher quiet while working. Terminal preview and noninteractive `--task` calls work independently of the panel.
 - [Desktop](agent/desktop.py) exchanges JSON messages and JPEGs with the [Swift client](native/Client/Client.swift) over private process pipes. The keyboard layout and input implementation incorporate code from [Freefall](docs/FREEFALL-LICENSE.txt).
-- [Vision](agent/vision.py) splits 1,536 tiles of 32 × 32 pixels across displays, capped at 768 per display. An inspection can use up to 2,048 additional tiles. Provider token counts can differ from tile counts.
+- [Capture](native/Client/Capture.swift) splits 1,536 tiles of 32 × 32 pixels across displays, capped at 768 per display. An inspection can use up to 2,048 additional tiles. [Vision](agent/vision.py) maps those views back to the capture grid. Provider token counts can differ from tile counts.
 - [Planner](agent/loop.py) parses complete [action lines](agent/actions.py) as they arrive. A final fragment is usable only after successful response completion.
 - [Memory](agent/memory.py) pins the latest user goal. Virtual files, notes and paged history remain available across windows. The default text budget is 12,000 estimated tokens at three UTF-8 bytes each, excluding instructions, turn metadata, images and output.
 - [Persistent sessions](agent/persistent.py) append observations at generation boundaries. The [gateway](gateway/skydive_gateway.py) keeps the request open inside vLLM. With two available slots, summarization can overlap actions starting at 80% of the model context. The next window receives a fresh observation and a compact text history. See [setup and measured results](docs/sessions.md).
@@ -187,9 +187,13 @@ The [independent research notes](https://github.com/leezhuuuuu/skydive-research/
 
 ## Tests and local state
 
-Each turn in `.state/metrics.jsonl` records its status, text source, recognized event counts and available token usage. Observation-only turns have status `ok` and an empty action list. Each `wait` action records the requested delay in `wait_ms`. Its `elapsed_ms` measures the time to send the command. The `planning`, `summaries` and `review` entries cover extra calls. Diagnostics omit prompts, images, raw events and exception messages.
+Every live and preview instruction creates a directory under `.state/runs/<session>/` when inference starts. To find the latest run, use `ls -td .state/runs/*/ | head -1`. Each numbered JSON file records one request, including planning, actions, summaries and completion checks. The number is the request order. Use `turn` for the agent turn and `task` to group instructions. The `trace` paths in `.state/metrics.jsonl` are relative to `.state/`.
 
-- `displays` records each display ID, frame number, resolution, capture timestamp and estimated age. `capture.snapshot_ms` measures receiving and decoding the selected frames.
+Follow `previous` to reconstruct a streaming context. Each fresh context begins with `system`. Each update contains `prefix`, numbered image labels and JPEGs in model order, then `prompt`. The JPEGs include all display views, inspection crops and recalled images. Slots in `reused_slots` receive an unchanged-image label and refer to earlier pixels. Their files share storage through hard links. The `output` field preserves the model reply, including partial text on interruption. Check the action metrics to see which inputs were dispatched.
+
+The client appends new turns to `.state/metrics.jsonl` at each pause and when the run ends. Turn numbers continue across resumes, including interrupted model requests. Each turn records its status, text source, recognized event counts and available token usage. Observation-only turns have status `ok` and an empty action list. Each `wait` action records the requested delay in `wait_ms`. Its `elapsed_ms` measures the time to send the command. The `planning`, `summaries` and `review` entries cover extra calls. The metrics file omits prompts, image bytes, raw events and exception messages.
+
+- `displays` records each display ID, frame number, resolution, capture timestamp and estimated age. `encode_ms` measures native resizing, JPEG encoding and thumbnail generation. `capture.snapshot_ms` measures the request through receipt of all selected images and thumbnails.
 - `prefix_bytes` measures the text history appended before images. `context_before` and `context_tokens` give the window occupancy before and after the turn. `images_sent` and `jpeg_bytes_sent` count the uploaded images.
 - `ttft_ms` includes network and queue time. `stream_span_ms` measures the first through last text deltas. A bounded reader continues during command validation. `render_ms` measures the gateway's input rendering time.
 - `actions` records each queued command’s verb, dispatch timing and pointer display ID. Its `native` result has a session-local ID and status. For finished inputs it records `started` and `finished` on the capture clock, `queue_ms`, `execution_ms` and a code on failure. `completed` means the native executor finished. The receiving app may still ignore the input. Other outcomes are `failed`, `simulated`, `interrupted` and `unconfirmed`.
@@ -199,4 +203,4 @@ Each turn in `.state/metrics.jsonl` records its status, text source, recognized 
 
 The [live benchmark](docs/benchmarks.md) has 28 independently graded tasks on a dashboard, canvas, scheduling app and native documents. It requires explicit execution and sends real screen images to your configured model.
 
-`.state/tasks.sqlite` stores unencrypted task text, including typed strings, notes, previous requests and virtual files. `.state/metrics.jsonl` records the frame wait (`frame_wait_ms`), estimated image age at request time (`frame_age_ms`), time to the first parsed physical command (`first_action_ms`), image dimensions, window index and provider token counts when available. Disk history can grow over time. Screenshots stay in memory locally. The state directory, dependencies and machine-specific settings are ignored by Git.
+`.state/tasks.sqlite` stores task text, including typed strings, notes, previous requests and virtual files. `.state/metrics.jsonl` records the frame wait (`frame_wait_ms`), estimated image age at request time (`frame_age_ms`), time to the first parsed physical command (`first_action_ms`), image dimensions, window index and provider token counts when available. Files under `.state/` are unencrypted and retained until deleted. Traces exclude transport headers but can contain sensitive information visible on screen or in messages. Git ignores the state directory, dependencies and machine-specific settings.

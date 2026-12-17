@@ -37,6 +37,8 @@ def _endpoint(base):
 class SessionModel:
     """Connection settings shared by independent inference windows."""
 
+    trace = None
+
     def __init__(self, base_url, model, api_key=None, *, watermark=.80, timeout=90):
         self.url = _endpoint(base_url)
         self.model = model.strip()
@@ -78,6 +80,7 @@ class InferenceWindow:
         self.ws = None
         self.reader = None
         self.previous = ()
+        self.previous_trace = None
         self.used = 0
         self.usage = {}
         self.diagnostics = {}
@@ -123,7 +126,7 @@ class InferenceWindow:
             await self.reader
             self.reader = None
         finally:
-            # A lock cancels dispatch immediately, including partial lines. Let the
+            # A pause cancels dispatch immediately, including partial lines. Let the
             # reader reach the gateway's next append boundary without backpressure.
             discard = True
             if pending.full():
@@ -135,7 +138,7 @@ class InferenceWindow:
             if self.reader:
                 await asyncio.shield(self.reader)
                 self.reader = None
-            self.previous = ()  # Always send complete post-unlock images.
+            self.previous = ()  # Always send complete images after resuming.
             if self.ws:
                 async with asyncio.timeout(6):
                     pong = await self.ws.ping()
@@ -150,11 +153,11 @@ class InferenceWindow:
     async def _stream(self, system, prompt, images, prefix, identities):
         self.usage = {}
         self.diagnostics = {"backend": "session", "text_source": "none", "event_types": {}}
+        request = None
+        status = "failed"
         start = monotonic()
         try:
             async with asyncio.timeout(self.model.timeout):
-                if self.ws is None:
-                    await self._open()
                 fresh = not self.used
                 # Only reuse a live image in the same slot, with the same source,
                 # geometry and bytes. Recalled historical images are always sent.
@@ -163,12 +166,19 @@ class InferenceWindow:
                 for index, jpeg in enumerate(images):
                     same = index < min(len(current), len(self.previous)) and current[index] == self.previous[index]
                     payload.append(None if same else base64.b64encode(jpeg).decode("ascii"))
+                message = dict(model=self.model.model, system=system if fresh else None,
+                               prefix=prefix, prompt=prompt, images=payload)
+                if self.model.trace:
+                    request = self.model.trace.start(message, images, None if fresh else self.previous_trace)
+                    self.previous_trace = request.path.name
+                    self.diagnostics["trace"] = str(request.path)
+                if self.ws is None:
+                    await self._open()
                 self.diagnostics.update(context_limit=self.limit, context_before=self.used,
                                         prefix_bytes=len(prefix.encode()), images_sent=len(images) - payload.count(None),
                                         jpeg_bytes_sent=sum(len(b) for b, item in zip(images, payload) if item),
                                         text_bytes=len((prefix + prompt).encode()))
-                await self.ws.send(json.dumps(dict(model=self.model.model, system=system if fresh else None,
-                                                   prefix=prefix, prompt=prompt, images=payload), ensure_ascii=False))
+                await self.ws.send(json.dumps(message, ensure_ascii=False))
                 while True:
                     event = json.loads(await self.ws.recv())
                     if event["type"] in {"delta", "end", "full"}:
@@ -177,6 +187,8 @@ class InferenceWindow:
                     elapsed = round((monotonic() - start) * 1000)
                     self.diagnostics.setdefault("first_event_ms", elapsed)
                     if event["type"] == "delta":
+                        if request:
+                            request.output.append(event["text"])
                         first = self.diagnostics.setdefault("ttft_ms", elapsed)
                         self.diagnostics.update(text_source="delta", stream_span_ms=elapsed - first)
                         yield event["text"]
@@ -185,19 +197,27 @@ class InferenceWindow:
                         self.previous = current
                         self.usage = {key: event[key] for key in ("input_tokens", "output_tokens")}
                         self.diagnostics.update(context_tokens=self.used, render_ms=event["render_ms"])
+                        status = "ok"
                         return
                     elif event["type"] == "full" and "ttft_ms" not in self.diagnostics:
+                        status = "full"
                         if fresh:
                             raise GatewayError("Initial observation exceeds the model context")
                         raise WindowFull()
                     else:
                         raise GatewayError("Unexpected gateway event")
+        except (asyncio.CancelledError, GeneratorExit):
+            status = "interrupted"
+            raise
         except TimeoutError:
             phase = "Model gateway connection" if self.ws is None else "Model response"
             raise GatewayError(f"{phase} timed out after {monotonic() - start:.1f}s") from None
         except (OSError, WebSocketException, ValueError, KeyError) as error:
             raise GatewayError("Persistent inference failed. Check /v1/skydive and the vLLM gateway log "
                                 f"({type(error).__name__})") from None
+        finally:
+            if request:
+                await request.finish(status)
 
 
 class ActionSession:

@@ -166,7 +166,7 @@ class Cursor:
     def locate(self, views: Sequence[View]):
         x, y = self.point
         for index, view in enumerate(views, 1):
-            if view.frame.display_id != self.display_id or view.frame.pixels.size != self.size:
+            if view.frame.display_id != self.display_id or view.frame.size != self.size:
                 continue
             l, t, r, b = view.box
             if l <= x < r and t <= y < b:

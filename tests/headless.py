@@ -55,7 +55,7 @@ class WebKit(Screen):
         await self.page.goto(workspace.url)
         self.current = None
 
-    async def observe(self):
+    async def observe(self, inspection=None):
         await asyncio.sleep(.08)
         jpeg = await self.page.screenshot(type="jpeg", quality=90)
         self.push(self.current.seq + 1 if self.current else 1, jpeg)

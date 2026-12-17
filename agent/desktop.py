@@ -8,8 +8,10 @@ from pathlib import Path
 import secrets
 from time import monotonic
 
+from PIL import Image
+
 from .actions import Command, native_line
-from .vision import Frame, Screen
+from .vision import Frame, Screen, THUMBNAIL_SIZE
 
 ROOT = Path(__file__).resolve().parents[1]
 CLIENT = ROOT / ".build/native/debug/SkydiveClient"
@@ -49,6 +51,8 @@ async def _reap(proc):
 
 
 class Desktop(Screen):
+    original = False
+
     def __init__(self, execute: bool, *, overlay=True):
         super().__init__()
         self.dry_run = not execute
@@ -57,7 +61,6 @@ class Desktop(Screen):
         self.displays = {}
         self.observations = asyncio.Queue()
         self.reported = asyncio.Event()
-        self._unlocked = asyncio.Event()
         self._serial = 0
         self._pending = {}
         self.failures = []
@@ -82,7 +85,7 @@ class Desktop(Screen):
         await self.proc.stdin.drain()
 
     async def cancel_inputs(self):
-        if not self.stopped.is_set() and not self.locked.is_set():
+        if not self.stopped.is_set() and not self.paused.is_set():
             through = self._serial
             await self._send("cancel", id=through)
             # Only on teardown. Drain results that were already in the pipe before
@@ -103,7 +106,6 @@ class Desktop(Screen):
 
     def stop(self, reason, status="interrupted"):
         super().stop(reason)
-        self._unlocked.set()
         self._clear(status)
         self.observations.put_nowait(None)
 
@@ -121,7 +123,7 @@ class Desktop(Screen):
             item.finish("simulated" if self.dry_run else "completed")
 
     async def _read(self):
-        """Each JSON observation header is followed by its exact JPEG byte ranges."""
+        """Each display sends the model JPEG, 128×80 gray bytes and an optional detail JPEG."""
         stream = self.proc.stdout
         try:
             while line := await stream.readline():
@@ -129,18 +131,27 @@ class Desktop(Screen):
                 match data["event"]:
                     case "observation":
                         received = monotonic()
-                        jpegs = [await stream.readexactly(d["bytes"]) for d in data["displays"]]
-                        self.observations.put_nowait((data, jpegs, received))
+                        frames = []
+                        for d in data["displays"]:
+                            jpeg = await stream.readexactly(d["bytes"])
+                            raw = await stream.readexactly(THUMBNAIL_SIZE[0] * THUMBNAIL_SIZE[1])
+                            detail = await stream.readexactly(d["detailBytes"])
+                            frames.append(Frame(
+                                seq=d["seq"], display_id=d["id"], captured=d["captured"],
+                                local_time=received - (data["sent"] - d["captured"]),
+                                encoding_ms=round(d["encodeMS"], 2), size=(d["shotWidth"], d["shotHeight"]),
+                                pixels=None, thumbnail=Image.frombytes("L", THUMBNAIL_SIZE, raw),
+                                source=jpeg, view_size=(d["viewWidth"], d["viewHeight"]), detail=detail or None))
+                        self.observations.put_nowait((data, tuple(frames)))
                     case "result":
                         self._result(data)
-                    case "locked":
-                        self._unlocked.clear()
-                        self.locked.set()
+                    case "paused":
                         self._clear()
+                        self.suspend(data.get("reason"))
                     case "cancelled":
                         self._cancel_through(data["through"])
                     case "unlocked":
-                        self._unlocked.set()
+                        self.unlock()
                     case "reported":
                         self._clear()
                         self.reported.set()
@@ -153,7 +164,7 @@ class Desktop(Screen):
             if not self.stopped.is_set():
                 self.stop("Mac client disconnected", "unconfirmed")
 
-    async def report(self, task_id, message, *, paused, incoming):
+    async def report(self, message, *, paused):
         if not self.overlay:
             return
         await self._send("report", message=("Paused · " if paused else "Done · ") + message)
@@ -161,18 +172,16 @@ class Desktop(Screen):
             await asyncio.wait_for(self.reported.wait(), 2)
         except TimeoutError:
             return  # The full result is also available in the terminal.
-        if incoming:
-            await asyncio.wait((self.reader, incoming), return_when=asyncio.FIRST_COMPLETED)
-        else:
-            await asyncio.wait((self.reader,), timeout=8)
+        await asyncio.wait((self.reader,), timeout=8)
+
+    async def pause(self, reason):
+        await self._send("pause", message=reason)
+        await self.manual_pause.wait()
 
     async def resume(self):
-        await self._unlocked.wait()
-        if self.stopped.is_set():
-            raise RuntimeError(self.reason)
+        await super().resume()
         self.observations = asyncio.Queue()
         self.failures.clear()
-        self.locked.clear()
         await self._send("resume")
 
     async def latest(self, timeout=8):
@@ -181,34 +190,34 @@ class Desktop(Screen):
                 await Desktop.observe(self)
         return self.current
 
-    async def observe(self):
+    async def observe(self, inspection=None):
         start = monotonic()
-        await self._send("observe")
+        options = {}
+        if self.original:
+            options["original"] = True
+        if inspection:
+            frame, (left, top, right, bottom) = inspection
+            width, height = frame.size
+            options["inspection"] = dict(display=frame.display_id, width=width, height=height,
+                                         left=left, top=top, right=right, bottom=bottom)
+        await self._send("observe", **options)
         try:
             batch = await asyncio.wait_for(self.observations.get(), 8 if not self.displays else 2)
         except TimeoutError:
             raise TimeoutError("Timed out waiting for the Mac display streams") from None
         if batch is None:
             raise RuntimeError(self.reason)
-        data, jpegs, received = batch
-        displays = {d["id"]: d for d in data["displays"]}
-        frames = await asyncio.gather(*(
-            asyncio.to_thread(Frame.decode, d["seq"], jpeg, display_id=d["id"], previous=self.frames.get(d["id"]),
-                              captured=d["captured"], received=received, encoding_s=data["sent"] - d["captured"])
-            for d, jpeg in zip(displays.values(), jpegs, strict=True)))
+        data, frames = batch
         if self.stopped.is_set():
             raise RuntimeError(self.reason)
-        if not frames or any(f.pixels.size != (d["shotWidth"], d["shotHeight"])
-                             for f, d in zip(frames, displays.values())):
-            raise RuntimeError("Unexpected display dimensions")
-        self.displays = displays
+        self.displays = {d["id"]: d for d in data["displays"]}
         self.frames = {f.display_id: f for f in frames}
         self.observation_metrics = dict(snapshot_ms=round((monotonic() - start) * 1000),
                                         pending=data["pending"])
         state = {k: data[k] for k in ("held", "pending", "cursor") if k in data}
         if self.failures:
             state["input_failed"], self.failures = self.failures, []
-        return tuple(frames), state
+        return frames, state
 
     async def _submit(self, cmd: Command):
         # Leave room for the native worker. Only a full FIFO slows the producer.
@@ -217,7 +226,7 @@ class Desktop(Screen):
                                return_when=asyncio.FIRST_COMPLETED)
         if self.stopped.is_set():
             raise RuntimeError(self.reason)
-        if self.locked.is_set():
+        if self.paused.is_set():
             raise asyncio.CancelledError
         self._serial += 1
         outcome = dict(id=self._serial, status="queued")

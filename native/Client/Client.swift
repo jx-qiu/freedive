@@ -12,6 +12,8 @@ struct Request: Decodable {
     var display: UInt32?
     var line: String?
     var message: String?
+    var inspection: Inspection?
+    var original: Bool?
 }
 
 /// Keep JPEG writes off the main thread so the event tap can always preempt input.
@@ -23,7 +25,7 @@ private func send(_ fields: [String: Any], images: [Data] = []) {
     output.async {
         let stream = FileHandle.standardOutput
         stream.write(header)
-        for jpeg in images { stream.write(jpeg) }
+        for data in images { stream.write(data) }
     }
 }
 
@@ -52,7 +54,7 @@ final class Client {
 
     func start() {
         if !fixture {
-            access = DesktopAccess(onLock: { [weak self] in self?.lock() },
+            access = DesktopAccess(onLock: { [weak self] in self?.pause() },
                 onUnlock: { send(["event": "unlocked"]) })
             access?.start()
         }
@@ -71,10 +73,10 @@ final class Client {
                 stop("Enable Accessibility to control the Mac")
                 return
             }
-            panel?.show("Skydive  ·  Move mouse to stop")
+            panel?.show("Skydive  ·  Move mouse to pause")
             tap = Takeover { [weak self] in
                 guard self?.active == true, self?.access?.check() != false else { return }
-                self?.stop("Physical input detected. Enter /resume to continue.")
+                self?.pause("Physical input detected.")
             }
             do { try tap?.start() }
             catch { stop("Enable Input Monitoring for physical takeover"); return }
@@ -84,16 +86,17 @@ final class Client {
                 let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
                 try Task.checkCancellation()
                 let own = content.applications.filter { $0.processID == getpid() }
-                let screens = Display.active().map(Capture.init)
-                guard !screens.isEmpty else { throw ClientError("No active display") }
-                for capture in screens {
+                let displays = Display.active()
+                guard !displays.isEmpty else { throw ClientError("No active display") }
+                for display in displays {
+                    let capture = Capture(display, displayCount: displays.count)
                     guard let source = content.displays.first(where: { $0.displayID == capture.display.id }) else {
                         throw ClientError("Display unavailable")
                     }
-                    capture.onLoss = { [weak self] lost in
-                        guard let self, self.captures.contains(where: { $0 === lost }),
-                              self.access?.check() != false else { return }
-                        self.stop("Display capture interrupted")
+                    capture.onLoss = { [weak client = self] lost in
+                        guard let client, client.captures.contains(where: { $0 === lost }),
+                              client.access?.check() != false else { return }
+                        client.pause("Display capture interrupted.")
                     }
                     try await capture.start(source, excluding: own)
                     if Task.isCancelled { capture.stop(); return }
@@ -129,10 +132,12 @@ final class Client {
         panel?.hide()
     }
 
-    private func lock() {
+    private func pause(_ reason: String? = nil) {
         guard !finished else { return }
         clear()
-        send(["event": "locked"])
+        var event = ["event": "paused"]
+        event["reason"] = reason
+        send(event)
     }
 
     func stop(_ reason: String) {
@@ -149,7 +154,7 @@ final class Client {
 
     private func validLayout() -> Bool {
         guard fixture || captures.map(\.display) == Display.active() else {
-            stop("Display layout changed. Enter /resume to capture the new layout.")
+            pause("Display layout changed.")
             return false
         }
         return true
@@ -157,8 +162,12 @@ final class Client {
 
     func receive(_ request: Request) {
         guard !finished else { return }
+        if request.op == "pause" {
+            pause(request.message ?? "Paused by user.")
+            return
+        }
         if request.op == "resume" {
-            if access?.resume() == true { begin() }
+            if !active, access?.resume() != false { begin() }
             return
         }
         if request.op == "report" {
@@ -178,11 +187,11 @@ final class Client {
             observation = Task {
                 do {
                     while !Task.isCancelled {
-                        if startup == nil, try snapshot() { return }
+                        if startup == nil, try await snapshot(request) { return }
                         try await Task.sleep(for: .milliseconds(5))
                     }
                 } catch {
-                    if !Task.isCancelled { stop("Display capture interrupted") }
+                    if !Task.isCancelled { pause("Display capture interrupted.") }
                 }
             }
         case "input":
@@ -197,19 +206,35 @@ final class Client {
         }
     }
 
-    private func snapshot() throws -> Bool {
+    private func snapshot(_ request: Request) async throws -> Bool {
         guard active, access?.check() != false, validLayout() else { return true }
         var screens: [[String: Any]] = []
         var images: [Data] = []
+        let original = request.original == true
         for capture in captures {
             guard let sample = try capture.read() else { return false }
             let display = capture.display
+            // The masked benchmark needs source pixels before applying its privacy mask.
+            let jpeg = original ? try await sample.originalJPEG() : sample.jpeg
+            var detail = Data()
+            // A resumed display may have a different capture grid.
+            if let region = request.inspection, region.display == display.id,
+               region.width == display.shotWidth, region.height == display.shotHeight {
+                detail = try await sample.detailJPEG(region)
+            }
+            try Task.checkCancellation()
             screens.append(["id": display.id, "x": display.x, "y": display.y,
                             "width": display.width, "height": display.height,
                             "shotWidth": display.shotWidth, "shotHeight": display.shotHeight,
-                            "seq": sample.seq, "captured": sample.captured, "bytes": sample.jpeg.count])
-            images.append(sample.jpeg)
+                            "viewWidth": original ? display.shotWidth : Int(capture.viewSize.width),
+                            "viewHeight": original ? display.shotHeight : Int(capture.viewSize.height),
+                            "seq": sample.seq, "captured": sample.captured, "encodeMS": sample.encodeMS,
+                            "bytes": jpeg.count, "detailBytes": detail.count])
+            images.append(jpeg)
+            images.append(sample.thumbnail)
+            if !detail.isEmpty { images.append(detail) }
         }
+        guard active, access?.check() != false else { return true }
         var state: [String: Any] = ["event": "observation", "sent": CACurrentMediaTime(),
                                     "displays": screens, "held": executor.held,
                                     "pending": queue.count + (worker == nil ? 0 : 1)]
@@ -223,7 +248,7 @@ final class Client {
     private func pump() {
         guard worker == nil, !queue.isEmpty, active, access?.check() != false, validLayout() else { return }
         guard captures.allSatisfy({ $0.available }) else {
-            stop("Display capture interrupted")
+            pause("Display capture interrupted.")
             return
         }
         let (item, received) = queue.removeFirst()

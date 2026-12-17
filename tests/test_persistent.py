@@ -3,15 +3,18 @@ import asyncio
 import base64
 from contextlib import aclosing, closing
 import json
+from pathlib import Path
+import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, patch
 
 from websockets.asyncio.server import serve
 
-from agent.loop import Agent, PLAN, REVIEW, SYSTEM
+from agent.loop import Agent, PLAN, REVIEW, SUMMARY, SYSTEM
 from agent.memory import Memory
 from agent.persistent import ActionSession, GatewayError, SessionModel
+from agent.trace import RunTrace
 from agent.vision import Screen
 from gateway.skydive_gateway import Engine, serve_session
 from tests.test_loop import jpeg
@@ -82,6 +85,80 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
     async def ask(self, images, identities):
         return "".join([p async for p in self.session.stream("rules", "observation", images, identities)])
 
+    async def test_trace_reconstructs_each_model_update_and_its_exact_images(self):
+        state = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.model.trace = RunTrace(state, "session", self.memory.task_id)
+        plan = FakeEngine(["Compare both images."])
+        actions = FakeEngine(["inspect 2 10 20 80 50", "recall 1", "", "done Ready"])
+        actions.limit = 1000
+        review = FakeEngine(["I checked both.\nOK"])
+        summary = FakeEngine(["Combined results."])
+        self.script = iter((plan, actions, review, summary))
+        screen = Screen()
+        screen.dry_run = False
+        screen.push(1, jpeg())
+        screen.push(1, jpeg("red"), display_id=73)
+
+        async def observe(inspection=None):
+            if inspection:
+                screen.push(2, jpeg("black"), display_id=73)
+            return tuple(screen.frames.values()), dict(pending=0, cursor=[73, 15, 27])
+
+        screen.observe = observe
+        agent = Agent(screen, self.model, self.memory, plan=True, log=lambda _: None)
+        self.assertEqual(await agent.run(), "Ready")
+        summaries = []
+        await self.model.complete(SUMMARY, "earlier observations", metrics=summaries)
+        directory = state / "runs" / "session"
+        paths = sorted(directory.glob("*.json"))
+        metrics = [*agent.metrics[0]["planning"], *agent.metrics, *agent.metrics[-1]["review"], *summaries]
+        self.assertEqual([state / m["trace"] for m in metrics], paths)
+        records = [json.loads(p.read_text()) for p in paths]
+        self.assertEqual([r["kind"] for r in records], ["plan"] + ["action"] * 4 + ["review", "summary"])
+        self.assertEqual([r["output"] for r in records], ["Compare both images.", "inspect 2 10 20 80 50",
+                         "recall 1", "", "done Ready", "I checked both.\nOK", "Combined results."])
+        self.assertEqual([r["previous"] for r in records], [None, None, paths[1].name, paths[2].name,
+                                                          paths[3].name, None, None])
+        self.assertEqual([len(r["images"]) for r in records], [0, 2, 3, 3, 2, 3, 0])
+        self.assertEqual(records[2]["image_labels"], ["\nImage 1 unchanged since last turn.\n",
+                                                     "\nImage 2:\n", "\nImage 3:\n"])
+        requests = [request for engine in self.connections for request in engine.updates]
+        for record, message in zip(records, requests, strict=True):
+            files = [directory / name for name in record["images"]]
+            for key in ("model", "system", "prefix", "prompt"):
+                self.assertEqual(record[key], message[key])
+            for slot, (path, encoded) in enumerate(zip(files, message["images"], strict=True), 1):
+                if encoded is None:
+                    self.assertIn(slot, record["reused_slots"])
+                    previous = json.loads((directory / record["previous"]).read_text())
+                    self.assertTrue(path.samefile(directory / previous["images"][slot - 1]))
+                else:
+                    self.assertNotIn(slot, record["reused_slots"])
+                    self.assertEqual(path.read_bytes(), base64.b64decode(encoded))
+        self.assertEqual((directory / records[3]["images"][2]).read_bytes(), jpeg("red"))
+        self.assertFalse(list(directory.glob("*.tmp")))
+
+    async def test_trace_retains_partial_generation_when_stopped_before_any_action(self):
+        state = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.model.trace = RunTrace(state, "session", self.memory.task_id)
+        engine = FakeEngine([])
+        self.script = iter([engine])
+
+        async def generate():
+            await engine.pending.get()
+            part = SimpleNamespace(text="click 1 ", token_ids=[7], finish_reason=None)
+            yield SimpleNamespace(outputs=[part], finished=False)
+            await asyncio.Event().wait()
+
+        engine.generate = generate
+        async with aclosing(self.session.stream("rules", "observe", [jpeg()], [1])) as stream:
+            self.assertEqual(await anext(stream), "click 1 ")
+        await self.session.aclose()
+        path = state / self.session.window.diagnostics["trace"]
+        record = json.loads(path.read_text())
+        self.assertEqual((record["status"], record["output"]), ("interrupted", "click 1 "))
+        self.assertEqual((path.parent / record["images"][0]).read_bytes(), jpeg())
+
     async def test_streaming_actions_reuse_live_slots_only_and_review_is_independent(self):
         engine = FakeEngine(["note Compare colors\nclick 2 10 10", "", "done Ready"])
         verification = FakeEngine(["Current evidence is visible.\nOK"])
@@ -92,7 +169,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         screen.push(8, jpeg("red"), display_id=73)
         actions = []
 
-        async def observe():
+        async def observe(inspection=None):
             return tuple(screen.frames.values()), dict(held=[], pending=0, unexpected="Private detail")
 
         async def act(cmd, frame):
@@ -184,12 +261,13 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
 
         async def dispatch(command, frame):
             actions.append(command.line)
-            screen.locked.set()
+            screen.suspend()
 
         async def resume():
             paused.set()
             await unlock.wait()
-            screen.locked.clear()
+            screen.unlock()
+            await Screen.resume(screen)
             screen.push(2, jpeg())  # Even identical pixels must travel after unlock.
 
         screen.dispatch, screen.resume = dispatch, resume

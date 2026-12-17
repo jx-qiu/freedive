@@ -117,8 +117,8 @@ class Safari(Desktop):
             raise Boundary("window_changed")
         return fixture
 
-    async def observe(self):
-        frames, state = await super().observe()
+    async def observe(self, inspection=None):
+        frames, state = await super().observe(inspection)
         self.fixture = await self.check()
         return frames, state
 
@@ -145,7 +145,7 @@ class Safari(Desktop):
                 await asyncio.sleep(.1)
 
     async def activate(self, window):
-        if self.dry_run or self.stopped.is_set() or self.locked.is_set():
+        if self.dry_run or self.stopped.is_set() or self.paused.is_set():
             raise Boundary("window_changed")
         await fixture_guard("activate", window)
         await asyncio.sleep(.2)
@@ -170,7 +170,7 @@ class Safari(Desktop):
     async def open_document(self, path):
         # One new process per scratch file isolates saves from existing documents.
         await self.latest()
-        if self.dry_run or self.stopped.is_set() or self.locked.is_set():
+        if self.dry_run or self.stopped.is_set() or self.paused.is_set():
             raise Boundary("window_changed")
         subprocess.run(["open", "-n", "-a", "TextEdit", str(path), "--args", "-ApplePersistenceIgnoreState", "YES"],
                        check=True, timeout=10)

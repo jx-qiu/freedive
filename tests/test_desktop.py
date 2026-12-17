@@ -45,10 +45,12 @@ class Pipe:
         frames = [jpeg(color) for color in colors]
         displays = [dict(id=100+j, x=-320*j, y=0, width=320, height=200,
                          shotWidth=320, shotHeight=200, seq=3+j, captured=1.45 + .01*j,
-                         bytes=len(frame)) for j, frame in enumerate(frames)]
+                         viewWidth=320, viewHeight=200, encodeMS=3+j, bytes=len(frame), detailBytes=0)
+                    for j, frame in enumerate(frames)]
         self.event("observation", sent=1.5, displays=displays, **dict(held=[], pending=0) | state)
         for frame in frames:
             self.stdout.feed_data(frame)
+            self.stdout.feed_data(bytes(128 * 80))
 
 
 @asynccontextmanager
@@ -79,12 +81,13 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
             frames, state = await observe(screen, pipe, cursor=[101, 56, 66], held=["w"], pending=2)
             self.assertEqual(state, dict(cursor=[101, 56, 66], held=["w"], pending=2))
             self.assertEqual([f.display_id for f in frames], [100, 101])
-            self.assertEqual([f.encoding_ms for f in frames], [50, 40])
+            self.assertEqual([f.encoding_ms for f in frames], [3, 4])
+            self.assertGreaterEqual(frames[0].age_ms, 50)
             self.assertEqual(screen.displays[101]["x"], -320)
             self.assertEqual(frames[1].source, jpeg("red"))
             updated, _ = await observe(screen, pipe, colors=("white", "black"))
-            self.assertIs(updated[0].pixels, frames[0].pixels)
-            self.assertIsNot(updated[1].pixels, frames[1].pixels)
+            self.assertEqual(updated[0].source, frames[0].source)
+            self.assertNotEqual(updated[1].source, frames[1].source)
             self.assertIs(await screen.latest(), updated[0])
 
     async def test_secondary_pointer_and_foreground_typing(self):
@@ -122,9 +125,10 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
             await blocked
             blocked = asyncio.create_task(screen.act(command, frames[0]))
             await asyncio.sleep(0)
-            pipe.event("stopped", reason="Physical input detected")
-            with self.assertRaisesRegex(RuntimeError, "Physical input"):
+            pipe.event("paused", reason="Physical input detected")
+            with self.assertRaises(asyncio.CancelledError):
                 await asyncio.wait_for(blocked, 1)
+            self.assertTrue(screen.manual_pause.is_set())
             self.assertTrue(pipe.sent.empty())
 
     async def test_late_receipts_update_originating_turn_and_redact_input(self):
@@ -195,8 +199,8 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
                 await pipe.receive("observe")
                 pipe.snapshot()
                 await asyncio.wait_for(started.wait(), 2)
-                pipe.event("stopped", reason="Physical input detected")
-                with self.assertRaisesRegex(RuntimeError, "Physical input"):
+                pipe.event("stopped", reason="Client disconnected")
+                with self.assertRaisesRegex(RuntimeError, "Client disconnected"):
                     await asyncio.wait_for(task, 2)
                 self.assertTrue(canceled.is_set())
                 self.assertTrue(pipe.sent.empty())
@@ -207,8 +211,8 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
             cmd = parse("wait 250", action_views(frames))
             task = asyncio.create_task(screen.dispatch_and_wait(cmd, frames[0]))
             await pipe.receive("input")
-            pipe.event("locked")
-            await asyncio.wait_for(screen.locked.wait(), 1)
+            pipe.event("paused")
+            await asyncio.wait_for(screen.paused.wait(), 1)
             self.assertEqual(await task, "Input interrupted")
             self.assertFalse(screen.frames)
             resume = asyncio.create_task(screen.resume())
@@ -216,18 +220,43 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
             await pipe.receive("resume")
             await resume
             new, _ = await observe(screen, pipe, colors=("blue",))
-            self.assertFalse(screen.locked.is_set())
+            self.assertFalse(screen.paused.is_set())
             self.assertEqual([frame.source for frame in new], [jpeg("blue")])
 
     async def test_stop_remains_final_during_lock(self):
         async with connected() as (screen, pipe, _):
-            pipe.event("locked")
-            await screen.locked.wait()
+            pipe.event("paused")
+            await screen.paused.wait()
             task = asyncio.create_task(screen.resume())
             pipe.event("stopped", reason="Stopped")
             with self.assertRaisesRegex(RuntimeError, "Stopped"):
                 await asyncio.wait_for(task, 1)
             self.assertTrue(pipe.sent.empty())
+
+    async def test_resume_requires_both_unlock_and_explicit_user_consent(self):
+        for unlock_first in (True, False):
+            async with connected() as (screen, pipe, _):
+                await observe(screen, pipe)
+                pipe.event("paused", reason="Physical input detected.")
+                pipe.event("paused")
+                await screen.manual_pause.wait()
+                self.assertFalse(screen.frames)
+                task = asyncio.create_task(screen.resume())
+                if unlock_first:
+                    pipe.event("unlocked")
+                else:
+                    screen.allow_resume()
+                await asyncio.sleep(0)
+                self.assertFalse(task.done())
+                self.assertTrue(pipe.sent.empty())
+                if unlock_first:
+                    screen.allow_resume()
+                else:
+                    pipe.event("unlocked")
+                await pipe.receive("resume")
+                await task
+                self.assertFalse(screen.paused.is_set())
+                self.assertFalse(screen.manual_pause.is_set())
 
     async def test_capture_failure_before_first_frame(self):
         async with connected() as (screen, pipe, _):
@@ -237,16 +266,14 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(RuntimeError, "Display capture failed"):
                 await asyncio.wait_for(task, 1)
 
-    async def test_report_keeps_followup_for_next_instruction(self):
+    async def test_noninteractive_report_waits_for_dismissal(self):
         async with connected() as (screen, pipe, _):
             await observe(screen, pipe)
-            incoming = asyncio.get_running_loop().create_future()
-            task = asyncio.create_task(screen.report("task", "Done", paused=False, incoming=incoming))
+            task = asyncio.create_task(screen.report("Done", paused=False))
             self.assertIn("Done", (await pipe.receive("report"))["message"])
             pipe.event("reported")
             await screen.reported.wait()
             self.assertFalse(screen.frames)
             self.assertFalse(task.done())
-            incoming.set_result("Next")
+            pipe.close()
             await task
-            self.assertEqual(incoming.result(), "Next")

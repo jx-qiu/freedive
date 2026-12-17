@@ -13,6 +13,25 @@ private final class InvisiblePanel: InstructionPanel {
 
 @MainActor
 struct InstructionPanelTests {
+    @Test func multilinePasteStartsOneInstructionOnlyOnReturn() throws {
+        _ = NSApplication.shared
+        var replies: [String] = []
+        let panel = InvisiblePanel { replies.append($0) }
+        panel.present(InstructionPrompt(message: "Go", initial: true, canResume: false, session: "paste"))
+        panel.layoutIfNeeded()
+        let editor = try #require(panel.field.currentEditor() as? NSTextView)
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let command = "Read the title\n\nThen check the date.\n第二行"
+        board.setString(command + "\n", forType: .string)
+        #expect(editor.readSelection(from: board))
+        #expect(replies.isEmpty)
+        #expect(editor.string == command + "\n")
+        editor.insertNewline(nil)
+        #expect(replies == [command])
+        #expect(panel.orders == ["initial", "hidden"])
+    }
+
     @Test func promptAndSubmission() throws {
         _ = NSApplication.shared
         let request = #"{"message":"Go","session":"123","initial":true,"canResume":false}"#

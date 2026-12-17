@@ -10,6 +10,7 @@ from time import monotonic
 from PIL import Image, ImageChops
 
 CHANGE_THRESHOLD = .08
+THUMBNAIL_SIZE = (128, 80)
 
 
 def _jpeg(image):
@@ -42,13 +43,16 @@ def fit(width: int, height: int, budget: int) -> tuple[int, int]:
 @dataclass
 class Frame:
     seq: int
-    pixels: Image.Image
+    size: tuple[int, int]  # Native input grid, independent of the JPEG dimensions.
+    pixels: Image.Image | None  # Only local fixtures and masked benchmarks decode pixels.
     thumbnail: Image.Image
     captured: float | None  # Native session clock shared with command results.
     local_time: float  # Local receipt time minus native encoding time.
     source: bytes = field(repr=False)
     display_id: int = 0
     encoding_ms: float = 0
+    view_size: tuple[int, int] | None = None
+    detail: bytes | None = field(default=None, repr=False)
     # Keep only the normal view and the most recent inspection for this image.
     views: dict[str, tuple[tuple[int, ...], bytes]] = field(default_factory=dict, repr=False)
 
@@ -64,8 +68,8 @@ class Frame:
             if image.format != "JPEG" or image.width * image.height > 16_000_000:
                 raise ValueError("Bad source frame")
             rgb = image.convert("RGB")
-        thumb = rgb.resize((128, 80), Image.Resampling.BILINEAR).convert("L")
-        return cls(seq, rgb, thumb, captured, local_time, jpeg, display_id,
+        thumb = rgb.resize(THUMBNAIL_SIZE, Image.Resampling.BILINEAR).convert("L")
+        return cls(seq, rgb.size, rgb, thumb, captured, local_time, jpeg, display_id,
                    encoding_ms=round(encoding_s * 1000, 2))
 
     @property
@@ -73,7 +77,7 @@ class Frame:
         return round((monotonic() - self.local_time) * 1000)
 
     def same_grid(self, newer: "Frame") -> bool:
-        return self.display_id == newer.display_id and self.pixels.size == newer.pixels.size
+        return self.display_id == newer.display_id and self.size == newer.size
 
 
 class Screen:
@@ -81,7 +85,11 @@ class Screen:
         self.frames: dict[int, Frame] = {}
         self.updated = asyncio.Event()
         self.stopped = asyncio.Event()
-        self.locked = asyncio.Event()
+        self.paused = asyncio.Event()
+        self.manual_pause = asyncio.Event()
+        self.pause_reason = ""
+        self._locked = False
+        self._ready = asyncio.Event()
         self.reason = "User interrupted"
         self.observation_metrics = {}
         self.dispatch_metrics = {}
@@ -104,6 +112,36 @@ class Screen:
             self.reason = reason
         self.stopped.set()
         self.updated.set()
+        self._ready.set()
+
+    def suspend(self, reason=None):
+        """Lock and user takeover can overlap. Both must clear before resuming."""
+        self._ready.clear()
+        if reason is None:
+            self._locked = True
+            if not self.manual_pause.is_set():
+                self.pause_reason = "Desktop locked."
+        else:
+            self.pause_reason = reason
+            self.manual_pause.set()
+        self.paused.set()
+
+    def unlock(self):
+        self._locked = False
+        if not self.manual_pause.is_set():
+            self._ready.set()
+
+    def allow_resume(self):
+        self.manual_pause.clear()
+        if not self._locked:
+            self._ready.set()
+
+    async def resume(self):
+        while not self._ready.is_set():
+            await self._ready.wait()
+        if self.stopped.is_set():
+            raise RuntimeError(self.reason)
+        self.paused.clear()
 
     async def cancel_inputs(self):
         """Release held input and discard any commands still waiting to run."""
@@ -138,7 +176,7 @@ class Screen:
             raise TimeoutError(f"Timed out after {timeout:g}s waiting for the first display frame") from None
         raise RuntimeError(self.reason)
 
-    async def observe(self) -> tuple[tuple[Frame, ...], dict | None]:
+    async def observe(self, inspection=None) -> tuple[tuple[Frame, ...], dict | None]:
         await self.latest()
         return tuple(self.frames.values()), None
 
@@ -150,11 +188,20 @@ class UnavailableTarget(ValueError):
 class View:
     def __init__(self, frame: Frame, budget: int, box: tuple[int, int, int, int] | None = None):
         self.frame = frame
-        self.box = box or (0, 0, *frame.pixels.size)
+        self.box = box or (0, 0, *frame.size)
         self.is_detail = box is not None
         l, t, r, b = self.box
+        if frame.view_size is not None and not self.is_detail:
+            self.size = frame.view_size
+            self.jpeg = frame.source
+            return
         self.size = fit(r - l, b - t, budget)
-        if self.size == frame.pixels.size:
+        if frame.pixels is None:
+            if frame.detail is None:
+                raise UnavailableTarget("Inspection unavailable")
+            self.jpeg = frame.detail
+            return
+        if self.size == frame.size:
             self.jpeg = frame.source
             return
         slot = "inspection" if self.is_detail else "full"

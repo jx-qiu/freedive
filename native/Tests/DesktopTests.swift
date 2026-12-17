@@ -31,8 +31,10 @@ struct DesktopTests {
         let access = DesktopAccess(available: { available },
             onLock: { events.append("lock") }, onUnlock: { events.append("unlock") })
         #expect(access.check())
+        #expect(access.resume()) // A manual pause can end while the desktop is active.
         available = false
         #expect(!access.check())
+        #expect(!access.resume())
         access.poll()
         available = true
         access.poll()

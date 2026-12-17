@@ -231,7 +231,7 @@ class Memory:
         return self._db.execute("SELECT coalesce(max(id),0) FROM events WHERE task=?", (self.task_id,)).fetchone()[0]
 
     def since(self, cursor: int, *, interrupted=False) -> str:
-        """After a lock, distinguish dispatched commands from discarded model output."""
+        """After a pause, distinguish dispatched commands from discarded model output."""
         return self._tail(cursor, self._limit, live=not interrupted)
 
     async def _summarize(self, summarize, header, summary, lines):

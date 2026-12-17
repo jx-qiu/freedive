@@ -12,6 +12,10 @@ from time import monotonic
 from uuid import uuid4
 
 
+def image_label(slot, unchanged):
+    return f"\nImage {slot} unchanged since last turn.\n" if unchanged else f"\nImage {slot}:\n"
+
+
 class Gateway:
     """Register a route inside vLLM's existing authentication middleware."""
 
@@ -52,10 +56,8 @@ class Engine:
             content.append({"type": "input_text", "text": message["prefix"]})
         # Permit only inline images. Never ask the renderer to fetch a client URL.
         for slot, image in enumerate(message["images"], 1):
-            if image is None:
-                content.append({"type": "input_text", "text": f"\nImage {slot} unchanged since last turn.\n"})
-            else:
-                content.append({"type": "input_text", "text": f"\nImage {slot}:\n"})
+            content.append({"type": "input_text", "text": image_label(slot, image is None)})
+            if image is not None:
                 content.append({"type": "input_image", "image_url": "data:image/jpeg;base64," + image})
         content.append({"type": "input_text", "text": message["prompt"]})
         request = self.request(model=model, instructions=message["system"] if first else None,

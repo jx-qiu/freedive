@@ -10,14 +10,18 @@ from tests import live_workspace as suite
 
 
 class MaskedSafari(suite.Safari):
+    # Apply the mask in capture coordinates before resizing or inspecting.
+    original = True
+
     def visible_box(self, frame):
         return suite.pixel_box(self.displays[frame.display_id], self.fixture["content"])
 
     def masked(self, frame):
-        pixels = Image.new("RGB", frame.pixels.size, "#707070")
+        pixels = Image.new("RGB", frame.size, "#707070")
         visible = self.visible_box(frame)
         if visible[2] > visible[0] and visible[3] > visible[1]:
-            pixels.paste(frame.pixels.crop(visible), visible)
+            with Image.open(BytesIO(frame.source)) as source:
+                pixels.paste(source.crop(visible), visible)
         for rect in self.fixture["covers"]:
             cover = suite.pixel_box(self.displays[frame.display_id], rect, outward=True)
             if cover[2] > cover[0] and cover[3] > cover[1]:
@@ -34,7 +38,7 @@ class MaskedSafari(suite.Safari):
         self.observation_metrics["guard_ms"] = round((monotonic() - start) * 1000, 2)
         return fixture
 
-    async def observe(self):
+    async def observe(self, inspection=None):
         frames, state = await super().observe()
         masked = await asyncio.to_thread(lambda: tuple(self.masked(frame) for frame in frames))
         fields = ("held", "pending", "input_failed")

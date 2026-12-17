@@ -1,11 +1,15 @@
 """Exercise the real Swift process and input FIFO on two synthetic displays."""
 
 import asyncio
+from dataclasses import replace
+from io import BytesIO
 from unittest.mock import patch
+
+from PIL import Image
 
 from agent.actions import Cursor, parse
 from agent.desktop import Desktop, _launch
-from agent.vision import action_views
+from agent.vision import View, action_views, fit
 
 
 async def fixture(binary, mode, **kwargs):
@@ -19,8 +23,26 @@ async def main():
             frames, state = await screen.observe()
             assert [f.display_id for f in frames] == [11, 22] and screen.displays[22]["x"] < 0
             assert state == {"held": [], "pending": 0}
-            assert all(low == high for f in frames for low, high in f.pixels.getextrema())
-            views = action_views(frames)
+            assert all(f.pixels is None for f in frames)
+            with patch("PIL.Image.open", side_effect=AssertionError("Decoded a native JPEG")):
+                views = action_views(frames)
+                region = parse("inspect 1 50 50 400 240", views)
+                fresh, _ = await screen.observe((frames[0], region.args))
+                detail = View(fresh[0], 2048, region.args)
+            for view in views:
+                assert view.size == fit(*view.frame.size, 768)
+                assert view.jpeg is view.frame.source
+                assert view.frame.thumbnail.size == (128, 80)
+            assert detail.size[0] > 400 and detail.jpeg is fresh[0].detail
+            assert detail.point(0, 0) == region.args[:2]
+            for view in (*views, detail):
+                with Image.open(BytesIO(view.jpeg)) as image:
+                    assert image.size == view.size
+                    assert all(low == high for low, high in image.getextrema())
+            # A stale inspection after a resize must not invalidate the full display.
+            resized = replace(frames[0], size=(1920, 1200))
+            latest, _ = await screen.observe((resized, (1440, 0, 1920, 400)))
+            assert latest[0].detail is None and latest[0].source == frames[0].source
             commands = (
                 "open TextEdit", "press cmd+n", "press cmd+a", "press cmd+f",
                 "open Safari", "press cmd+l", "click 1 40 70", "double 2 40 70",
@@ -40,7 +62,7 @@ async def main():
                 error = await screen.dispatch_and_wait(cmd, frame)
                 assert not error, (line, error)
                 if cmd.point:
-                    cursor = Cursor(cmd.display_id, frame.pixels.size, cmd.destination or cmd.point)
+                    cursor = Cursor(cmd.display_id, frame.size, cmd.destination or cmd.point)
                 if line == "down mouse1":
                     _, state = await screen.observe()
                     assert state["held"] == ["w", "mouse1"]
@@ -72,6 +94,23 @@ async def main():
             assert last["status"] == "interrupted"
             _, after = await screen.observe()
             assert after == {"held": [], "pending": 0} and not screen._pending
+            # Pause native capture and clear in-flight input without replacing the process.
+            pid = screen.proc.pid
+            for _ in range(2):
+                await screen.dispatch_and_wait(parse("down shift", views), frames[0])
+                for line in ("wait 5000", "press b"):
+                    await screen.act(parse(line, views), frames[0])
+                queued = screen.dispatch_metrics["native"]
+                async with asyncio.timeout(2):
+                    await screen.pause("User requested a pause.")
+                    assert screen.manual_pause.is_set() and not screen.frames
+                    assert queued["status"] == "interrupted" and not screen._pending
+                    screen.allow_resume()
+                    await screen.resume()
+                    frames, state = await screen.observe()
+                assert screen.proc.pid == pid
+                assert state == {"held": [], "pending": 0}
+                assert [f.display_id for f in frames] == [11, 22]
         # A disconnect must preempt the native hold without waiting for its deadline.
         async with asyncio.timeout(3):
             async with Desktop(execute=False) as other:

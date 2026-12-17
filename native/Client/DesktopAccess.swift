@@ -1,7 +1,6 @@
 import AppKit
 
-/// Main-queue access to this login's desktop. An unlock only permits a
-/// restart. The agent must first discard the interrupted generation.
+/// Unlock permits capture to restart once the controller sends resume.
 final class DesktopAccess {
     static func usable(_ session: [String: Any]?) -> Bool {
         session?["kCGSSessionOnConsoleKey"] as? Bool == true &&
@@ -73,7 +72,7 @@ final class DesktopAccess {
     }
 
     func resume() -> Bool {
-        guard state == .ready else { return false }
+        guard state != .locked else { return false }
         guard available() else { suspend(); return false }
         state = .active
         return true

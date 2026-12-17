@@ -4,15 +4,37 @@ import ScreenCaptureKit
 /// One slot per display, continuously updated by ScreenCaptureKit. The pipe
 /// carries only the samples selected at an observation boundary.
 struct Sample {
-    var seq: Int
+    let seq: Int
     var captured: Double
-    let jpeg: Data
+    let source: CIImage
+    let jpeg, thumbnail: Data
+    let encodeMS: Double
+
+    init(seq: Int, captured: Double, image: CIImage, size: CGSize) throws {
+        self.seq = seq
+        self.captured = captured
+        self.source = image
+        let start = CACurrentMediaTime()
+        let preview = ImageRenderer.resize(image, to: size)
+        jpeg = try ImageRenderer.jpeg(preview)
+        thumbnail = ImageRenderer.thumbnail(preview)
+        encodeMS = (CACurrentMediaTime() - start) * 1000
+    }
+
+    // Render occasional extra views off the main actor so takeover stays responsive.
+    func detailJPEG(_ region: Inspection) async throws -> Data {
+        try ImageRenderer.detail(source, region)
+    }
+
+    func originalJPEG() async throws -> Data {
+        try ImageRenderer.jpeg(source)
+    }
 }
 
 final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     let display: Display
     private let queue = DispatchQueue(label: "skydive.capture", qos: .userInitiated)
-    private let context = CIContext()
+    let viewSize: CGSize
     private let lock = NSLock()
     private var latest: Sample?
     private var failed = false
@@ -21,7 +43,11 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
 
     var available: Bool { lock.withLock { !failed && latest != nil } }
 
-    init(_ display: Display) { self.display = display }
+    init(_ display: Display, displayCount: Int) {
+        self.display = display
+        let size = CGSize(width: display.shotWidth, height: display.shotHeight)
+        viewSize = ImageRenderer.fit(size, tiles: min(768, 1536 / displayCount))
+    }
 
     func start(_ source: SCDisplay, excluding own: [SCRunningApplication]) async throws {
         let filter = SCContentFilter(display: source, excludingApplications: own, exceptingWindows: [])
@@ -75,14 +101,12 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         }
         guard status == .complete, let pixels = buffer.imageBuffer,
               CVPixelBufferGetWidth(pixels) == display.shotWidth,
-              CVPixelBufferGetHeight(pixels) == display.shotHeight,
-              let jpeg = encode(CIImage(cvPixelBuffer: pixels)) else { return }
-        lock.withLock { latest = Sample(seq: (latest?.seq ?? 0) + 1, captured: captured, jpeg: jpeg) }
-    }
-
-    private func encode(_ image: CIImage) -> Data? {
-        context.jpegRepresentation(of: image, colorSpace: CGColorSpaceCreateDeviceRGB(),
-                                    options: [kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: 0.9])
+              CVPixelBufferGetHeight(pixels) == display.shotHeight else { return }
+        let seq = lock.withLock { (latest?.seq ?? 0) + 1 }
+        do {
+            let sample = try Sample(seq: seq, captured: captured, image: CIImage(cvPixelBuffer: pixels), size: viewSize)
+            lock.withLock { latest = sample }
+        } catch { invalidate(stopped: true) }
     }
 
     func read() throws -> Sample? {
@@ -97,9 +121,9 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         [Display(id: 11, x: 0, y: 0, width: 640, height: 400, shotWidth: 1280, shotHeight: 800),
          Display(id: 22, x: -800, y: -60, width: 800, height: 600, shotWidth: 800, shotHeight: 600)]
             .map { display in
-                let source = Capture(display)
+                let source = Capture(display, displayCount: 2)
                 let image = CIImage(color: .gray).cropped(to: CGRect(x: 0, y: 0, width: display.shotWidth, height: display.shotHeight))
-                source.latest = Sample(seq: 1, captured: CACurrentMediaTime(), jpeg: source.encode(image)!)
+                source.latest = try! Sample(seq: 1, captured: CACurrentMediaTime(), image: image, size: source.viewSize)
                 return source
             }
     }

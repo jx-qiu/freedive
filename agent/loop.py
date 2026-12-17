@@ -53,7 +53,7 @@ def observation(views, desktop):
             label = f"detail of display {number}"
         else:
             if sample and sample[0] == frame.display_id:
-                measured = Cursor(frame.display_id, frame.pixels.size, (sample[1], sample[2]))
+                measured = Cursor(frame.display_id, frame.size, (sample[1], sample[2]))
             age_ms = frame.age_ms
             displays.append(dict(display_id=frame.display_id, frame=frame.seq, width=width, height=height,
                                  age_ms=age_ms, captured=frame.captured, encode_ms=frame.encoding_ms))
@@ -103,9 +103,9 @@ class Agent:
         self.queued_cursor = None
         self.last_input = None
 
-    async def run(self, *, timeout=None) -> str | Assistance:
-        """Takeover cancels the active instruction and its model stream."""
-        plan = asyncio.create_task(self._operate(timeout))
+    async def run(self, *, timeout=None, interactive=False) -> str | Assistance:
+        """Keep the action session alive until the instruction ends."""
+        plan = asyncio.create_task(self._operate(timeout, interactive))
         stop = asyncio.create_task(self.screen.stopped.wait())
         try:
             await asyncio.wait([plan, stop], return_when=asyncio.FIRST_COMPLETED)
@@ -122,38 +122,47 @@ class Agent:
                 await asyncio.gather(plan, stop, return_exceptions=True)
                 await self.session.aclose()
 
-    async def _operate(self, timeout):
+    async def _operate(self, timeout, interactive):
         remaining = timeout
         while True:
-            resuming = self.screen.locked.is_set()
+            resuming = self.screen.paused.is_set()
             if resuming:
-                self.memory.record("interrupted", "Desktop locked. The last response may contain unsent "
-                                   "commands. Sent inputs may have been interrupted. Check the current screen.")
-                self.log("Paused · waiting for the Mac desktop to unlock")
+                reason = self.screen.pause_reason
+                if self.screen.manual_pause.is_set() and not interactive:
+                    return Assistance(reason)
+                self.log(f"Paused · {reason}")
+                self.crop = self.recalled = self.queued_cursor = None
+                if self.model.trace:
+                    self.model.trace.flush_metrics(self.metrics)
                 await self.screen.resume()
+                self.memory.record("interrupted", f"{reason} Resumed. The last response may contain unsent "
+                                   "commands. Sent inputs may have been interrupted. Check the current screen.")
                 self.log("Resuming · checking the desktop again")
 
             start = monotonic()
             work = asyncio.create_task(self._plan(resuming))
-            lock = asyncio.create_task(self.screen.locked.wait())
+            pause = asyncio.create_task(self.screen.paused.wait())
             try:
-                done, _ = await asyncio.wait((work, lock), timeout=remaining, return_when=asyncio.FIRST_COMPLETED)
-                if not self.screen.locked.is_set() and work in done:
-                    return work.result()
+                done, _ = await asyncio.wait((work, pause), timeout=remaining, return_when=asyncio.FIRST_COMPLETED)
                 if remaining is not None:
                     remaining -= monotonic() - start
                     if not done or remaining <= 0:
                         raise TimeoutError(f"Instruction time limit reached ({timeout:g} active seconds)")
+                if not self.screen.paused.is_set() and work in done:
+                    result = work.result()
+                    if not interactive or not isinstance(result, Assistance):
+                        return result
+                    await self.screen.pause(result.message)
             finally:
                 work.cancel()
-                lock.cancel()
-                await asyncio.gather(work, lock, return_exceptions=True)
+                pause.cancel()
+                await asyncio.gather(work, pause, return_exceptions=True)
 
     async def _plan(self, resuming):
         if resuming and not await self.session.resume():
             self.log("Inference window unavailable · rebuilding from task memory")
         for turn in range(self.first_turn + len(self.metrics), self.max_turns + 1):
-            if self.screen.locked.is_set():
+            if self.screen.paused.is_set():
                 return
             try:
                 result = await self._turn(turn)
@@ -185,7 +194,7 @@ class Agent:
             record("rotate")
             raise
         except asyncio.CancelledError:
-            if entry["actions"]:
+            if entry["actions"] or self.screen.paused.is_set():
                 record("interrupted")
             raise
         except Exception as error:
@@ -197,6 +206,8 @@ class Agent:
             record(entry.get("status", "ok"))
 
     async def _turn(self, turn):
+        if self.model.trace:
+            self.model.trace.turn = turn
         summaries = []
         planning = []
 
@@ -210,7 +221,7 @@ class Agent:
                 self.guidance = f"Proposed steps (adapt to observations):\n{plan[:2048]}\n"
 
         requested = monotonic()
-        frames, desktop = await self.screen.observe()
+        frames, desktop = await self.screen.observe(self.crop)
         wait_ms = round((monotonic() - requested) * 1000)
         views = await asyncio.to_thread(action_views, frames)
         saved = self.keyframes.observe(turn, views)
@@ -240,7 +251,7 @@ class Agent:
             context += f"Last input sent {monotonic() - self.last_input:.1f} seconds ago.\n"
         rules = PENDING_RULES if pending else OUTPUT_RULES
         prompt = f"{self.guidance}{context}{past}{labels}{rules}"
-        if self.screen.locked.is_set():
+        if self.screen.paused.is_set():
             return None
         description = " · ".join(f"display {i} frame {d['frame']} {d['width']}×{d['height']} ~{d['age_ms']} ms old"
                                  for i, d in enumerate(displays, 1))
@@ -320,7 +331,7 @@ class Agent:
             self._feedback(feedback)
 
         async for line in commands:
-            if self.screen.locked.is_set():
+            if self.screen.paused.is_set():
                 metric["status"] = "interrupted"
                 return None, count
             if self.screen.stopped.is_set():
@@ -373,7 +384,7 @@ class Agent:
                     if verb != "wait":
                         self.last_input = monotonic()
                     if cmd.point:
-                        self.queued_cursor = Cursor(frame.display_id, frame.pixels.size, cmd.destination or cmd.point)
+                        self.queued_cursor = Cursor(frame.display_id, frame.size, cmd.destination or cmd.point)
                     self.memory.record("dry-run" if self.screen.dry_run else "sent", cmd.line)
                 elif verb == "done":
                     done = args[0]

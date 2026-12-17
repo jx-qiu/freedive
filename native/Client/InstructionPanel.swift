@@ -45,7 +45,10 @@ class InstructionPanel: NSPanel {
         field.controlSize = .large
         field.font = .systemFont(ofSize: 15)
         field.bezelStyle = .roundedBezel
-        field.usesSingleLineMode = true
+        // Keep pasted newlines as text. Return still sends the field's action.
+        field.usesSingleLineMode = false
+        field.cell?.wraps = true
+        field.heightAnchor.constraint(equalToConstant: 64).isActive = true
         field.target = self
         field.action = #selector(run)
         initialFirstResponder = field
@@ -88,7 +91,7 @@ class InstructionPanel: NSPanel {
         let text = (prompt.message as NSString).boundingRect(
             with: CGSize(width: width - 52, height: 144), options: .usesLineFragmentOrigin,
             attributes: [.font: NSFont.systemFont(ofSize: 13)])
-        setContentSize(NSSize(width: width, height: 120 + min(144, ceil(text.height))))
+        setContentSize(NSSize(width: width, height: 156 + min(144, ceil(text.height))))
         setFrameTopLeftPoint(NSPoint(x: bounds.midX - width / 2, y: bounds.maxY - 32))
         if prompt.initial {
             makeKeyAndOrderFront(nil)

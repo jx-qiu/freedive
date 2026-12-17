@@ -1,5 +1,6 @@
 """Continuous instruction handling using synthetic desktops and local streams."""
 import asyncio
+import base64
 from contextlib import closing
 import json
 import os
@@ -27,8 +28,7 @@ class VirtualDesktop(Screen):
         self.actions = []
         self.reports = []
         self.closed = asyncio.Event()
-        self.waiting_for_unlock = asyncio.Event()
-        self.unlock = asyncio.Event()
+        self.waiting_for_resume = asyncio.Event()
 
     async def __aenter__(self):
         self.push(1, jpeg())
@@ -39,16 +39,19 @@ class VirtualDesktop(Screen):
 
     async def dispatch(self, cmd, frame):
         self.actions.append(cmd.line)
-        asyncio.get_running_loop().call_later(.01, self.push, frame.seq + 1, jpeg("black"))
+        self.push(frame.seq + 1, jpeg("black"))
 
-    async def report(self, task_id, message, *, paused, incoming):
-        self.reports.append((task_id, message, paused))
+    async def report(self, message, *, paused):
+        self.reports.append((message, paused))
+
+    async def pause(self, reason):
+        self.suspend(reason)
 
     async def resume(self):
-        self.waiting_for_unlock.set()
-        await self.unlock.wait()
+        self.waiting_for_resume.set()
+        await super().resume()
+        self.waiting_for_resume.clear()
         self.current = None
-        self.locked.clear()
         self.push(1, jpeg("blue"))
 
 
@@ -119,8 +122,8 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
 
     async def lock_desktop(self):
         screen = self.desktops[-1]
-        screen.locked.set()
-        await asyncio.wait_for(screen.waiting_for_unlock.wait(), 2)
+        screen.suspend()
+        await asyncio.wait_for(screen.waiting_for_resume.wait(), 2)
         return screen
 
     async def test_explicit_deadline_cancels_the_stream_without_replaying_input(self):
@@ -160,7 +163,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(self.args.timeout + .05)
         self.assertFalse(screen.closed.is_set())
         self.assertTrue(self.pending.empty())
-        screen.unlock.set()
+        screen.unlock()
         prompt, tokens, _ = await self.request()
         self.assertEqual(self.desktops, [screen])
         self.assertEqual(self.latest_image, jpeg("blue"))
@@ -177,7 +180,8 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.enter("/quit")
         await asyncio.wait_for(self.task, 2)
         metrics = (self.state / "metrics.jsonl").read_text().splitlines()
-        self.assertEqual([json.loads(line)["turn"] for line in metrics], [1, 2])
+        self.assertEqual([json.loads(line)["turn"] for line in metrics], [1, 2, 3])
+        self.assertEqual(json.loads(metrics[1])["status"], "interrupted")
         with closing(Memory(self.state / "tasks.sqlite", "job", self.args.task)) as memory:
             self.assertIn("reported: Verified", memory.history(10))
 
@@ -190,7 +194,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         tokens.put_nowait("type draft\npress ent")
         await asyncio.wait_for(self.desktops[0].updated.wait(), 2)
         screen = await self.lock_desktop()
-        screen.unlock.set()
+        screen.unlock()
         prompt, tokens, _ = await self.request()
         self.assertNotIn("Turn ", prompt)
         self.assertIn("type draft", prompt)
@@ -214,7 +218,11 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         second = await paused("Check another window")
         self.assertTrue(first.closed.is_set())
         self.enter("/stop")
-        await asyncio.wait_for(second.closed.wait(), 2)
+        await asyncio.wait_for(second.manual_pause.wait(), 2)
+        second.unlock()
+        await asyncio.sleep(0)
+        self.assertFalse(second.closed.is_set())
+        self.assertTrue(second.paused.is_set())
         await paused("Read the title")
         self.enter("/quit")
         await asyncio.wait_for(self.task, 2)
@@ -257,15 +265,42 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([json.loads(line)["turn"] for line in metrics], [1, 2])
         self.assertEqual({json.loads(line)["reasoning_effort"] for line in metrics}, {"none"})
 
+    async def test_terminal_paste_is_one_instruction_after_return(self):
+        await self.start()
+        self.reader.feed_data(b"Start: \x1b[200~first\r\n\n/stop\n")
+        self.reader.feed_data("第二行\n\x1b[201~".encode())
+        await asyncio.sleep(0)
+        self.assertFalse(self.desktops)
+        self.reader.feed_data(b"\n")
+        prompt, tokens, _ = await self.request()
+        self.assertIn("Goal: Start: first\n\n/stop\n第二行\n", prompt)
+        tokens.put_nowait("press tab")
+        tokens.put_nowait(None)
+        await self.request()
+        self.assertEqual(len(self.desktops), 1)
+        self.assertEqual(self.desktops[0].actions, ["press tab"])
+        self.enter("/quit")
+        await asyncio.wait_for(self.task, 2)
+
+    async def test_paste_with_only_a_trailing_newline_waits_for_return(self):
+        self.reader.feed_data(b"\x1b[200~Read the title\n\x1b[201~")
+        read = asyncio.create_task(cli.read_line(self.reader))
+        await asyncio.sleep(0)
+        self.assertFalse(read.done())
+        self.reader.feed_data(b"\n/stop\n")
+        self.assertEqual(await asyncio.wait_for(read, 1), "Read the title")
+        self.assertEqual(await cli.read_line(self.reader), "/stop")
+
     async def test_assistance_pauses_until_resume_then_reports_verified_success(self):
         self.args.task = "Check the document"
         await self.start()
         _, tokens, _ = await self.request()
         tokens.put_nowait("stop The document is locked. Please unlock it.")
         tokens.put_nowait(None)
-        first = self.desktops[0]
-        await asyncio.wait_for(first.closed.wait(), 2)
-        self.assertEqual(first.reports, [("job", "The document is locked. Please unlock it.", True)])
+        screen = self.desktops[0]
+        await asyncio.wait_for(screen.waiting_for_resume.wait(), 2)
+        self.assertFalse(screen.closed.is_set())
+        self.assertEqual(screen.pause_reason, "The document is locked. Please unlock it.")
         self.assertTrue(self.pending.empty())
         self.enter("/resume")
         prompt, tokens, _ = await self.request()
@@ -273,9 +308,9 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("blocked: The document is locked.", prompt)
         tokens.put_nowait("done The title is Résumé.")
         tokens.put_nowait(None)
-        second = self.desktops[1]
-        await asyncio.wait_for(second.closed.wait(), 2)
-        self.assertEqual(second.reports, [("job", "The title is Résumé.", False)])
+        await asyncio.wait_for(screen.closed.wait(), 2)
+        self.assertEqual(self.desktops, [screen])
+        self.assertFalse(screen.reports)
         self.enter("/quit")
         await asyncio.wait_for(self.task, 2)
         logs = []
@@ -287,32 +322,100 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         raw = (self.state / "metrics.jsonl").read_text()
         self.assertNotIn("document is locked", raw)
         self.assertEqual([json.loads(line)["status"] for line in raw.splitlines()], ["paused", "ok"])
+        self.assertEqual([json.loads(line)["turn"] for line in raw.splitlines()], [1, 2])
+        self.assertEqual({json.loads(line)["session"] for line in raw.splitlines()}, {screen.session})
 
     async def test_noninteractive_assistance_returns_a_distinct_exit_status(self):
         self.args.task = "Check the document"
         result = await cli.session(self.args, Model(["stop Please unlock the document."]),
                                    self.state, log=self.logs.put_nowait)
         self.assertEqual(result, 2)
+        self.assertEqual(self.desktops[0].reports, [("Please unlock the document.", True)])
 
     async def test_native_escape_and_stop_require_explicit_new_input(self):
         self.args.task = "Review the window"
         await self.start()
         _, _, closed = await self.request()
         screen = self.desktops[-1]
-        screen.stop("Stopped by the Mac client (escape)")
-        await asyncio.wait_for(screen.closed.wait(), 2)
+        screen.suspend("Physical input detected.")
+        await asyncio.wait_for(screen.waiting_for_resume.wait(), 2)
         self.assertTrue(closed.is_set())
         self.assertEqual(len(self.desktops), 1)
         self.enter("/resume")
         prompt, _, _ = await self.request()
         self.assertIn("Goal: Review the window", prompt)
         self.enter("/stop")
-        await asyncio.wait_for(self.desktops[-1].closed.wait(), 2)
+        await asyncio.wait_for(screen.waiting_for_resume.wait(), 2)
+        self.assertFalse(screen.closed.is_set())
         self.enter("/resume")
         _, _, closed = await self.request()
+        self.assertEqual(self.desktops, [screen])
         self.reader.feed_eof()
         await asyncio.wait_for(self.task, 2)
         self.assertTrue(closed.is_set())
+
+    async def test_manual_pauses_keep_one_gateway_and_one_continuous_trace(self):
+        self.args.task = "Check the result"
+        requests, finish_first = asyncio.Queue(), asyncio.Event()
+        connections = []
+
+        async def handler(ws):
+            connections.append(ws)
+            await ws.send(json.dumps(dict(type="ready", version=1, limit=10000, slots=2)))
+            for index, text in enumerate(("plete\npress enter", "stop Waiting for confirmation", "press b")):
+                requests.put_nowait(json.loads(await ws.recv()))
+                if index == 0:
+                    await ws.send(json.dumps(dict(type="delta", text="press a\ntype incom")))
+                    await finish_first.wait()
+                await ws.send(json.dumps(dict(type="delta", text=text)))
+                await ws.send(json.dumps(dict(type="end", input_tokens=10, output_tokens=3,
+                                              context_tokens=13 * (index + 1), render_ms=0)))
+            requests.put_nowait(json.loads(await ws.recv()))
+            await ws.wait_closed()
+
+        server = await self.enterAsyncContext(serve(handler, "127.0.0.1", 0))
+        self.model = cli.SessionModel(f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/v1", "test")
+        await self.start()
+        async with asyncio.timeout(3):
+            first = await requests.get()
+            screen = self.desktops[0]
+            while not screen.actions:
+                await asyncio.sleep(.001)
+            screen.suspend("Physical input detected.")
+            await screen.waiting_for_resume.wait()
+            paused = json.loads((self.state / "metrics.jsonl").read_text())
+            self.assertEqual((paused["turn"], paused["status"]), (1, "interrupted"))
+            screen.suspend()
+            screen.unlock()
+            self.assertTrue(screen.manual_pause.is_set())
+            self.enter("/resume")
+            while screen.paused.is_set():
+                await asyncio.sleep(.001)
+            self.assertTrue(requests.empty())
+            finish_first.set()
+            resumed = await requests.get()
+            await screen.waiting_for_resume.wait()
+            self.assertEqual(screen.actions, ["press a"])
+            self.enter("/resume")
+            again = await requests.get()
+            await requests.get()
+            self.enter("/quit")
+            await self.task
+        self.assertEqual(self.desktops, [screen])
+        self.assertEqual(len(connections), 1)
+        self.assertEqual(screen.actions, ["press a", "press b"])
+        self.assertIn("Goal: Check the result", first["prefix"])
+        for update in resumed, again:
+            self.assertIsNone(update["system"])
+            self.assertEqual(base64.b64decode(update["images"][0]), jpeg("blue"))
+            self.assertIn("interrupted:", update["prefix"])
+        logs = [json.loads(line) for line in (self.state / "metrics.jsonl").read_text().splitlines()]
+        self.assertEqual([row["turn"] for row in logs], [1, 2, 3])
+        self.assertEqual([row["status"] for row in logs], ["interrupted", "paused", "ok"])
+        self.assertEqual({row["session"] for row in logs}, {screen.session})
+        paths = [self.state / row["trace"] for row in logs]
+        self.assertEqual([json.loads(p.read_text())["previous"] for p in paths],
+                         [None, paths[0].name, paths[1].name])
 
     async def test_failed_turn_diagnostics_are_persisted_without_response_content(self):
         self.enterContext(patch.object(cli, "ROOT", self.state))
@@ -347,6 +450,18 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("error", observed)
         self.assertEqual((failed["frame"], failed["status"], failed["usage"]), (2, "failed", {}))
         self.assertEqual(failed["event_types"], {"delta": 1})
+        run = self.state / ".state"
+        first, last = (run / m["trace"] for m in (observed, failed))
+        self.assertEqual(first.parent, run / "runs" / observed["session"])
+        before, after = (json.loads(p.read_text()) for p in (first, last))
+        self.assertIn("private goal", before["prefix"])
+        self.assertEqual((before["turn"], before["output"], before["status"]), (1, "", "ok"))
+        self.assertEqual((after["turn"], after["previous"]), (2, first.name))
+        self.assertEqual((after["output"], after["status"]), ("type private text", "failed"))
+        for event, expected in ((before, jpeg()), (after, jpeg("black"))):
+            self.assertEqual((first.parent / event["images"][0]).read_bytes(), expected)
+            self.assertNotIn("private server details", json.dumps(event))
+            self.assertNotIn("test-key", json.dumps(event))
 
     async def test_missing_or_empty_key_starts_session_without_authorization(self):
         self.args.base_url = "http://localhost:8000/v1"
@@ -383,7 +498,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         output = asyncio.StreamReader()
         panels, closed = asyncio.Queue(), asyncio.Event()
         def present(data):
-            self.assertTrue(all(d.closed.is_set() for d in self.desktops))
+            self.assertTrue(all(d.closed.is_set() or d.manual_pause.is_set() for d in self.desktops))
             panels.put_nowait(json.loads(data))
 
         panel = Mock(stdout=output, wait=closed.wait)
@@ -400,19 +515,24 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue((await receive())["initial"])
             self.assertEqual(launch.call_args.args[1], "--controller")
             os.write(master, b"Unintended keyboard input\n")
-            output.feed_data(b'"Read the title"\n')
+            goal = "Read the title\n/stop\nCheck the date"
+            output.feed_data((json.dumps(goal) + "\n").encode())
             prompt, tokens, _ = await self.request()
-            self.assertIn("Goal: Read the title", prompt)
+            self.assertIn(f"Goal: {goal}\n", prompt)
             self.assertTrue(panels.empty())
-            self.desktops[-1].stop("Physical input detected")
+            screen = self.desktops[-1]
+            screen.suspend("Physical input detected")
             stopped = await receive()
             self.assertTrue(stopped["canResume"])
             self.assertFalse(stopped["initial"])
             self.assertIn("Physical input", stopped["message"])
+            self.assertFalse(screen.closed.is_set())
             output.feed_data(b'"/resume"\n')
             prompt, tokens, _ = await self.request()
-            self.assertIn("Goal: Read the title", prompt)
+            self.assertIn(f"Goal: {goal}\n", prompt)
             self.assertNotIn("Unintended", prompt)
+            self.assertEqual(self.desktops, [screen])
+            self.assertEqual(self.latest_image, jpeg("blue"))
             tokens.put_nowait("done A test")
             tokens.put_nowait(None)
             result = await receive()
