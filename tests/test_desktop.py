@@ -279,17 +279,24 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_window_crop_uses_same_window_even_when_display_changes(self):
         async with connected(execute=True) as (screen, ws, _):
-            model = Model(["inspect 2 40 50 80 60"], ["click 2 3 4"], ['done "Selected"'])
+            model = Model(["inspect 2 40 50 80 60"], ["click 2 6 8"], ['done "Selected"'])
             state = dict(keyboard_target="Editor", target_visibility="on another display",
                          window_id=27, keyboard_window=base64.b64encode(jpeg()).decode())
             with closing(Memory(":memory:", "test", "Choose a color")) as memory:
                 agent = Agent(screen, model, memory, log=lambda _: None)
                 run = asyncio.create_task(agent.run())
                 await observe(ws, **state)
-                await frame(ws, 8, "black")
-                await observe(ws, **state)
+                await frame(ws, 8, "black", captured=.2, sent=.21)
+                self.assertEqual(await receive(ws, "desktop.observe"), {"detail_window": 27})
+                hd = BytesIO()
+                Image.new("RGB", (640, 400), "white").save(hd, "JPEG")
+                detail_state = state | dict(window_captured=.25, window_capture_ms=12.5,
+                                            keyboard_window=base64.b64encode(hd.getvalue()).decode(),
+                                            window_grid=[320, 200])
+                await ws.send(json.dumps(dict(type="desktop.observation", ts=.29, data=detail_state)))
                 # A fresh check of the original window precedes the actual click.
-                await observe(ws, **state)
+                self.assertEqual(await receive(ws, "desktop.observe"), {})
+                await send(ws, "desktop.observation", **state)
                 cmd, = (await receive(ws, "computer.commands"))["cmds"]
                 self.assertEqual(cmd["line"], "window 27 click 43 54")
                 await send(ws, "computer.command.results", results=[
@@ -300,12 +307,22 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
                 for _ in range(3):
                     await observe(ws, **(state | dict(keyboard_window=base64.b64encode(jpeg("blue")).decode())))
                 self.assertEqual(await asyncio.wait_for(run, 2), "Selected")
-                detail = "Image 2: detail of keyboard window (Editor), 80x60 pixels.\n"
+                detail = "Image 2: detail of keyboard window (Editor), 160x120 pixels.\n"
                 self.assertTrue(model.requests[1][1].endswith(detail + OUTPUT_RULES))
                 self.assertEqual(model.requests[2][2][1], jpeg("blue"))
-                self.assertIn("acked: click 2 3 4", memory.history(10))
+                self.assertIn("acked: click 2 6 8", memory.history(10))
                 self.assertNotIn("window 27", memory.history(10))
                 self.assertEqual(agent.metrics[1]["target_visibility"], "on another display")
+                capture = agent.metrics[1]["capture"]
+                self.assertEqual(capture["window_seq"], 2)
+                self.assertEqual(capture["window_minus_display_ms"], 50)
+                self.assertEqual(capture["window_capture_ms"], 12.5)
+                self.assertGreaterEqual(capture["window_age_ms"], 40)
+                self.assertIn("Keyboard window age", model.requests[1][1])
+                action, = agent.metrics[1]["actions"]
+                for name in ("validation_ms", "send_ms", "ack_wait_ms"):
+                    self.assertGreaterEqual(action[name], 0)
+                self.assertNotIn("click 2 6 8", json.dumps(action))
 
     async def test_keyboard_input_waits_for_a_stable_window_and_reuses_ocr_until_pixels_change(self):
         screen = Desktop(execute=False)

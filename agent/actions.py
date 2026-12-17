@@ -20,33 +20,34 @@ Only send messages, spend money or delete data when clearly authorized.
 Preserve unrelated work. Keep your work separate from the agent's
 instruction prompt. Check the destination before typing.
 
-Start with a short factual observation on one line, seen "current evidence".
-Record progress and facts needed after the screen changes. Omit secrets.
-Then return 1 to {MAX_ACTIONS} commands, one per line, with JSON strings and no prose.
+Return 1 to {MAX_ACTIONS} commands, one per line, with JSON strings and no prose.
+Optionally prefix the batch with seen "fact" to retain new evidence after
+the screen changes. Omit secrets.
 Batch predictable actions on the same target. End the batch whenever you
 need to see the result. You get a fresh observation after each batch.
 
 Actions
 open "Application Name"
-click IMAGE "visible text"
-click IMAGE X Y
-double IMAGE X Y
-right IMAGE X Y
-drag IMAGE X Y to IMAGE X2 Y2
-hold IMAGE X Y left|right MS
-move IMAGE X Y
-delta IMAGE X Y DX DY
-scroll IMAGE DIRECTION [X Y DISTANCE]
+click N "visible text"
+click N X Y
+double N X Y
+right N X Y
+drag N X Y to N X2 Y2
+hold N X Y left|right MS
+move N X Y
+delta N X Y DX DY
+scroll N DIRECTION [X Y DISTANCE]
 type "text"
 press KEY
 hold KEY MS
 wait MS
-inspect IMAGE X Y WIDTH HEIGHT
+inspect N X Y WIDTH HEIGHT
+recall TURN
 note "fact to retain"
 write "name" "file contents"
 append "name" "more text"
 read "name"
-history N [BEFORE_ID]
+history COUNT [BEFORE_ID]
 done "result observed"
 stop "blocker and required help"
 
@@ -59,13 +60,14 @@ cmd ctrl option shift KEY. hold sustains keys or a mouse button for 1 to
 5000 ms then releases. Without cmd, hold can combine up to three keys.
 Only move, type, note, write, append and these presses can precede another command:
 {" ".join(_EDIT_KEYS)}
-IMAGE selects any supplied image by number. Each image has its own pixel
+N is a bare integer selecting a current image, either 1 or 2. Each image has its own pixel
 coordinates measured from its top left. Choose points in the selected image.
 A text click requires a unique control name or a unique text fragment on one line.
 Repeat the same image number at both ends of a drag. delta sends relative movement from X Y.
 Scroll up, down, left or right at image center, or supply X Y and a positive distance.
 Positive DX is right and positive DY is down.
 Observations can lag. Use wait for a pending change (1 to 2000 ms). Use inspect for detail.
+Use recall to compare a listed past view on the next turn. Past views are read-only.
 write, append and read operate only on virtual files in task memory.
 Notes and virtual files persist. History retrieves up to 30 events.
 Verify the user's requested outcomes before reporting completion.
@@ -73,8 +75,7 @@ Try viable alternatives before requesting user-only help. Return done
 or stop alone."""
 
 # Keep the output contract next to the current observation, after the task history.
-OUTPUT_RULES = ('Output command lines only. Begin with seen "current evidence" recording the '
-                'visible facts needed to complete the task. Then emit actions on separate lines. '
+OUTPUT_RULES = ('Output command lines only. '
                 'If the goal is verified, return done "observed result". '
                 f'Otherwise group up to {MAX_ACTIONS} actions that need no intervening observation.')
 
@@ -82,6 +83,7 @@ OUTPUT_RULES = ('Output command lines only. Begin with seen "current evidence" r
 _HOLD_MS = r'([1-9][0-9]{0,2}|[1-4][0-9]{3}|5000)'
 _WAIT_MS = r'([1-9][0-9]{0,2}|1[0-9]{3}|2000)'
 _HISTORY = r'([1-9]|[12][0-9]|30)( [1-9][0-9]{0,17})?'
+_TURN = r'[1-9][0-9]{0,8}'
 _XY = r'[0-9]{1,6} [0-9]{1,6}'
 _DELTA = r'-?([0-9]{1,3}|[1-3][0-9]{3}|40[0-8][0-9]|409[0-6])'
 _IMAGE_ARGS = {
@@ -93,7 +95,7 @@ _IMAGE_ARGS = {
 }
 _POINTER = _IMAGE_ARGS.keys() - {"inspect"}
 PHYSICAL = _POINTER | {"open", "type", "press"}
-_END_TURN = (_POINTER - {"move"}) | {"open", "done", "stop", "wait", "inspect", "history", "read"}
+_END_TURN = (_POINTER - {"move"}) | {"open", "done", "stop", "wait", "inspect", "history", "read", "recall"}
 
 _MODS = r'(ctrl\+)?(option\+)?(shift\+)?'
 _NAMES = '|'.join(map(re.escape, _NAMED_KEYS.split()))
@@ -115,9 +117,9 @@ _IMAGE_FINAL = '|'.join(
     for image in (("1", "2") if "IMAGE" in args else ("[12]",))
 )
 _FINAL = (rf'(open|read) {_STRING}|click [12] {_STRING}|press {_PRESS}|hold {_HELD_KEYS}|{_IMAGE_FINAL}'
-          rf'|wait {_WAIT_MS}|history {_HISTORY}')
+          rf'|wait {_WAIT_MS}|history {_HISTORY}|recall {_TURN}')
 BATCH_PATTERN = rf'(done|stop) {_STRING}|(({_CONTINUE})\n){{0,{MAX_ACTIONS - 1}}}({_CONTINUE}|{_FINAL})'
-TURN_PATTERN = rf'seen {_STRING}\n({BATCH_PATTERN})'
+TURN_PATTERN = rf'(seen {_STRING}\n)?({BATCH_PATTERN})'
 
 _SHORTCUT = re.compile(r"(?:(?:cmd|command|ctrl|shift|alt|option)\+){1,3}[a-z0-9]{1,12}", re.I)
 
@@ -205,6 +207,10 @@ def parse(line: str, view: View, second: View | None = None) -> Command | TextCl
     elif verb == "wait":
         if not re.fullmatch(_WAIT_MS, rest):
             raise ValueError("Wait must be 1 to 2000 ms")
+        args = (int(rest),)
+    elif verb == "recall":
+        if not re.fullmatch(_TURN, rest):
+            raise ValueError("Expected a listed turn number")
         args = (int(rest),)
     elif verb == "history":
         if not re.fullmatch(_HISTORY, rest):

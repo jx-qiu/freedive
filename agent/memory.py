@@ -164,9 +164,9 @@ class Memory:
         """One page of events in chronological order, including prior windows."""
         return self._tail(0, self._limit, n, before - 1)
 
-    def _header(self, window: int, through: int, summary: str, goal: str, proposal: str = "") -> str:
+    def _header(self, window: int, through: int, summary: str, goal: str) -> str:
         limit = self._limit
-        header = f"Goal: {goal}\n{proposal}Memory segment: {window}\n"
+        header = f"Goal: {goal}\nMemory segment: {window}\n"
         if summary:
             header += f"Summary: {_clip(summary, limit // 8)}\n"
         # Notes already in the active window are shown with the other events.
@@ -183,11 +183,10 @@ class Memory:
             header += f"Virtual files: {files}\n"
         return header + "Recent events:\n"
 
-    def context(self, proposal: str = "") -> str:
+    def context(self) -> str:
         window, through, summary, goal = self._state()
-        header = self._header(window, through, summary, goal, proposal)
-        # The separately bounded plan precedes the evidence and does not evict it.
-        return header + self._tail(through, self._limit - _size(header) + _size(proposal))
+        header = self._header(window, through, summary, goal)
+        return header + self._tail(through, self._limit - _size(header))
 
     async def compact_if_needed(self, summarize: Callable[[str], Awaitable[str]]) -> bool:
         """Roll over at 75% occupancy or after many small events.

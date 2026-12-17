@@ -23,6 +23,7 @@ def options(argv=None):
     parser.add_argument("--reasoning", choices=("none", "adaptive"), default=os.getenv("SKYDIVE_REASONING") or "none",
                         help="use adaptive only if the endpoint supports native adaptive effort")
     parser.add_argument("--execute", action="store_true", help="act in background apps with a separate cursor")
+    parser.add_argument("--plan", action="store_true", help="request an initial text plan before observing")
     parser.add_argument("--task", help="initial instruction (otherwise read from the terminal)")
     parser.add_argument("--task-id", help="continue a previous session with its saved memory")
     parser.add_argument("--turns", type=int, default=DEFAULT_TURNS,
@@ -50,7 +51,7 @@ async def run_instruction(args, model, memory, incoming, state, log):
     # Only capture during active work. A fresh native connection also drops
     # queued events and old observations between two user instructions.
     async with Desktop(execute=args.execute) as screen:
-        agent = Agent(screen, model, memory, max_turns=args.turns, log=log)
+        agent = Agent(screen, model, memory, max_turns=args.turns, plan=args.plan, log=log)
         work = asyncio.create_task(agent.run())
         try:
             async with asyncio.timeout(args.timeout):

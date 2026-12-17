@@ -19,8 +19,8 @@ class _Search:
 
     def commands(self, request):
         message, = request["input"]
-        *images, text = message["content"]
-        prompt = text["text"]
+        images = [part for part in message["content"] if part["type"] == "input_image"]
+        prompt = "".join(part["text"] for part in message["content"] if part["type"] == "input_text")
         if request["instructions"] == PLAN:
             return ["Search the directory, then check the filtered results."]
         if request["instructions"] == REVIEW:

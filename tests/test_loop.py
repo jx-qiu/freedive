@@ -35,7 +35,8 @@ class Model:
         self.requests = []
         self.closed = 0
 
-    async def stream(self, system, prompt, images=(), *, max_output_tokens, pattern=None):
+    async def stream(self, system, prompt, images=(), *, max_output_tokens, pattern=None, prefix=""):
+        prompt = prefix + prompt
         if system in (PLAN, REVIEW):
             self.checks.append((system, prompt, images, pattern))
             yield self.plan if system == PLAN else next(self.reviews, "The result is visible.\nOK")
@@ -123,10 +124,11 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
             with (closing(Memory(":memory:", "test", goal)) as memory,
                   patch.object(Frame, "age_ms", 0),
                   patch.object(model, "stream", wraps=model.stream) as stream):
-                await Agent(self.screen, model, memory, log=lambda _: None).run()
+                await Agent(self.screen, model, memory, plan=True, log=lambda _: None).run()
             result = []
             for call in stream.call_args_list:
                 system, prompt, *images = call.args
+                prompt = call.kwargs.pop("prefix", "") + prompt
                 self.assertIn(f"Goal: {goal}\n", prompt)
                 prompt = prompt.replace(f"Goal: {goal}\n", "Goal: <goal>\n").replace(app, "<app>")
                 result.append((system, prompt, images, call.kwargs))
@@ -183,7 +185,8 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         model = Model(['done "Selected"'], ['click 1 40 20'], ['done "Report Q2"'],
                       plan=proposal, reviews=["The title is missing.", "The title reads Report Q2.\nOK"])
         self.screen.dispatch.side_effect = self.refresh_after_action
-        self.assertEqual(await self.agent(model).run(), "Report Q2")
+        agent = Agent(self.screen, model, self.memory, plan=True, log=lambda _: None)
+        self.assertEqual(await agent.run(), "Report Q2")
         self.screen.dispatch.assert_awaited_once()
         self.assertEqual(self.screen.dispatch.await_args.args[0].line, "click 1 40 20")
         self.assertIn(proposal, model.requests[0][1])
@@ -402,7 +405,7 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         model = Model(['done "First"'], ['done "Second"'])
         self.assertEqual(await self.agent(model).run(), "Second")
         self.assertIn("Keyboard window changed during final check", model.requests[1][1])
-        self.assertEqual([call[0] for call in model.checks], [PLAN, REVIEW])
+        self.assertEqual([call[0] for call in model.checks], [REVIEW])
 
     async def test_review_evidence_depends_on_window_change_regardless_of_action(self):
         first = Frame.decode(1, jpeg(), window_id=33)
@@ -470,6 +473,36 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
                     sizes[-1].append(view.size)
         self.assertEqual(sizes, [[(320, 200)], [(320, 200), (80, 50)], [(320, 200)]])
         self.assertIn("Image 2: detail of display, 80x50 pixels.", model.requests[1][1])
+
+    async def test_recalled_frame_is_read_only_and_expires_before_review(self):
+        model = Model(["wait 1\n", lambda: self.screen.push(2, jpeg("black"))],
+                      ["recall 1"], ["click 2 10 20"], ['done "Compared"'])
+        agent = self.agent(model, turns=4)
+        self.assertEqual(await agent.run(), "Compared")
+        self.assertFalse(agent.metrics[0]["planning"])
+        self.assertIn("1 display", model.requests[1][1])
+        self.assertEqual(model.requests[2][2], (jpeg("black"), jpeg()))
+        self.assertIn("Image 2: past view from turn 1, read-only", model.requests[2][1])
+        self.assertEqual(agent.metrics[2]["recalled_turn"], 1)
+        self.assertEqual(model.requests[3][2], (jpeg("black"),))
+        self.assertEqual(model.checks[-1][2], (jpeg("black"),))
+        self.screen.dispatch.assert_not_awaited()
+
+    async def test_recall_adds_only_one_historical_window_and_never_targets_it(self):
+        windows = iter([11, 12, 12, 12, 12])
+
+        async def observe(**_):
+            ident = next(windows)
+            color = "black" if ident == 11 else "blue"
+            self.screen.keyboard_window = Frame.decode(1, jpeg(color), window_id=ident)
+            return self.screen.current, {"keyboard_target": "Editor"}
+
+        self.screen.observe = observe
+        model = Model(["wait 1"], ["recall 1"], ["click 3 2 2"], ['done "Checked"'])
+        await self.agent(model, turns=4).run()
+        self.assertEqual(model.requests[2][2], (jpeg(), jpeg("blue"), jpeg("black")))
+        self.assertEqual(model.checks[-1][2], (jpeg(), jpeg("blue")))
+        self.screen.dispatch.assert_not_awaited()
 
     async def test_crop_and_full_display_keep_independent_coordinates(self):
         for number, point in ((1, (5, 6)), (2, (15, 26))):

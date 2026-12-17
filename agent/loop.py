@@ -6,7 +6,7 @@ from time import monotonic
 
 from .actions import MAX_ACTIONS, OUTPUT_RULES, PHYSICAL, SYSTEM, TURN_PATTERN, TextClick, parse
 from .desktop import locate_text
-from .vision import View
+from .vision import Keyframes, View, action_views
 
 DEFAULT_TURNS = 1000
 EMPTY_RETRIES = 2
@@ -80,7 +80,7 @@ def observation(view, second, desktop, prior_window=None):
         if second.frame is window:
             if prior_window and not second.is_crop and prior_window.window_id == window.window_id:
                 region = prior_window.changed_region(window)
-                context += ("Image 2 changed in box " + str(region) if region else
+                context += ("Image 2 changed in box " + str(second.project(region)) if region else
                             "No visible change in image 2 since the last observation.") + "\n"
             positions = sorted(second.controls(), key=lambda c: (c[1], c[0]))
             controls = [f"{x} {y} {_describe(item)}" for x, y, item in positions]
@@ -112,16 +112,19 @@ class EmptyResponse(RuntimeError):
 
 
 class Agent:
-    def __init__(self, screen, model, memory, *, max_turns=DEFAULT_TURNS, log=print):
+    def __init__(self, screen, model, memory, *, max_turns=DEFAULT_TURNS, plan=False, log=print):
         self.screen = screen
         self.model = model
         self.memory = memory
         self.max_turns = max_turns
+        self.plan = plan
         self.log = log
         self.crop = None
         self.metrics = []
         self.guidance = ""
         self.previous_view = None
+        self.keyframes = Keyframes()
+        self.recalled = None
         self.last_input = None
         self.last_seen = None
 
@@ -195,7 +198,7 @@ class Agent:
         if await self.memory.compact_if_needed(summarize):
             self.log(f"  Compacted history into window {self.memory.window_index}")
 
-        if turn == 1:
+        if turn == 1 and self.plan:
             self.log("Planning")
             with self._measure(planning):
                 stream = self.model.stream(PLAN, self.memory.context(), max_output_tokens=768)
@@ -205,7 +208,9 @@ class Agent:
 
         requested = monotonic()
         prior_window = self.screen.keyboard_window if turn > 1 else None
+        self.screen.detail_window = self.crop[0].window_id if self.crop else None
         frame, desktop = await self.screen.observe(after_seq=after_seq)
+        self.screen.detail_window = None
         wait_ms = round((monotonic() - requested) * 1000)
         window = self.screen.keyboard_window
         # Keep one distinct source view for verification through minor edits.
@@ -214,8 +219,7 @@ class Agent:
             self.previous_view = None
         elif prior_window.changed(window):
             self.previous_view = prior_window
-        view = View(frame, 768)
-        second = View(window, 2048) if window else None
+        view, second = action_views(frame, window, desktop)
         inspection = self.crop
         self.crop = None
         if inspection:
@@ -227,32 +231,58 @@ class Agent:
             else:
                 detail = View(source, 2048, box)
                 if source is frame and not detail.is_crop:
-                    view, second = detail, None
+                    view = detail
                 else:
                     second = detail
+        if not inspection:
+            self.keyframes.observe(turn, second or view)
+        if window:
+            window.detail = None  # The rendered crop has all the samples we need.
         width, height = view.size
-        age_ms = frame.age_ms
         context, extra, images = observation(view, second, desktop, prior_window)
+        live_images = images
+        recalled, self.recalled = self.recalled, None
+        past = self.keyframes.describe()
+        if recalled:
+            past_turn, jpeg = recalled
+            images += (jpeg,)
+            past += f"Image {len(images)}: past view from turn {past_turn}, read-only. Never target this image.\n"
         if self.last_input is not None:
             context += f"Last desktop input was {monotonic() - self.last_input:.1f} seconds ago.\n"
         earlier = past_labels(prior_window, window) if second and second.frame is window and not second.is_crop else ""
-        prompt = (f"{self.memory.context(self.guidance)}\n{earlier}{context}Turn {turn}/{self.max_turns}. "
-                  f"Frame age at request ~{age_ms} ms.\n{extra}{OUTPUT_RULES}")
+        prefix = self.memory.context() + "\n"
+        prefix_bytes = len(prefix.encode())
+        age_ms = frame.age_ms
+        timing = f"Frame age at request ~{age_ms} ms."
+        capture = dict(self.screen.observation_metrics, display_encode_ms=frame.encoding_ms,
+                       display_captured=frame.captured)
+        if window:
+            capture.update(window_seq=window.seq, window_age_ms=window.age_ms, window_captured=window.captured,
+                           window_capture_ms=window.capture_ms)
+            timing += f" Keyboard window age ~{capture['window_age_ms']} ms."
+            if frame.captured is not None and window.captured is not None:
+                capture["window_minus_display_ms"] = round((window.captured - frame.captured) * 1000)
+        prompt = (f"{self.guidance}{earlier}{context}{past}Turn {turn}/{self.max_turns}. "
+                  f"{timing}\n{extra}{OUTPUT_RULES}")
         self.log(f"Turn {turn} · frame {frame.seq} · {width}×{height} full screen · "
                  f"waited {wait_ms} ms · ~{age_ms} ms old")
 
         with self._measure(self.metrics, turn=turn, frame=frame.seq, width=width, height=height,
-                           text_bytes=len(prompt.encode()), jpeg_bytes=sum(map(len, images)),
+                           text_bytes=prefix_bytes + len(prompt.encode()), jpeg_bytes=sum(map(len, images)),
+                           prefix_bytes=prefix_bytes, capture=capture, actions=[],
+                           second_size=second.size if second else None, recalled_turn=recalled[0] if recalled else None,
                            images=len(images), frame_age_ms=age_ms, frame_wait_ms=wait_ms,
                            has_target=bool(desktop and desktop.get("keyboard_target")),
                            target_visibility=desktop.get("target_visibility") if desktop else None,
                            window=self.memory.window_index, first_action_ms=None,
                            planning=planning, summaries=summaries) as (start, metric):
-            stream = self.model.stream(SYSTEM, prompt, images, max_output_tokens=4096, pattern=TURN_PATTERN)
+            stream = self.model.stream(SYSTEM, prompt, images, max_output_tokens=4096, pattern=TURN_PATTERN,
+                                       prefix=prefix)
             async with aclosing(lines(stream)) as commands:
                 done, count = await self._dispatch(commands, view, second, start, metric)
             if not count:
                 self.crop = inspection
+                self.recalled = recalled
                 raise EmptyResponse(frame.seq)
         usage = metric["usage"]
         first_action = metric["first_action_ms"]
@@ -270,6 +300,7 @@ class Agent:
                 return None
             if not self.screen.dry_run:
                 self.log("Checking completion")
+                images = live_images
                 # The main display may change independently of a covered target.
                 # Recheck the whole window even if the last turn used a detail crop.
                 if window:
@@ -287,10 +318,11 @@ class Agent:
                     else:
                         earlier = past_labels(prior_window, current)
                 # Neither the plan nor the previous review is evidence.
-                evidence = f"{self.memory.context()}\n{earlier}{context}{extra}Proposed completion: {done}"
+                evidence = f"{earlier}{context}{extra}Proposed completion: {done}"
                 metric["review"] = []
                 with self._measure(metric["review"], images=len(images), jpeg_bytes=sum(map(len, images))):
-                    stream = self.model.stream(REVIEW, evidence, images, max_output_tokens=256)
+                    stream = self.model.stream(REVIEW, evidence, images, max_output_tokens=256,
+                                               prefix=self.memory.context() + "\n")
                     review = "".join([part async for part in stream]).strip()
                 findings, _, verdict = review.rpartition("\n")
                 if not findings or verdict.strip() != "OK":
@@ -339,7 +371,13 @@ class Agent:
                         self.log(f"  → {verb}" + (f" {args[:2]}" if cmd.point else ""))
                     if metric["first_action_ms"] is None:
                         metric["first_action_ms"] = round((monotonic() - start) * 1000)
-                    error = await self.screen.act(cmd, view.frame)
+                    dispatch = monotonic()
+                    try:
+                        error = await self.screen.act(cmd, view.frame)
+                    finally:
+                        metric["actions"].append(dict(self.screen.dispatch_metrics, verb=verb,
+                            start_ms=round((dispatch - start) * 1000),
+                            elapsed_ms=round((monotonic() - dispatch) * 1000)))
                     if error:
                         raise ValueError(error)
                     self.last_input = monotonic()
@@ -347,8 +385,8 @@ class Agent:
                     # next screen no longer contains the chosen control.
                     record = line
                     if cmd.window_id is not None and verb in {"click", "double", "right"}:
-                        labels = [c["name"] for c in second.frame.controls
-                                  if c["name"] and tuple(c["center"]) == cmd.point]
+                        labels = [c["name"] for x, y, c in second.controls()
+                                  if c["name"] and second.point(x, y) == cmd.point]
                         if len(labels) == 1:
                             record += " at " + json.dumps(labels[0], ensure_ascii=False)
                     self.memory.record("dry-run" if self.screen.dry_run else "acked", record)
@@ -364,6 +402,9 @@ class Agent:
                     self.log(f"  → inspect {args[2] - args[0]}×{args[3] - args[1]}")
                     self.crop = (second.frame if cmd.window_id is not None else view.frame, args)
                     self.memory.record("inspect", line)
+                elif verb == "recall":
+                    self.recalled = args[0], self.keyframes.get(args[0])
+                    self.memory.record("recall", line)
                 elif verb == "wait":
                     await asyncio.sleep(args[0] / 1000)
                 elif verb == "note":

@@ -8,7 +8,9 @@ from contextlib import aclosing, suppress
 import ipaddress
 import json
 import math
+import re
 import ssl
+from time import monotonic
 from urllib.parse import SplitResult, urlsplit
 
 import httpx
@@ -61,11 +63,16 @@ def _usage(result: dict) -> dict:
     return counts
 
 
-async def _events(client: httpx.AsyncClient, url: str, body: dict) -> AsyncIterator[dict]:
+async def _events(client: httpx.AsyncClient, url: str, body: dict, diagnostics: dict) -> AsyncIterator[dict]:
     async with client.stream("POST", url, json=body) as response:
         client.cookies.clear()
         if not response.is_success:
             raise ResponseError(f"Responses returned HTTP {response.status_code}")
+        # A gateway can expose native phase times. Never log arbitrary headers.
+        for timing in response.headers.get("server-timing", "").split(","):
+            match = re.fullmatch(r"(prefill|decode)\s*;\s*dur=([0-9]{1,9}(?:\.[0-9]+)?)", timing.strip())
+            if match:
+                diagnostics[f"server_{match[1]}_ms"] = float(match[2])
         source = response.aiter_lines()
         data = []
         event_type = ""
@@ -144,6 +151,31 @@ def _final_text(value) -> str:
     return value
 
 
+async def _read_ahead(stream):
+    """Time model output independently of short waits for desktop acknowledgments."""
+    pending = asyncio.Queue(maxsize=64)
+
+    async def receive():
+        try:
+            async with aclosing(stream):
+                async for delta in stream:
+                    await pending.put(delta)
+        except Exception as error:
+            await pending.put(error)
+        else:
+            await pending.put(None)
+
+    reader = asyncio.create_task(receive())
+    try:
+        while (item := await pending.get()) is not None:
+            if isinstance(item, Exception):
+                raise item
+            yield item
+    finally:
+        reader.cancel()
+        await asyncio.gather(reader, return_exceptions=True)
+
+
 class Responses:
     def __init__(self, base_url: str, model: str, api_key: str | None = None, timeout: float = 90.0, *,
                  reasoning: str = "none"):
@@ -167,6 +199,7 @@ class Responses:
             limits=httpx.Limits(max_keepalive_connections=1, keepalive_expiry=60),
         )
         self.usage: dict = {}
+        self.diagnostics: dict = {}
         self.vllm = False
 
     async def detect_vllm(self):
@@ -186,10 +219,14 @@ class Responses:
     async def aclose(self):
         await self._http.aclose()
 
-    async def stream(
+    def stream(
         self, system: str, prompt: str, images: tuple[bytes, ...] = (), max_output_tokens: int = 512,
-        *, pattern: str | None = None,
+        *, pattern: str | None = None, prefix: str = "",
     ) -> AsyncIterator[str]:
+        stream = self._stream(system, prompt, images, max_output_tokens, pattern, prefix)
+        return _read_ahead(stream) if pattern else stream
+
+    async def _stream(self, system, prompt, images, max_output_tokens, pattern, prefix):
         self.usage = {}
         counts = Counter()
         self.diagnostics = {"event_types": counts, "text_source": "none"}
@@ -197,6 +234,8 @@ class Responses:
         final_parts = []
         final_items = []
         content = []
+        if prefix:
+            content.append({"type": "input_text", "text": prefix})
         for jpeg in images:
             encoded = base64.b64encode(jpeg).decode("ascii")
             content.append({"type": "input_image", "image_url": f"data:image/jpeg;base64,{encoded}"})
@@ -214,13 +253,16 @@ class Responses:
             body.update(tool_choice="none", temperature=0)
             if pattern:
                 body["structured_outputs"] = {"regex": pattern}
+        start = monotonic()
         deadline = asyncio.get_running_loop().time() + self.timeout
         try:
-            async with aclosing(_events(self._http, self.url.geturl(), body)) as events:
+            async with aclosing(_events(self._http, self.url.geturl(), body, self.diagnostics)) as events:
                 while True:
                     # Limit even a stream of keepalives. Never cancel the consumer at yield.
                     async with asyncio.timeout_at(deadline):
                         event = await anext(events)
+                    elapsed = round((monotonic() - start) * 1000)
+                    self.diagnostics.setdefault("first_event_ms", elapsed)
                     kind = event["type"]
                     counts[kind if kind in _EVENT_TYPES else "other"] += 1
                     result = event.get("response")
@@ -234,6 +276,8 @@ class Responses:
                             if delta and (streamed or delta.strip()):
                                 streamed = True
                                 self.diagnostics["text_source"] = "delta"
+                                first = self.diagnostics.setdefault("ttft_ms", elapsed)
+                                self.diagnostics["stream_span_ms"] = elapsed - first
                                 yield delta
                         case "response.output_text.done" if not streamed:
                             final_parts.append(_final_text(event.get("text", "")))
@@ -257,6 +301,7 @@ class Responses:
                                 ):
                                     if text.strip():
                                         self.diagnostics["text_source"] = source
+                                        self.diagnostics["ttft_ms"] = elapsed
                                         yield text
                                         break
                             return

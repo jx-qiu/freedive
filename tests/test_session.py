@@ -65,7 +65,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(images), 1)
         tokens = asyncio.Queue()
         closed = asyncio.Event()
-        self.pending.put_nowait((prompt, tokens, closed))
+        self.pending.put_nowait((kwargs["prefix"] + prompt, tokens, closed))
         try:
             while (delta := await tokens.get()) is not None:
                 yield delta
@@ -77,7 +77,9 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
 
     def test_turn_limit_and_override(self):
         self.assertEqual(self.args.turns, 1000)
-        args = cli.options(["--base-url", "https://gateway.invalid/v1", "--model", "test", "--turns", "7"])
+        self.assertFalse(self.args.plan)
+        args = cli.options(["--base-url", "https://gateway.invalid/v1", "--model", "test", "--turns", "7", "--plan"])
+        self.assertTrue(args.plan)
         self.assertEqual(args.turns, 7)
 
     async def request(self):
@@ -156,7 +158,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.dict(os.environ, SKYDIVE_API_KEY="test-key"))
         self.args.task = "private goal"
 
-        async def events(client, url, body):
+        async def events(client, url, body, diagnostics):
             if body["instructions"] == PLAN:
                 yield {"type": "response.completed", "response": {}}
                 return

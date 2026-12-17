@@ -31,14 +31,16 @@ async def read(client, *args, **kwargs):
 
 
 class ResponsesTests(unittest.IsolatedAsyncioTestCase):
-    def test_observation_precedes_a_valid_action_batch(self):
+    def test_optional_observation_precedes_a_valid_action_batch(self):
         grammar = re.compile(TURN_PATTERN)
-        for command in ('scroll 1 down', 'type "22"\npress enter', 'done "confirmed"'):
+        for command in ('scroll 1 down', 'type "22"\npress enter', 'done "confirmed"', 'recall 2'):
+            self.assertIsNotNone(grammar.fullmatch(command))
             self.assertIsNotNone(grammar.fullmatch('seen "22 shown"\n' + command))
-        for response in ('seen "ok"', 'seen "ok"\nscroll 2 near', 'seen "a"\nseen "b"\npress tab'):
+        for response in ('seen "ok"', 'seen "ok"\nscroll 2 near', 'seen "a"\nseen "b"\npress tab',
+                         'recall 0', 'recall 1\npress tab'):
             self.assertIsNone(grammar.fullmatch(response))
 
-    async def endpoint(self, *, stall=False, keep_alive=False, key=KEY, **options):
+    async def endpoint(self, *, stall=False, keep_alive=False, key=KEY, timing=None, **options):
         self.connections = 0
         self.requests = []
         self.payload = DELTA + DONE
@@ -56,6 +58,8 @@ class ResponsesTests(unittest.IsolatedAsyncioTestCase):
                     size = next(int(h.split(":")[1]) for h in headers if h.lower().startswith("content-length:"))
                     self.requests.append((headers, json.loads(await reader.readexactly(size))))
                     writer.write(f"HTTP/1.1 {self.status} Test\r\nContent-Type: text/event-stream\r\n".encode())
+                    if timing:
+                        writer.write(f"Server-Timing: {timing}\r\n".encode())
                     if self.status == 307:
                         writer.write(b"Location: /unexpected\r\n")
                     if keep_alive:
@@ -148,7 +152,10 @@ class ResponsesTests(unittest.IsolatedAsyncioTestCase):
             'event: response.output_text.delta\r\ndata: {\r\ndata: "delta":"你好"}\r\n\r\n'
             + DELTA + DONE + "data: [DONE]\n\n"
         )
-        self.assertEqual(await read(client, (b"\xff\xd8\xff", b"crop"), 64), ["你好", "ok"])
+        self.assertEqual(await read(client, (b"\xff\xd8\xff", b"crop"), 64, prefix="history"), ["你好", "ok"])
+        self.assertGreaterEqual(client.diagnostics["ttft_ms"], client.diagnostics["first_event_ms"])
+        self.assertGreaterEqual(client.diagnostics["stream_span_ms"], 0)
+        self.assertNotIn("server_prefill_ms", client.diagnostics)
         self.assertEqual(client.usage, {"input_tokens": 8})
         (headers, body), = self.requests
         self.assertEqual(headers[0], "POST /v1/responses HTTP/1.1")
@@ -162,10 +169,22 @@ class ResponsesTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(body["instructions"], "rules")
         self.assertEqual(body["max_output_tokens"], 64)
         self.assertEqual(body["input"], [{"role": "user", "content": [
+            {"type": "input_text", "text": "history"},
             {"type": "input_image", "image_url": "data:image/jpeg;base64,/9j/"},
             {"type": "input_image", "image_url": "data:image/jpeg;base64,Y3JvcA=="},
             {"type": "input_text", "text": "input"},
         ]}])
+
+    async def test_shared_prefix_and_numeric_provider_timing_only(self):
+        client = await self.endpoint(timing="prefill;dur=13.5, decode;dur=8, private;desc=secret")
+        for data in (b"one", b"two"):
+            await read(client, (data,), prefix="goal\nhistory\n")
+        previous, current = [body["input"][0]["content"] for _, body in self.requests]
+        self.assertEqual(previous[0], current[0])
+        self.assertNotEqual(previous[1], current[1])
+        self.assertEqual(client.diagnostics["server_prefill_ms"], 13.5)
+        self.assertEqual(client.diagnostics["server_decode_ms"], 8)
+        self.assertNotIn("secret", json.dumps(client.diagnostics))
 
     async def test_native_adaptive_effort_for_images_and_text(self):
         client = await self.endpoint(reasoning="adaptive")
@@ -341,6 +360,25 @@ class ResponsesTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_early_close_stops_at_first_delta(self):
         client = await self.endpoint(stall=True)
-        async with aclosing(client.stream("", "")) as output:
+        async with aclosing(client.stream("", "", pattern=TURN_PATTERN)) as output:
             self.assertEqual(await anext(output), "ok")
         await asyncio.wait_for(self.disconnected.wait(), 2)
+
+    async def test_action_stream_continues_while_waiting_for_ack(self):
+        client = await self.endpoint()
+        received = asyncio.Event()
+
+        async def events(*args):
+            yield {"type": "response.output_text.delta", "delta": "press left\n"}
+            yield {"type": "response.output_text.delta", "delta": "press right"}
+            received.set()
+            yield {"type": "response.incomplete"}
+
+        with patch("agent.responses._events", events):
+            async with aclosing(client.stream("", "", pattern=TURN_PATTERN)) as output:
+                self.assertEqual(await anext(output), "press left\n")
+                await asyncio.wait_for(received.wait(), 1)
+                self.assertEqual(client.diagnostics["event_types"]["response.output_text.delta"], 2)
+                self.assertEqual(await anext(output), "press right")
+                with self.assertRaises(ResponseError):
+                    await anext(output)
