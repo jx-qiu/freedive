@@ -3,7 +3,8 @@ import asyncio
 from contextlib import aclosing, contextmanager
 from dataclasses import dataclass
 import json
-from time import monotonic
+from math import ceil
+from time import monotonic, monotonic_ns
 
 from .actions import MAX_ACTIONS, OUTPUT_RULES, PHYSICAL, SYSTEM, Cursor, parse
 from .persistent import ActionSession, WindowFull
@@ -75,7 +76,8 @@ class Assistance:
 
 
 class Agent:
-    def __init__(self, screen, model, memory, *, max_turns=DEFAULT_TURNS, first_turn=1, plan=False, log=print):
+    def __init__(self, screen, model, memory, *, max_turns=DEFAULT_TURNS, first_turn=1,
+                 timer_deadline=None, plan=False, log=print):
         self.screen = screen
         self.model = model
         self.memory = memory
@@ -91,6 +93,7 @@ class Agent:
         self.keyframes = Keyframes()
         self.recalled = None
         self.cursor = None
+        self.timer_deadline = timer_deadline
         self.last_input = None
         self.last_seen = None
 
@@ -212,6 +215,14 @@ class Agent:
             context += f"Last input sent {monotonic() - self.last_input:.1f} seconds ago.\n"
         age_ms = frame.age_ms
         timing = f"Frame age at request ~{age_ms} ms."
+        remaining_ms = None
+        if self.timer_deadline is not None:
+            remaining_ms = max(0, ceil((self.timer_deadline - monotonic_ns()) / 1_000_000))
+            if remaining_ms:
+                timing += f" Timer {remaining_ms} ms remaining."
+            else:
+                self.timer_deadline = None
+                self.memory.record("timer", "expired")
         capture = dict(self.screen.observation_metrics, display_encode_ms=frame.encoding_ms,
                        display_captured=frame.captured)
         if window:
@@ -221,6 +232,9 @@ class Agent:
             if frame.captured is not None and window.captured is not None:
                 capture["window_minus_display_ms"] = round((window.captured - frame.captured) * 1000)
         prompt = f"{self.guidance}{context}{past}{timing}\n{extra}{OUTPUT_RULES}"
+        if remaining_ms:
+            prompt += (" The countdown runs independently. Until expiry, report new observations with seen FACT "
+                       "if useful. Otherwise, output nothing unless another action is due.")
         self.log(f"Turn {turn} · frame {frame.seq} · {width}×{height} full screen · "
                  f"waited {wait_ms} ms · ~{age_ms} ms old")
 
@@ -233,6 +247,8 @@ class Agent:
                            target_visibility=desktop.get("target_visibility") if desktop else None,
                            window=self.memory.window_index, first_action_ms=None,
                            planning=planning, summaries=summaries) as (start, metric):
+            if remaining_ms is not None:
+                metric["timer_remaining_ms"] = remaining_ms
             identities = [(v.frame.window_id, v.box, v.size) for v in (view, second) if v]
             stream = self.session.stream(SYSTEM, prompt, images, identities)
             async with aclosing(lines(stream)) as commands:
@@ -369,9 +385,12 @@ class Agent:
                 elif verb == "recall":
                     self.recalled = args[0], self.keyframes.get(args[0])
                     self.memory.record("recall", line)
-                elif verb == "wait":
-                    metric["requested_wait_ms"] = metric.get("requested_wait_ms", 0) + args[0]
-                    await asyncio.sleep(args[0] / 1000)
+                elif verb == "timer":
+                    ms, = args
+                    self.timer_deadline = monotonic_ns() + ms * 1_000_000 if ms else None
+                    self.memory.record("timer", f"started {ms} ms" if ms else "cancelled")
+                    metric["timer_ms"] = ms
+                    self.log(f"  → timer {ms}")
                 elif verb == "note":
                     self.log("  → note")
                     self.memory.note(args[0])

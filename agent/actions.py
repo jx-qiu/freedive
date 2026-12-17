@@ -43,7 +43,7 @@ up KEY
 type TEXT
 press KEY
 hold KEY MS
-wait MS
+timer MS
 inspect N X Y WIDTH HEIGHT
 recall TURN
 note FACT
@@ -76,7 +76,9 @@ coordinates measured from its top left. Choose points in the selected image.
 Repeat the same image number at both ends of a drag.
 delta moves relative to the cursor. scroll turns the wheel there.
 Positive DX is right and positive DY is down. Use zero for the other axis.
-Use wait (1 to 2000 ms) only for a requested time interval. It does not refresh the images.
+timer MS sets a countdown in milliseconds. Every timer command resets it.
+timer 0 cancels it. Commands run immediately, even after timer.
+To act later, end this batch. Act on a subsequent "timer: expired" observation.
 Use inspect for detail.
 Use recall to compare a listed past view on the next turn. Past views are read-only.
 write, append and read use one-word virtual file names in task memory.
@@ -92,11 +94,11 @@ Return done or stop alone."""
 # Keep the output contract next to the current observation, after the task history.
 OUTPUT_RULES = ('Output command lines only. Return no text to observe again. '
                 'If the goal is verified, return done RESULT. '
-                f'When acting, group up to {MAX_ACTIONS} actions that need no intervening observation.')
+                f'When acting, group up to {MAX_ACTIONS} actions that need no intervening observation. '
+                'Send only actions due now. Never include a future action in the same batch as a timer.')
 
 # Validate action arguments before dispatch.
 _HOLD_MS = r'([1-9][0-9]{0,2}|[1-4][0-9]{3}|5000)'
-_WAIT_MS = r'([1-9][0-9]{0,2}|1[0-9]{3}|2000)'
 _HISTORY = r'([1-9]|[12][0-9]|30)( [1-9][0-9]{0,17})?'
 _TURN = r'[1-9][0-9]{0,8}'
 _XY = r'[0-9]{1,6} [0-9]{1,6}'
@@ -237,9 +239,9 @@ def parse(line: str, view: View, second: View | None = None, cursor: Cursor | No
                 args += view.point(*map(int, tail[2:]))
             elif verb == "hold":
                 args += (tail[0], int(tail[1]))
-    elif verb == "wait":
-        if not re.fullmatch(_WAIT_MS, rest):
-            raise ValueError("Wait must be 1 to 2000 ms")
+    elif verb == "timer":
+        if not re.fullmatch(r"0|[1-9][0-9]{0,8}", rest):
+            raise ValueError("Use timer MS with 0 to 999999999 milliseconds")
         args = (int(rest),)
     elif verb == "recall":
         if not re.fullmatch(_TURN, rest):

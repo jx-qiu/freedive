@@ -342,7 +342,7 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_background_failure_is_reported_once_without_native_details(self):
         async with connected(execute=True) as (screen, ws, _):
-            model = Model(["move 1 20 30"], ["wait 1"], ["done Verified"])
+            model = Model(["move 1 20 30"], [], ["done Verified"])
             with closing(Memory(":memory:", "test", "Check the window")) as memory:
                 agent = Agent(screen, model, memory, log=lambda _: None)
                 run = asyncio.create_task(agent.run())
@@ -513,7 +513,7 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
             state = dict(keyboard_target="Editor", target_visibility="on another display",
                          window_id=55, keyboard_window=base64.b64encode(jpeg()).decode())
             changed = state | dict(window_id=56, keyboard_window=base64.b64encode(jpeg("black")).decode())
-            model = Model(["press escape\nwait 1\nclick 2 60 70\npress enter"],
+            model = Model(["press escape\ntimer 1000\nclick 2 60 70\npress enter"],
                           ["click 2 90 80"], ["done Selected"])
             with closing(Memory(":memory:", "test", "Select an item")) as memory:
                 agent = Agent(screen, model, memory, log=lambda _: None)

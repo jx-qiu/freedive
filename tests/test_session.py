@@ -148,7 +148,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.args.turns = 3
         await self.start()
         _, tokens, _ = await self.request()
-        tokens.put_nowait("click 1 20 30\n")
+        tokens.put_nowait("timer 30000\nclick 1 20 30\n")
         tokens.put_nowait(None)
         _, partial, closed = await self.request()
         self.model.used = 10
@@ -166,6 +166,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.desktops, [screen])
         self.assertEqual(self.latest_image, jpeg("blue"))
         self.assertIn("Goal: Check the result", prompt)
+        self.assertRegex(prompt, r"Timer [0-9]+ ms remaining")
         self.assertNotIn("Turn ", prompt)
         self.assertIn("sent: click 1 20 30", prompt)
         self.assertNotIn("unfinished", prompt)
@@ -194,7 +195,6 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("Turn ", prompt)
         self.assertIn("sent: type draft", prompt)
         self.assertEqual(screen.actions, ["type draft"])
-        tokens.put_nowait("wait 1")
         tokens.put_nowait(None)
         await asyncio.wait_for(screen.closed.wait(), 2)
         self.enter("/quit")

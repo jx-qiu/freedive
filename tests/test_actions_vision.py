@@ -203,7 +203,7 @@ class CommandTests(unittest.TestCase):
             ("done Finished", ("Finished",)),
             ("history 30", (30,)),
             ("history 20 341", (20, 341)),
-            ("wait 2000", (2000,)),
+            ("timer 0", (0,)), ("timer 10000", (10000,)),
         ]:
             with self.subTest(line=line):
                 action = parse(line, self.view)
@@ -247,7 +247,8 @@ class CommandTests(unittest.TestCase):
             "inspect 1 255 127 2 1", "inspect 1 0 -1 1 1", "history 0", "history 31",
             "history 1 0", "history 1 1 1", "history -1 10",
             "press cmd+space", "press cmd+tab", "press cmd+backtick", 'search "Maya"', "follow 1",
-            "observe", "EOS", "wait", "wait -1", "wait 2001", "press cmd+q", "shell whoami", "write missing",
+            "observe", "EOS", "wait 500", "timer", "timer -1", "timer 0.5", "timer 1 2",
+            "timer 1000000000", "press cmd+q", "shell whoami", "write missing",
             "type", "type ", "append  data", "read two words", "type a\nb", "note ", "done", "stop",
             "note \x00", "type " + "x" * 2001, "click 1 0 0\npress enter",
         ]:

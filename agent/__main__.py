@@ -54,6 +54,7 @@ async def operate(screen, args, model, memory, state, log):
     clock = asyncio.get_running_loop().time
     remaining = args.timeout
     first_turn = 1
+    timer_deadline = None
     while True:
         if screen.locked.is_set():
             memory.record("interrupted", "Desktop locked. Check the current screen before repeating any input.")
@@ -62,7 +63,7 @@ async def operate(screen, args, model, memory, state, log):
             log("Resuming · checking the desktop again")
         start = clock()
         agent = Agent(screen, model, memory, max_turns=args.turns, first_turn=first_turn,
-                      plan=args.plan, log=log)
+                      timer_deadline=timer_deadline, plan=args.plan, log=log)
         work = asyncio.create_task(agent.run())
         lock = asyncio.create_task(screen.locked.wait())
         try:
@@ -81,6 +82,7 @@ async def operate(screen, args, model, memory, state, log):
                 for event in agent.metrics:
                     print(json.dumps({"task": memory.task_id, "session": screen.session,
                                       "reasoning_effort": "none", **event}), file=file)
+        timer_deadline = agent.timer_deadline
         first_turn += len(agent.metrics)
 
 

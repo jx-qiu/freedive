@@ -284,18 +284,53 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
                          [line for batch in batches for line in batch.splitlines()])
 
     async def test_default_turn_budget_and_override(self):
-        model = Model(["wait 1\nwait 2"], ["done verified"])
+        model = Model([], ["done verified"])
         agent = Agent(self.screen, model, self.memory, first_turn=1000, log=lambda _: None)
         self.assertEqual(await agent.run(), "verified")
         self.assertEqual([m["turn"] for m in agent.metrics], [1000, 1001])
         for _, prompt, _ in model.requests + model.checks:
             self.assertNotIn("Turn ", prompt)
             self.assertNotIn("10000", prompt)
-        self.assertEqual(agent.metrics[0]["requested_wait_ms"], 3)
         with self.assertRaisesRegex(RuntimeError, r"Turn limit \(10000\)"):
-            await Agent(self.screen, Model(["wait 1"]), self.memory, first_turn=10_000, log=lambda _: None).run()
+            await Agent(self.screen, Model([]), self.memory, first_turn=10_000, log=lambda _: None).run()
         with self.assertRaisesRegex(RuntimeError, r"Turn limit \(1\)"):
-            await self.agent(Model(["wait 1"]), turns=1).run()
+            await self.agent(Model([]), turns=1).run()
+
+    async def test_timer_does_not_block_streamed_input_or_zero_action_turns(self):
+        with patch("agent.loop.monotonic_ns", return_value=0) as clock:
+            def after_input():
+                self.screen.dispatch.assert_awaited_once()
+                model.used = 1  # Keep the live context across observations.
+                clock.return_value = 250_000_000
+
+            def expire():
+                clock.return_value = 10_000_000_000
+
+            model = Model(["timer 10000\npress a\n", after_input], [expire], [], ["done Checked"])
+            agent = self.agent(model, turns=4)
+            self.assertEqual(await asyncio.wait_for(agent.run(), 1), "Checked")
+        self.assertEqual(self.screen.dispatch.await_args.args[0].line, "press a")
+        self.assertEqual([m.get("timer_remaining_ms") for m in agent.metrics], [None, 9750, 0, None])
+        self.assertEqual(agent.metrics[0]["timer_ms"], 10000)
+        self.assertIn("Timer 9750 ms remaining.", model.requests[1][1])
+        self.assertIn("timer: expired", model.requests[2][1])
+        self.assertNotIn("timer:", model.requests[3][1])
+        self.assertIn("timer: started 10000 ms\nsent: press a\ntimer: expired", model.checks[-1][1])
+
+    async def test_timer_replacement_rearming_on_expiry_and_cancellation(self):
+        with patch("agent.loop.monotonic_ns", return_value=0) as clock:
+            def expire():
+                clock.return_value = 1_000_000_000
+
+            model = Model(["timer 5000\ntimer 1000\n", expire], ["timer 3000"], ["timer 0"], ["done OK"])
+            agent = self.agent(model, turns=4)
+            self.assertEqual(await asyncio.wait_for(agent.run(), 1), "OK")
+        self.assertIn("timer: expired", model.requests[1][1])
+        self.assertIn("Timer 3000 ms remaining.", model.requests[2][1])
+        self.assertNotIn("Timer ", model.requests[3][1])
+        self.assertIn("timer: cancelled", model.checks[-1][1])
+        self.assertTrue(all(m["first_action_ms"] is None for m in agent.metrics))
+        self.screen.dispatch.assert_not_awaited()
 
     async def test_zero_action_turns_observe_latest_without_waiting_for_a_redraw(self):
         def update():
@@ -423,7 +458,7 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
             return self.screen.current, {"keyboard_target": "Editor"}
 
         self.screen.observe = observe
-        for action in ("move 2 20 20\nscroll 0 120", "press pagedown", "drag 1 10 10 to 1 10 90", "click 2 90 60", "wait 1"):
+        for action in ("move 2 20 20\nscroll 0 120", "press pagedown", "drag 1 10 10 to 1 10 90", "click 2 90 60", ""):
             with self.subTest(action=action):
                 windows = iter([first, last, last])
                 model = Model([action], ["done Read"])
@@ -484,7 +519,7 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Image 2: detail of display, 80x50 pixels.", model.requests[1][1])
 
     async def test_recalled_frame_is_read_only_and_expires_before_review(self):
-        model = Model(["wait 1\n", lambda: self.screen.push(2, jpeg("black"))],
+        model = Model([lambda: self.screen.push(2, jpeg("black"))],
                       ["recall 1"], ["click 2 10 20"], ["done Compared"])
         agent = self.agent(model, turns=4)
         self.assertEqual(await agent.run(), "Compared")
@@ -507,7 +542,7 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
             return self.screen.current, {"keyboard_target": "Editor"}
 
         self.screen.observe = observe
-        model = Model(["wait 1"], ["recall 1"], ["click 3 2 2"], ["done Checked"])
+        model = Model([], ["recall 1"], ["click 3 2 2"], ["done Checked"])
         await self.agent(model, turns=4).run()
         self.assertEqual(model.requests[2][2], (jpeg(), jpeg("blue"), jpeg("black")))
         self.assertEqual(model.checks[-1][2], (jpeg(), jpeg("blue")))

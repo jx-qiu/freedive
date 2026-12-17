@@ -170,7 +170,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(first + "".join([part async for part in stream]), "press left\npress right")
 
     async def test_identical_pixels_on_a_new_target_and_recalled_images_are_resent(self):
-        engine = FakeEngine(["wait 1"] * 3)
+        engine = FakeEngine(["timer 1"] * 3)
         self.script = iter([engine])
         for target in (21, 21, 22):
             await self.ask([jpeg(), jpeg(), jpeg()], [(None, 1), (target, 2)])
@@ -180,7 +180,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_rollover_does_not_block_input_and_keeps_intervening_receipts(self):
         self.model.watermark = .20
-        old, new = FakeEngine(["wait 1", "wait 2"]), FakeEngine(["wait 3"])
+        old, new = FakeEngine(["timer 1", "timer 2"]), FakeEngine(["timer 3"])
         summary = FakeEngine(["Progress checkpoint"])
         self.script = iter([old, summary, new])
         started, release = asyncio.Event(), asyncio.Event()
@@ -198,7 +198,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await self.session.boundary(summaries))
         await asyncio.wait_for(started.wait(), 1)
         self.memory.record("sent", "later")
-        self.assertEqual(await self.ask([jpeg()], [1]), "wait 2")
+        self.assertEqual(await self.ask([jpeg()], [1]), "timer 2")
         self.assertEqual(self.memory.window_index, 0)
         release.set()
         await asyncio.wait_for(asyncio.shield(self.session.rollover), 1)
@@ -221,7 +221,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_single_slot_releases_waiting_request_before_summary(self):
         self.model.watermark = .2
-        engine = FakeEngine(["wait 1"])
+        engine = FakeEngine(["timer 1"])
         engine.slots = 1
         self.script = iter([engine])
         self.memory.record("seen", "progress")
@@ -236,7 +236,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.memory.window_index, 1)
 
     async def test_capacity_rejection_never_generates_or_replays_an_action(self):
-        engine = FakeEngine(["wait 1"])
+        engine = FakeEngine(["timer 1"])
         engine.limit = 50
         self.model.watermark = .99
         fresh = FakeEngine(["done ok"])
@@ -248,9 +248,12 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         async def review(*args, **kwargs):
             return "Confirmed.\nOK"
 
-        with patch.object(self.model, "complete", review):
+        with (patch.object(self.model, "complete", review),
+              patch("agent.loop.monotonic_ns", side_effect=[0, 1_000_000])):
             agent = Agent(screen, self.model, self.memory, log=lambda _: None)
             self.assertEqual(await agent.run(), "ok")
+        self.assertIn("timer: expired", fresh.updates[0]["prefix"])
+        self.assertEqual(self.memory.history(10).count("timer: expired"), 1)
         self.assertEqual([m["status"] for m in agent.metrics], ["ok", "rotate", "ok"])
         self.assertTrue(engine.pending.empty())
         self.assertEqual(self.memory.window_index, 1)
@@ -307,7 +310,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_cancel_summary_never_publishes_stale_history(self):
         self.model.watermark = .2
-        engine = FakeEngine(["wait 1"])
+        engine = FakeEngine(["timer 1"])
         self.script = iter([engine])
         cancelled = asyncio.Event()
 

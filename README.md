@@ -102,7 +102,7 @@ press enter
 
 `type` inserts everything after the first space, including both quotes in this example. Backslashes and extra spaces are literal. Use `press enter` for a line break. `open` takes the entire application name, including spaces. Virtual file commands use a single-word name followed by literal text, as in `write notes First observation`.
 
-The planner sends each complete input command as it arrives. The native client executes inputs in order while the model can keep generating and observing. Python handles `wait MS` by delaying dispatch of subsequent commands and the next observation. The timer starts as soon as Python reaches the line, so it can overlap a native gesture already in progress.
+The planner sends each complete input command as it arrives. The native client executes inputs in order while the model can keep generating and observing.
 
 Screen changes do not cancel inputs. When a target disappears or its dimensions change, the planner can skip an affected command. The model receives feedback about that command. If native execution fails, the next observation reports `input_failed`. In either case, subsequent commands continue in order. A failed click can therefore leave a following keystroke aimed at the previous target. End the batch when later actions depend on verifying an earlier result.
 
@@ -162,7 +162,11 @@ A detail inspection temporarily replaces image 2 with a crop. The display stream
 
 At the end of a generation the planner uses the newest available images, even if they predate the last input. It never waits for an action acknowledgment or a redraw. The client waits for the first frame at startup. Consecutive observations can show the same frame. A stalled window stream can still trigger a capture refresh independently of input.
 
-The model gets separate estimated ages for the display and keyboard window and the time since the last input was sent. By default it ends the batch to observe immediately, even if earlier inputs are still pending. It can use `wait MS` when the task requires a specific delay. The [paired Safari benchmark](docs/phase2b.md) measures observation latency, image age and verified task completion.
+`timer MS` starts or replaces one countdown in milliseconds. `timer 0` cancels it. The countdown starts when the planner reads the complete line. Inputs, inference and observations continue immediately. For example, `timer 1000` followed by `press a` in the same batch sends the key right away.
+
+Each observation shows the time remaining. The first observation at or after the deadline adds `timer: expired` once. To act after expiry, end the batch and check subsequent observations. The timer never schedules input or interrupts a generation. It survives context compaction and automatic unlock recovery. A new instruction starts without a timer. The task history records timer starts, cancellations and expiry so the reviewer can check their order against sent inputs.
+
+The model gets separate estimated ages for the display and keyboard window and the time since the last input was sent. By default it ends the batch to observe immediately, even if earlier inputs are still pending. The [paired Safari benchmark](docs/phase2b.md) measures observation latency, image age and verified task completion.
 
 ## Agent design
 
@@ -179,7 +183,7 @@ The reviewer receives neither the proposed plan nor previous review feedback. It
 - [Session](agent/__main__.py) listens to terminal input while the model streams. A correction cancels the request, closes the native connection and starts the new instruction with the same SQLite memory. A local interruption closes the current connection and drops pending commands.
 - [Desktop](agent/desktop.py) connects to a [pinned Freefall client](https://github.com/walidboulanouar/freefall/tree/e369e3ecf6733df6e6de389d2050f487c8f361cf/app) over a private loopback WebSocket. The [patch](native/freefall.patch) keeps the visual pointer independent, excludes both cursors from screen capture and routes keyboard actions to the agent's selected process. See the [Freefall license](docs/FREEFALL-LICENSE.txt).
 - [Vision](agent/vision.py) budgets images in tiles of 32 × 32 pixels. The display receives up to 768 tiles alone or 384 beside a keyboard window. The window receives up to 768 tiles when visible and 1,024 otherwise. An explicit inspection can use up to 2,048 tiles for one turn. Provider token counts can differ from these tile counts.
-- [Planner](agent/loop.py) parses complete [action lines](agent/actions.py) as they arrive. The model can request a deliberate delay with `wait MS`. A final fragment is usable only after successful response completion.
+- [Planner](agent/loop.py) parses complete [action lines](agent/actions.py) as they arrive. A final fragment is usable only after successful response completion.
 - [Memory](agent/memory.py) pins the latest user goal. Virtual files, notes and paged history remain available across windows. The default text budget is 12,000 estimated tokens at three UTF-8 bytes each, excluding instructions, turn metadata, images and output.
 - [Persistent sessions](agent/persistent.py) append observations at generation boundaries. The [gateway](gateway/skydive_gateway.py) keeps the request open inside vLLM. With two available slots, summarization can overlap actions starting at 80% of the model context. The next window receives a fresh observation and a compact text history. See [setup and measured results](docs/sessions.md).
 
@@ -187,7 +191,7 @@ The [independent research notes](https://github.com/leezhuuuuu/skydive-research/
 
 ## Tests and local state
 
-Each turn in `.state/metrics.jsonl` records its status, text source, recognized event counts and available token usage. Observation-only turns have status `ok` and an empty action list. When the model issues `wait`, `requested_wait_ms` totals the durations it requested in that turn. The `planning`, `summaries` and `review` entries cover extra calls. Diagnostics omit prompts, images, raw events and exception messages.
+Each turn in `.state/metrics.jsonl` records its status, text source, recognized event counts and available token usage. Observation-only turns have status `ok` and an empty action list. `timer_ms` records the last timer setting in a turn, including zero for cancellation. `timer_remaining_ms` records the countdown shown to the model, with zero for expiry. The `planning`, `summaries` and `review` entries cover extra calls. Diagnostics omit prompts, images, raw events and exception messages.
 
 - `capture` records display wait, window snapshot time and dropped display frames. Display capture and window capture completion use the same native session clock. `window_minus_display_ms` is positive when the window timestamp is later.
 - `prefix_bytes` measures the text history appended before images. `context_before` and `context_tokens` give the window occupancy before and after the turn. `images_sent` and `jpeg_bytes_sent` count the uploaded images.

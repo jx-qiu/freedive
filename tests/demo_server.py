@@ -60,7 +60,7 @@ class _Search:
             self.step = 4
             return ["type Jev", f"click 1 {round(623*w/720)} {round(150*h/440)}"]
         if ImageChops.difference(results, self.before).getextrema()[1] < 24:
-            return ["wait 250"]
+            return []
         return ["done Results for Jev"]
 
 
@@ -85,7 +85,7 @@ async def demo_server():
                     await asyncio.sleep(.05)
             used += 44
             await socket.send(json.dumps(dict(type="end", context_tokens=used, input_tokens=40,
-                                              output_tokens=5, render_ms=0)))
+                                              output_tokens=5 if commands else 1, render_ms=0)))
 
     async with serve(handler, "127.0.0.1", 0, max_size=8 << 20) as server:
         port = server.sockets[0].getsockname()[1]
