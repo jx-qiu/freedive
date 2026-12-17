@@ -73,7 +73,9 @@ make setup
 .venv/bin/python -m agent --execute --task 'Open TextEdit and write a haiku in a new document.'
 ```
 
-The endpoint can end in `/v1` or `/responses`. The client requires HTTPS outside loopback. One HTTPX client reuses connections across visual turns, summaries, and follow-ups. It verifies TLS with the system trust store, ignores proxy settings, declines redirects, and sends `store: false`. The provider's retention policy still applies.
+The endpoint can end in `/v1` or `/responses`. The client requires HTTPS outside loopback. The default Responses backend reuses an HTTPX client across visual turns, summaries, and follow-ups. It verifies TLS with the system trust store, ignores proxy settings, declines redirects, and sends `store: false`. The provider's retention policy still applies.
+
+For a forwarded DeepSeek server with the [persistent vLLM gateway](docs/sessions.md), run `SKYDIVE_BACKEND=session make live` or pass `--backend session`. This keeps action turns in one engine request and summarizes older events in the background. It requires a loopback endpoint and `--reasoning none`. The same server can still handle ordinary Responses requests.
 
 The client defaults to `reasoning.effort=none` on visual turns and memory summaries. The tested TokenLink `hy4-high-tps` deployment accepted `none` and rejected `adaptive` and `auto`. [DeepSeek's Responses API](https://api-docs.deepseek.com/api/create-response/) documents `none`, `low`, `high` and `max` for V4.1 Flash. Leave the default in place for that model. For an endpoint with native adaptive reasoning, set `SKYDIVE_REASONING=adaptive` or pass `--reasoning adaptive`. The client sends that setting directly.
 
@@ -153,8 +155,9 @@ The reviewer receives neither the proposed plan nor previous review feedback. It
 - [Planner](agent/loop.py) parses complete [action lines](agent/actions.py) as they arrive. It checks the latest image before dispatch and waits for a native acknowledgment. App switches, clicks and focus changes end the action batch. The next turn uses a fresh observation before typing continues. A final fragment is usable only after successful response completion.
 - [Memory](agent/memory.py) pins the latest user goal. Virtual files, notes and paged history remain available across windows. The default text budget is 12,000 estimated tokens at three UTF-8 bytes each, excluding instructions, turn metadata, images and output.
 - [Responses](agent/responses.py) starts a fresh request at each observation. Goal and history precede images and changing observation data, allowing a provider to reuse matching prefixes. At 75% estimated text occupancy or 64 active events, the same model summarizes older events in a text-only call. Up to 16 recent events survive within a quarter of the budget.
+- [Persistent sessions](agent/persistent.py) append observations at action boundaries. The [gateway](gateway/skydive_gateway.py) keeps the request open inside vLLM. With two available slots, summarization can overlap actions starting at 80% of the model context. The next window receives a fresh observation and a compact text history. See [setup and verification](docs/sessions.md).
 
-The [independent research notes](https://github.com/leezhuuuuu/skydive-research/blob/main/docs/02-architecture/model-and-inference.md) inspired the visual budgets and memory design. The client leaves KV cache management to the server and updates images between generations.
+The [independent research notes](https://github.com/leezhuuuuu/skydive-research/blob/main/docs/02-architecture/model-and-inference.md) inspired the visual budgets and memory design. Both backends leave KV cache management to the server and update images between generations.
 
 ## Tests and local state
 

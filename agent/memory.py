@@ -188,6 +188,53 @@ class Memory:
         header = self._header(window, through, summary, goal)
         return header + self._tail(through, self._limit - _size(header))
 
+    def cursor(self) -> int:
+        return self._db.execute("SELECT coalesce(max(id),0) FROM events WHERE task=?", (self.task_id,)).fetchone()[0]
+
+    def since(self, cursor: int) -> str:
+        """Receipts and feedback since the previous observation was submitted."""
+        return self._tail(cursor, self._limit)
+
+    async def _summarize(self, summarize, header, summary, lines):
+        try:
+            response = await summarize(_clip(header + lines, self._limit))
+            result = _clip(response.strip(), self._limit // 8)
+        except (RuntimeError, OSError):
+            result = ""
+        if result:
+            return result
+        # Keep both previous state and recent evidence if the provider failed.
+        tail = lines.encode("utf-8")[-(self._limit // 16):].decode("utf-8", "ignore")
+        return "… " + _clip(summary, self._limit // 24) + " " + tail
+
+    async def prepare_rollover(self, summarize):
+        """Freeze a prefix before the first await. Publish only between actions."""
+        window, through, summary, goal = self._state()
+        batch = list(self._events(through, self.cursor(), newest_first=False))
+        keep = self._limit // 4
+        for _ in range(min(self._recent, len(batch) - 1)):
+            keep -= _size(batch[-1][1])
+            if keep < 0:
+                break
+            batch.pop()
+        header = self._header(window, through, "", goal)
+        lines = ""
+        for through, line in batch:
+            if lines and _size(header + summary + lines + line) > self._limit - 16:
+                summary = await self._summarize(summarize, header + summary + "\n", summary, lines)
+                lines = ""
+            lines += line
+        if lines:
+            summary = await self._summarize(summarize, header + summary + "\n", summary, lines)
+        return summary, through, window, goal
+
+    def publish(self, summary, through, window, goal):
+        with self._db:
+            return bool(self._db.execute("""
+                UPDATE tasks SET summary=?, through=?, window_index=window_index+1
+                WHERE task=? AND window_index=? AND goal=?
+            """, (summary, through, self.task_id, window, goal)).rowcount)
+
     async def compact_if_needed(self, summarize: Callable[[str], Awaitable[str]]) -> bool:
         """Roll over at 75% occupancy or after many small events.
 
@@ -223,21 +270,7 @@ class Memory:
                 batch.pop()
             end = batch[-1][0]
             lines = "".join(line for _, line in batch)
-            try:
-                response = await summarize(_clip(header + lines, self._limit))
-                result = _clip(response.strip(), self._limit // 8)
-            except (RuntimeError, OSError):
-                result = ""
-            if not result:
-                # Keep an extract from both the previous state and the latest
-                # receipts. All raw records remain available through history().
-                tail = lines.encode("utf-8")[-(self._limit // 16):].decode("utf-8", "ignore")
-                result = "… " + _clip(summary, self._limit // 24) + " " + tail
-            with self._db:
-                update = self._db.execute("""
-                    UPDATE tasks SET summary=?, through=?, window_index=window_index+1
-                    WHERE task=? AND window_index=? AND goal=?
-                """, (result, end, self.task_id, window, goal))
-            if not update.rowcount:
+            result = await self._summarize(summarize, header, summary, lines)
+            if not self.publish(result, end, window, goal):
                 return changed
             changed = True

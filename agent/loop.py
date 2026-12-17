@@ -1,4 +1,4 @@
-"""One planning agent. The latest screen stays in memory and task state lives in SQLite."""
+"""One desktop agent with per-turn Responses or a resumable vLLM context."""
 import asyncio
 from contextlib import aclosing, contextmanager
 import json
@@ -6,6 +6,7 @@ from time import monotonic
 
 from .actions import MAX_ACTIONS, OUTPUT_RULES, PHYSICAL, SYSTEM, TURN_PATTERN, TextClick, parse
 from .desktop import locate_text
+from .persistent import ActionSession, SessionModel, WindowFull
 from .vision import Keyframes, View, action_views
 
 DEFAULT_TURNS = 1000
@@ -116,6 +117,7 @@ class Agent:
         self.screen = screen
         self.model = model
         self.memory = memory
+        self.session = ActionSession(model, memory, SUMMARY) if isinstance(model, SessionModel) else None
         self.max_turns = max_turns
         self.plan = plan
         self.log = log
@@ -141,6 +143,8 @@ class Agent:
             for task in (plan, stop):
                 task.cancel()
             await asyncio.gather(plan, stop, return_exceptions=True)
+            if self.session:
+                await self.session.aclose()
 
     async def _plan(self):
         empty = 0
@@ -148,6 +152,10 @@ class Agent:
         for turn in range(1, self.max_turns + 1):
             try:
                 result = await self._turn(turn, after_seq)
+            except WindowFull:
+                await self.session.boundary(self.metrics[-1]["summaries"], full=True)
+                self.log("  Context full · resampling after compaction")
+                continue
             except EmptyResponse as error:
                 empty += 1
                 if empty > EMPTY_RETRIES or turn == self.max_turns:
@@ -169,16 +177,20 @@ class Agent:
         self.memory.record("feedback", reason)
 
     @contextmanager
-    def _measure(self, records, **entry):
+    def _measure(self, records, source=None, **entry):
+        source = source or self.model
         start = monotonic()
 
         def record(status):
             entry.update(status=status, elapsed_ms=round((monotonic() - start) * 1000),
-                         usage=self.model.usage, **getattr(self.model, "diagnostics", {}))
+                         usage=source.usage, **getattr(source, "diagnostics", {}))
             records.append(entry)
 
         try:
             yield start, entry
+        except WindowFull:
+            record("rotate")
+            raise
         except Exception as error:
             # Exception messages may include user or model text.
             entry["error"] = type(error).__name__
@@ -195,7 +207,11 @@ class Agent:
             with self._measure(summaries):
                 return "".join([s async for s in self.model.stream(SUMMARY, history, max_output_tokens=2048)])
 
-        if await self.memory.compact_if_needed(summarize):
+        if self.session:
+            changed = await self.session.boundary(summaries)
+        else:
+            changed = await self.memory.compact_if_needed(summarize)
+        if changed:
             self.log(f"  Compacted history into window {self.memory.window_index}")
 
         if turn == 1 and self.plan:
@@ -250,7 +266,7 @@ class Agent:
         if self.last_input is not None:
             context += f"Last desktop input was {monotonic() - self.last_input:.1f} seconds ago.\n"
         earlier = past_labels(prior_window, window) if second and second.frame is window and not second.is_crop else ""
-        prefix = self.memory.context() + "\n"
+        prefix = "" if self.session else self.memory.context() + "\n"
         prefix_bytes = len(prefix.encode())
         age_ms = frame.age_ms
         timing = f"Frame age at request ~{age_ms} ms."
@@ -267,7 +283,7 @@ class Agent:
         self.log(f"Turn {turn} · frame {frame.seq} · {width}×{height} full screen · "
                  f"waited {wait_ms} ms · ~{age_ms} ms old")
 
-        with self._measure(self.metrics, turn=turn, frame=frame.seq, width=width, height=height,
+        with self._measure(self.metrics, source=self.session, turn=turn, frame=frame.seq, width=width, height=height,
                            text_bytes=prefix_bytes + len(prompt.encode()), jpeg_bytes=sum(map(len, images)),
                            prefix_bytes=prefix_bytes, capture=capture, actions=[],
                            second_size=second.size if second else None, recalled_turn=recalled[0] if recalled else None,
@@ -276,10 +292,18 @@ class Agent:
                            target_visibility=desktop.get("target_visibility") if desktop else None,
                            window=self.memory.window_index, first_action_ms=None,
                            planning=planning, summaries=summaries) as (start, metric):
-            stream = self.model.stream(SYSTEM, prompt, images, max_output_tokens=4096, pattern=TURN_PATTERN,
-                                       prefix=prefix)
+            if self.session:
+                identities = [(v.frame.window_id, v.box, v.size) for v in (view, second) if v]
+                stream = self.session.stream(SYSTEM, prompt, images, identities)
+            else:
+                stream = self.model.stream(SYSTEM, prompt, images, max_output_tokens=4096, pattern=TURN_PATTERN,
+                                           prefix=prefix)
             async with aclosing(lines(stream)) as commands:
-                done, count = await self._dispatch(commands, view, second, start, metric)
+                try:
+                    done, count = await self._dispatch(commands, view, second, start, metric)
+                except WindowFull:
+                    self.crop, self.recalled = inspection, recalled
+                    raise
             if not count:
                 self.crop = inspection
                 self.recalled = recalled
@@ -300,6 +324,9 @@ class Agent:
                 return None
             if not self.screen.dry_run:
                 self.log("Checking completion")
+                if self.session:
+                    # The review uses independent evidence and may need our slot.
+                    await self.session.release()
                 images = live_images
                 # The main display may change independently of a covered target.
                 # Recheck the whole window even if the last turn used a detail crop.
