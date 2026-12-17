@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, patch
 
 from websockets.asyncio.server import serve
 
-from agent.loop import Agent, PLAN, REVIEW, SUMMARY, SYSTEM
+from agent.loop import Agent, PLAN, SUMMARY, SYSTEM
 from agent.memory import Memory
 from agent.persistent import ActionSession, GatewayError, SessionModel
 from agent.trace import RunTrace
@@ -91,9 +91,8 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         plan = FakeEngine(["Compare both images."])
         actions = FakeEngine(["inspect 2 10 20 80 50", "recall 1", "", "done Ready"])
         actions.limit = 1000
-        review = FakeEngine(["I checked both.\nOK"])
         summary = FakeEngine(["Combined results."])
-        self.script = iter((plan, actions, review, summary))
+        self.script = iter((plan, actions, summary))
         screen = Screen()
         screen.dry_run = False
         screen.push(1, jpeg())
@@ -107,19 +106,24 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         screen.observe = observe
         agent = Agent(screen, self.model, self.memory, plan=True, log=lambda _: None)
         self.assertEqual(await agent.run(), "Ready")
+        self.assertEqual(self.connections, [plan, actions])
+        self.assertEqual(plan.updates[0]["system"], PLAN)
+        self.assertEqual(actions.updates[0]["system"], SYSTEM)
+        self.assertIn("Compare both images.", actions.updates[0]["prompt"])
+        self.assertNotIn("Compare both images.", actions.updates[1]["prompt"])
         summaries = []
         await self.model.complete(SUMMARY, "earlier observations", metrics=summaries)
         directory = state / "runs" / "session"
         paths = sorted(directory.glob("*.json"))
-        metrics = [*agent.metrics[0]["planning"], *agent.metrics, *agent.metrics[-1]["review"], *summaries]
+        metrics = [*agent.metrics[0]["planning"], *agent.metrics, *summaries]
         self.assertEqual([state / m["trace"] for m in metrics], paths)
         records = [json.loads(p.read_text()) for p in paths]
-        self.assertEqual([r["kind"] for r in records], ["plan"] + ["action"] * 4 + ["review", "summary"])
+        self.assertEqual([r["kind"] for r in records], ["plan"] + ["action"] * 4 + ["summary"])
         self.assertEqual([r["output"] for r in records], ["Compare both images.", "inspect 2 10 20 80 50",
-                         "recall 1", "", "done Ready", "I checked both.\nOK", "Combined results."])
+                         "recall 1", "", "done Ready", "Combined results."])
         self.assertEqual([r["previous"] for r in records], [None, None, paths[1].name, paths[2].name,
-                                                          paths[3].name, None, None])
-        self.assertEqual([len(r["images"]) for r in records], [0, 2, 3, 3, 2, 3, 0])
+                                                          paths[3].name, None])
+        self.assertEqual([len(r["images"]) for r in records], [0, 2, 3, 3, 2, 0])
         self.assertEqual(records[2]["image_labels"], ["\nImage 1 unchanged since last turn.\n",
                                                      "\nImage 2:\n", "\nImage 3:\n"])
         self.assertIn("Displays 1=320x200 2=320x200\n", records[1]["prompt"])
@@ -162,10 +166,9 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((record["status"], record["output"]), ("interrupted", "click 1 "))
         self.assertEqual((path.parent / record["images"][0]).read_bytes(), jpeg())
 
-    async def test_streaming_actions_reuse_live_slots_only_and_review_is_independent(self):
+    async def test_streaming_actions_reuse_live_slots_and_finish_without_another_observation(self):
         engine = FakeEngine(["note Compare colors\nclick 2 10 10", "", "done Ready"])
-        verification = FakeEngine(["Current evidence is visible.\nOK"])
-        self.script = iter([engine, verification])
+        self.script = iter([engine])
         screen = Screen()
         screen.dry_run = False
         screen.push(1, jpeg())
@@ -180,16 +183,14 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             screen.push(9, jpeg("black"), display_id=73)
             asyncio.get_running_loop().call_soon(screen.push, 2, jpeg())
 
-        screen.observe, screen.dispatch = observe, act
+        screen.observe, screen.dispatch = AsyncMock(side_effect=observe), act
 
         agent = Agent(screen, self.model, self.memory, log=lambda _: None)
         self.assertEqual(await agent.run(), "Ready")
         await asyncio.wait_for(engine.closed.wait(), 1)
-        await asyncio.wait_for(verification.closed.wait(), 1)
-        check, = verification.updates
-        self.assertEqual(check["system"], REVIEW)
-        self.assertEqual(tuple(map(base64.b64decode, check["images"][:2])), (jpeg(), jpeg("black")))
-        self.assertEqual(agent.metrics[-1]["review"][0]["context_before"], 0)
+        self.assertEqual(self.connections, [engine])
+        self.assertEqual(screen.observe.await_count, 3)
+        self.assertIn("reported: Ready", self.memory.history(1))
         first, second, third = engine.updates
         self.assertEqual(len(actions), 1)
         self.assertEqual(actions[0].display_id, 73)
@@ -200,10 +201,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Past views available", second["prompt"])
         self.assertNotIn("Displays ", second["prompt"])
         self.assertEqual(third["prompt"], "Commands only.")
-        self.assertIn("Displays 1=320x200 2=320x200\n", check["prompt"])
-        self.assertIn("note Compare colors", check["prefix"])
-        self.assertIn("click 2 10 10", check["prefix"])
-        for update in (first, second, third, check):
+        for update in engine.updates:
             text = (update["system"] or "") + update["prefix"] + update["prompt"]
             self.assertNotIn("Desktop state", text)
             for hidden in ("Private detail", "keyboard_target", "target_visibility", "frontmost_app",
@@ -217,29 +215,6 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(agent.metrics[1]["usage"]["output_tokens"], 1)
         self.assertEqual([m["context_tokens"] for m in agent.metrics], [23, 43, 66])
         self.assertNotIn("Inspect the mark", json.dumps(agent.metrics))
-
-    async def test_plan_and_rejected_review_each_get_a_fresh_stream(self):
-        plan = FakeEngine(["Check the marker."])
-        actions = FakeEngine(["done First", "done Second"])
-        reject = FakeEngine(["Needs more evidence."])
-        approve = FakeEngine(["The marker is visible.\nOK"])
-        self.script = iter([plan, actions, reject, approve])
-        screen = Screen()
-        screen.dry_run = False
-        screen.push(1, jpeg())
-        agent = Agent(screen, self.model, self.memory, plan=True, log=lambda _: None)
-        self.assertEqual(await agent.run(), "Second")
-        self.assertEqual([e.updates[0]["system"] for e in self.connections],
-                         [PLAN, SYSTEM, REVIEW, REVIEW])
-        self.assertEqual(plan.updates[0]["images"], [])
-        self.assertIn("Check the marker.", actions.updates[0]["prompt"])
-        self.assertNotIn("Check the marker.", reject.updates[0]["prompt"])
-        self.assertIsNone(actions.updates[1]["system"])
-        self.assertIn("Needs more evidence.", actions.updates[1]["prompt"])
-        self.assertNotIn("Needs more evidence.", approve.updates[0]["prompt"])
-        for engine in (actions, reject, approve):
-            self.assertTrue(engine.updates[0]["images"][0])
-            await asyncio.wait_for(engine.closed.wait(), 1)
 
     async def test_lock_drains_response_and_appends_fresh_images_to_the_same_request(self):
         engine = FakeEngine([])
@@ -441,20 +416,23 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Progress through the second goal", update["prefix"])
         self.assertIn("previous request: Read the label", update["prefix"])
 
-    async def test_single_slot_review_releases_the_window_and_keeps_history(self):
+    async def test_single_slot_follow_up_plan_releases_the_window_and_keeps_history(self):
         old, new = FakeEngine(["done Ready"]), FakeEngine(["press c"])
         old.slots = new.slots = 1
         self.script = iter([old, new])
         await self.ask([jpeg()], [1])
 
-        async def verify(*args, **kwargs):
-            await asyncio.wait_for(old.closed.wait(), 1)
-            return "Confirmed.\nOK"
-
-        with patch.object(self.model, "complete", verify):
-            await self.session.complete(REVIEW, "Check", metrics=[])
         self.memory.record("reported", "Ready")
         await self.session.instruct("Continue")
+
+        async def plan(system, prompt, *, metrics):
+            await asyncio.wait_for(old.closed.wait(), 1)
+            self.assertEqual(system, PLAN)
+            self.assertIn("Goal: Continue", prompt)
+            return "Use the current window."
+
+        with patch.object(self.model, "complete", plan):
+            await self.session.plan(PLAN, self.memory.context(), metrics=[])
         await self.ask([jpeg()], [1])
         update, = new.updates
         self.assertEqual(update["system"], "rules")
@@ -481,23 +459,18 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         engine = FakeEngine(["hold space 5000"])
         engine.limit = 50
         self.model.watermark = .99
+        summary = FakeEngine(["Queued a spacebar hold."])
         fresh = FakeEngine(["done ok"])
-        self.script = iter([engine, fresh])
+        self.script = iter([engine, summary, fresh])
         screen = Screen()
         screen.push(1, jpeg())
         screen.dry_run = False
-
-        async def review(system, prompt, *args, **kwargs):
-            if system != REVIEW:
-                self.assertIn("hold space 5000", prompt)
-                return "Queued a spacebar hold."
-            return "Confirmed.\nOK"
-
         screen.dispatch = AsyncMock(return_value=None)
-        with patch.object(self.model, "complete", review):
-            agent = Agent(screen, self.model, self.memory, log=lambda _: None)
-            self.assertEqual(await agent.run(), "ok")
+        agent = Agent(screen, self.model, self.memory, log=lambda _: None)
+        self.assertEqual(await agent.run(), "ok")
         screen.dispatch.assert_awaited_once()
+        self.assertEqual(summary.updates[0]["system"], SUMMARY)
+        self.assertIn("hold space 5000", summary.updates[0]["prompt"])
         self.assertIn("Queued a spacebar hold.", fresh.updates[0]["prefix"])
         self.assertEqual(fresh.updates[0]["prompt"], "Displays 1=320x200\nCommands only.")
         self.assertEqual(self.memory.history(10).count("hold space 5000"), 1)

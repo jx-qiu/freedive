@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, patch
 
 from agent.actions import parse
 from agent.desktop import Desktop
-from agent.loop import Agent
+from agent.loop import Agent, Assistance
 from agent.memory import Memory
 from agent.vision import action_views
 from tests.test_loop import Model, jpeg
@@ -161,6 +161,38 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(c["capture"]["pending"], 1)
                 self.assertIn("input_failed type keyHeld", model.requests[2][1])
                 self.assertNotIn("private", json.dumps(agent.metrics))
+
+    async def test_done_preserves_submitted_input_and_allows_takeover(self):
+        for takeover in (False, True):
+            async with connected() as (screen, pipe, _):
+                emitted = asyncio.Event()
+                model = Model(["press a\npress b"], ["done Typed\n", emitted.set])
+                with closing(Memory(":memory:", "task", "Type ab")) as memory:
+                    agent = Agent(screen, model, memory, max_turns=2, log=lambda _: None)
+                    task = asyncio.create_task(agent.run())
+                    await pipe.receive("observe")
+                    pipe.snapshot()
+                    await pipe.receive("input")
+                    await pipe.receive("input")
+                    await pipe.receive("observe")
+                    pipe.snapshot(pending=2)
+                    await asyncio.wait_for(emitted.wait(), 1)
+                    pipe.result(1)
+                    await asyncio.wait_for(screen._pending[1].receipt, 1)
+                    self.assertTrue(pipe.sent.empty())
+                    self.assertNotIn("reported:", memory.history(5))
+                    if takeover:
+                        pipe.event("paused", reason="Physical input detected.")
+                        self.assertEqual(await asyncio.wait_for(task, 1), Assistance("Physical input detected."))
+                        self.assertNotIn("reported:", memory.history(5))
+                        self.assertEqual(agent.metrics[-1]["status"], "interrupted")
+                    else:
+                        pipe.result(2)
+                        self.assertEqual(await asyncio.wait_for(task, 1), "Typed")
+                        self.assertIn("reported: Typed", memory.history(5))
+                        await pipe.receive("cancel")
+                    self.assertEqual(len(model.requests), 2)
+                    self.assertTrue(pipe.sent.empty())
 
     async def test_missing_receipt_is_unconfirmed_on_disconnect(self):
         async with connected() as (screen, pipe, _):

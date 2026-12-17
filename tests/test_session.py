@@ -13,7 +13,6 @@ from unittest.mock import AsyncMock, Mock, patch
 from websockets.asyncio.server import serve
 
 from agent import __main__ as cli
-from agent.loop import PLAN, REVIEW
 from agent.memory import Memory
 from agent.vision import Screen
 from tests.test_loop import Model, jpeg
@@ -76,9 +75,6 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         return self.desktops[-1]
 
     async def stream(self, system, prompt, images=(), **kwargs):
-        if system in (PLAN, REVIEW):
-            yield "The result is visible.\nOK" if system == REVIEW else "Inspect the window."
-            return
         self.assertEqual(len(images), 1)
         self.latest_image = images[0]
         tokens = asyncio.Queue()
@@ -303,7 +299,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await asyncio.wait_for(read, 1), "Read the title")
         self.assertEqual(await cli.read_line(self.reader), "/stop")
 
-    async def test_assistance_pauses_until_resume_then_reports_verified_success(self):
+    async def test_assistance_pauses_until_resume_then_reports_the_model_result(self):
         self.args.task = "Check the document"
         await self.start()
         _, tokens, _ = await self.request()
@@ -430,30 +426,26 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([json.loads(p.read_text())["previous"] for p in paths],
                          [None, paths[0].name, paths[1].name, paths[2].name])
 
-    async def test_steering_and_follow_up_keep_one_action_stream_across_review(self):
+    async def test_steering_and_follow_up_keep_one_action_stream_after_done_on_one_slot(self):
         self.args.task = "Check the title"
         self.args.task_id = None
         self.args.turns = 1
-        actions, reviews = [], []
+        connections, actions = [], []
         release = asyncio.Event()
         first_input = asyncio.Event()
 
         async def handler(ws):
-            await ws.send(json.dumps(dict(type="ready", version=1, limit=10000, slots=2)))
+            connections.append(ws)
+            await ws.send(json.dumps(dict(type="ready", version=1, limit=10000, slots=1)))
             async for packet in ws:
-                request = json.loads(packet)
-                if request["system"] == REVIEW:
-                    reviews.append((ws, request))
-                    text = "The evidence is visible.\nOK"
+                actions.append(json.loads(packet))
+                if len(actions) == 1:
+                    await ws.send(json.dumps(dict(type="delta", text="press a\npress ")))
+                    first_input.set()
+                    await release.wait()
+                    text = "b"
                 else:
-                    actions.append((ws, request))
-                    if len(actions) == 1:
-                        await ws.send(json.dumps(dict(type="delta", text="press a\npress ")))
-                        first_input.set()
-                        await release.wait()
-                        text = "b"
-                    else:
-                        text = "done Verified"
+                    text = "done Verified"
                 await ws.send(json.dumps(dict(type="delta", text=text)))
                 await ws.send(json.dumps(dict(type="end", input_tokens=10, output_tokens=3,
                                               context_tokens=13 * len(actions), render_ms=0)))
@@ -474,6 +466,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
                 while (await self.logs.get()) != "Finished · Verified":
                     pass
                 self.assertFalse(screen.closed.is_set())
+                self.assertEqual(len(actions), index + 2)
                 if index == 0:
                     self.enter("/resume")  # Finished work cannot resume without a prompt.
                     self.enter("Check the date instead")  # Repeating the same goal still sends it.
@@ -482,17 +475,13 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(self.desktops, [screen])
         self.assertEqual(screen.actions, ["press a"])
-        self.assertEqual(len(actions), 3)
-        self.assertEqual(len({ws for ws, _ in actions}), 1)
-        self.assertEqual(len({ws for ws, _ in reviews}), 2)
-        for _, request in actions[1:]:
+        self.assertEqual(len(connections), 1)
+        for request in actions[1:]:
             self.assertIsNone(request["system"])
             self.assertEqual(request["prefix"].count("Goal: Check the date instead"), 1)
             self.assertEqual(base64.b64decode(request["images"][0]), jpeg("blue"))
-        self.assertIn("interrupted:", actions[1][1]["prefix"])
-        self.assertNotIn("interrupted:", actions[2][1]["prefix"])
-        for _, request in reviews:
-            self.assertIn("Goal: Check the date instead", request["prefix"])
+        self.assertIn("interrupted:", actions[1]["prefix"])
+        self.assertNotIn("interrupted:", actions[2]["prefix"])
         metrics = [json.loads(row) for row in (self.state / "metrics.jsonl").read_text().splitlines()]
         self.assertEqual([row["turn"] for row in metrics], [1, 2, 3])
         folder, = (self.state / "runs").iterdir()
@@ -500,8 +489,8 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual({row["task"] for row in metrics}, {folder.name})
         files = sorted(folder.glob("*.json"))
         records = [json.loads(file.read_text()) for file in files]
-        self.assertEqual([row["kind"] for row in records], ["action", "action", "review", "action", "review"])
-        self.assertEqual([row["previous"] for row in records], [None, files[0].name, None, files[1].name, None])
+        self.assertEqual([row["kind"] for row in records], ["action"] * 3)
+        self.assertEqual([row["previous"] for row in records], [None, files[0].name, files[1].name])
 
     async def test_failed_turn_diagnostics_are_persisted_without_response_content(self):
         self.enterContext(patch.object(cli, "ROOT", self.state))

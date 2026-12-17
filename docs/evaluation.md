@@ -21,9 +21,9 @@ Replace the case list to run a subset. The runner leaves its new window open. It
 
 Each case starts on a fresh page with Safari already selected, independent in-memory task history and a default 120-second deadline. Navigation to the test page is setup. The runner checks results using a fresh report from the page after the agent stops.
 
-- `review` means the agent reported success and its model review accepted the result.
+- `reported` means the agent returned `done RESULT`.
 - `external` means the page state matches the grading rule. A missing report is ungraded.
-- `false_positive` means the agent accepted an incorrect result.
+- `false_positive` means the agent reported an incorrect result.
 - The command exits successfully only if every requested case passes both checks.
 
 ## Tasks and evidence
@@ -46,7 +46,7 @@ Each case starts on a fresh page with Safari already selected, independent in-me
 
 ## Measurements
 
-These results describe the revisions listed below. Since those runs, the agent has dropped the text-focused recovery advice, generalized window sampling after input and changed how it selects an earlier view for review. The current policy is described in the [agent design](../README.md#agent-design).
+These results describe the revisions listed below. Those versions used a separate model review. Today the agent decides when to finish. The current policy is described in the [agent design](../README.md#agent-design).
 
 On an Apple silicon Mac with Safari and the forwarded DeepSeek-V4.1-Flash-1214 endpoint, the starting Python agent from `6c5cfd8` passed 3 of the first 8 state checks in a diagnostic run capped at 10 turns each. It passed filter, sort and create. The model accepted an unsuccessful reorder. The baseline used a development native client and an earlier version of the harness. Later runs used stricter grading and a higher turn limit, so the difference is descriptive.
 

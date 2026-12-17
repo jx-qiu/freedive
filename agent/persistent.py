@@ -55,13 +55,13 @@ class SessionModel:
     def window(self):
         return InferenceWindow(self)
 
-    async def complete(self, system, prompt, images=(), *, prefix="", metrics):
-        """Use a fresh stream for each plan, summary or independent review."""
+    async def complete(self, system, prompt, *, metrics):
+        """Use a fresh text stream for each plan or summary."""
         async with aclosing(self.window()) as window:
             start = monotonic()
-            record = dict(images=len(images), jpeg_bytes=sum(map(len, images)))
+            record = {}
             try:
-                stream = window.stream(system, prompt, images, prefix=prefix)
+                stream = window.stream(system, prompt, (), prefix="")
                 result = "".join([part async for part in stream])
                 record["status"] = "ok"
                 return result.strip()
@@ -259,14 +259,14 @@ class ActionSession:
         self.cursor = self.memory.cursor()
         return self.window.stream(system, prompt, images, prefix=prefix, identities=identities)
 
-    async def complete(self, *args, **kwargs):
-        """Reserve a separate slot for a plan or review when possible."""
+    async def plan(self, system, prompt, *, metrics):
+        """Reserve a separate slot for the optional plan when possible."""
         if self.window.used:
             if self.window.slots < 2:
                 await self.window.aclose()
             elif self.window.slots == 2 and self.rollover:
                 await asyncio.shield(self.rollover)
-        return await self.model.complete(*args, **kwargs)
+        return await self.model.complete(system, prompt, metrics=metrics)
 
     async def _cancel_rollover(self):
         if self.rollover:

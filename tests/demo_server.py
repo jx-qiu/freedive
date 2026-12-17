@@ -11,7 +11,7 @@ from websockets.asyncio.server import serve
 
 from PIL import Image, ImageChops
 
-from agent.loop import PLAN, REVIEW
+from agent.loop import PLAN
 
 
 class _Search:
@@ -23,8 +23,6 @@ class _Search:
         prompt = request["prefix"] + request["prompt"]
         if request["system"] == PLAN:
             return ["Search the directory, then check the filtered results."]
-        if request["system"] == REVIEW:
-            return ["The directory results changed after submission.", "OK"]
         if not request["images"]:
             return ["Query saved. Check the heading after submitting."]
 

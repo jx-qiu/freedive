@@ -8,10 +8,10 @@ from unittest.mock import AsyncMock, patch
 
 from PIL import Image
 
-from agent.loop import Agent, Assistance, PLAN, REVIEW, SUMMARY, SYSTEM
+from agent.loop import Agent, Assistance, PLAN, SUMMARY, SYSTEM
 from agent.memory import Memory
 from agent.persistent import SessionModel
-from agent.vision import Frame, Screen
+from agent.vision import Screen
 
 
 def jpeg(color="white", patch=None):
@@ -42,21 +42,13 @@ class Model(SessionModel):
     async def aclose(self):
         self.used = 0
 
-    def __init__(self, *turns, plan="", reviews=()):
+    def __init__(self, *turns):
         self.turns = iter(turns)
-        self.plan = plan
-        self.reviews = iter(reviews)
-        self.checks = []
         self.requests = []
         self.closed = 0
 
     async def stream(self, system, prompt, images=(), *, prefix, identities=()):
-        prompt = prefix + prompt
-        if system in (PLAN, REVIEW):
-            self.checks.append((system, prompt, images))
-            yield self.plan if system == PLAN else next(self.reviews, "The result is visible.\nOK")
-            return
-        self.requests.append((system, prompt, images))
+        self.requests.append((system, prefix + prompt, images))
         chunks = next(self.turns, None)
         if chunks is None:
             raise AssertionError("Unexpected model call")
@@ -112,7 +104,7 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(turn["rejections"], [{"line": 1, "reason": "syntax"}])
         self.assertEqual(empty["status"], "ok")
         self.assertNotIn("rejections", empty)
-        for system, prompt, _ in model.requests + model.checks:
+        for system, prompt, _ in model.requests:
             self.assertNotIn("seen", system + prompt)
         self.assertNotIn("private observation", str(agent.metrics))
         self.assertNotIn("private observation", self.memory.history(10))
@@ -136,19 +128,18 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await agent.run(), Assistance("Sign in to continue"))
         self.assertEqual(agent.metrics[0]["status"], "paused")
         self.assertNotIn("error", agent.metrics[0])
-        self.assertFalse(model.checks)
         self.assertIn("blocked: Sign in to continue", self.memory.history(1))
         self.screen.dispatch.assert_not_awaited()
         self.assertEqual(len(model.requests), 1)
 
-    async def test_search_batch_uses_generic_instructions_and_checks_the_result(self):
+    async def test_search_batch_uses_generic_instructions(self):
         self.memory.instruct("Find Maya in the directory.")
         model = Model(["press cmd+a\nty", "pe Maya\npress enter"], ["done Maya Reed"])
         self.assertEqual(await self.agent(model).run(), "Maya Reed")
         self.assertEqual([call.args[0].line for call in self.screen.dispatch.await_args_list],
                          ["press cmd+a", "type Maya", "press enter"])
         system, prompt, _ = model.requests[0]
-        instructions = " ".join(" ".join((system, prompt, PLAN, REVIEW, SUMMARY)).lower().split())
+        instructions = " ".join(" ".join((system, prompt, PLAN, SUMMARY)).lower().split())
         for hint in ("nano", "pico", "terminal", "compile", "python", "hello world", "exactly one",
                      "browser", "safari", "google", "search ", "follow n", "page.links",
                      "write and run code", "interactive programs", "initial app to select",
@@ -181,14 +172,12 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(f"type {text}\n", model.requests[1][1])
 
     async def test_changing_goal_only_changes_the_supplied_data(self):
-        # Hold observations and model replies fixed. Compare the actual planning,
-        # action and review requests, including image selection.
+        # Hold observations and model replies fixed across planning and action requests.
         self.screen.push(1, jpeg("blue"), display_id=27)
 
         async def requests(goal):
-            model = Model(["done Verified"])
+            model = Model([], ["done Verified"])
             with (closing(Memory(":memory:", "test", goal)) as memory,
-                  patch.object(Frame, "age_ms", 0),
                   patch.object(model, "stream", wraps=model.stream) as stream):
                 await Agent(self.screen, model, memory, plan=True, log=lambda _: None).run()
             result = []
@@ -208,7 +197,7 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
     async def test_passive_turns_while_pending_do_not_add_input_or_history(self):
         frames = tuple(self.screen.frames.values())
         self.screen.observe = AsyncMock(side_effect=[
-            (frames, {"pending": n}) for n in (0, 2, 1, 0, 0)
+            (frames, {"pending": n}) for n in (0, 2, 1, 0)
         ])
         model = Model(["click 1 40 20\npress a"], ["."], [], ["done Done"])
         agent = self.agent(model, turns=4)
@@ -254,40 +243,37 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.memory.history(10).count("click 1 40 20"), 2)
         self.assertEqual(self.screen.dispatch.await_count, 2)
 
-    async def test_plan_is_advisory_and_review_uses_real_evidence(self):
+    async def test_plan_is_advisory_and_only_guides_the_first_action_turn(self):
         self.memory.instruct("Select a report and check its title.")
-        proposal = 'click 1 90 100'
-        model = Model(["done Selected"], ["click 1 40 20"], ["done Report Q2"],
-                      plan=proposal, reviews=["The title is missing.", "The title reads Report Q2.\nOK"])
+        proposal = "click 1 90 100"
+        model = Model([proposal], ["click 1 40 20"], ["done Report Q2"])
         agent = Agent(self.screen, model, self.memory, plan=True, log=lambda _: None)
         self.assertEqual(await agent.run(), "Report Q2")
         self.screen.dispatch.assert_awaited_once()
         self.assertEqual(self.screen.dispatch.await_args.args[0].line, "click 1 40 20")
-        self.assertIn(proposal, model.requests[0][1])
-        self.assertNotIn(proposal, model.requests[1][1])
-        self.assertIn("The title is missing.", model.requests[1][1])
-        self.assertNotIn("The title is missing.", model.requests[2][1])
-        self.assertNotIn("The title is missing.", model.checks[-1][1])
-        self.assertNotIn("The title is missing.", self.memory.context())
-        self.assertEqual([s for s, *_ in model.checks], [PLAN, REVIEW, REVIEW])
-        self.assertIn(f"Goal: {self.memory.goal}", model.checks[0][1])
-        self.assertIn("previous request: Review the list.", model.checks[0][1])
-        self.assertEqual(model.checks[0][2], ())
-        for _, prompt, images in model.checks[1:]:
-            self.assertNotIn(proposal, prompt)
-            self.assertEqual(len(images), 1)
-        self.assertIn("click 1 40 20", model.checks[-1][1])
-        self.assertNotIn("reported: Selected", self.memory.history(10))
+        self.assertEqual([system for system, _, _ in model.requests], [PLAN, SYSTEM, SYSTEM])
+        plan, first, second = model.requests
+        self.assertIn(f"Goal: {self.memory.goal}", plan[1])
+        self.assertIn("previous request: Review the list.", plan[1])
+        self.assertEqual(plan[2], ())
+        self.assertIn(proposal, first[1])
+        self.assertNotIn(proposal, second[1])
+        self.assertIn("click 1 40 20", second[1])
         self.assertIn("reported: Report Q2", self.memory.history(10))
 
-    async def test_review_requires_evidence_and_an_explicit_final_approval(self):
-        model = Model(["done First"], ["done Second"], ["done Third"],
-                      reviews=["OK", "Title OK\nMissing confirmation.", "The confirmation is visible.\nOK"])
-        self.assertEqual(await self.agent(model).run(), "Third")
-        self.assertIn("Missing evidence for completion.", model.requests[1][1])
-        self.assertIn("Missing confirmation.", model.requests[2][1])
-        self.assertNotIn("Title OK", model.requests[2][1])
-        self.assertEqual(self.memory.history(10).count("reported:"), 1)
+    async def test_done_reports_directly_without_another_observation_or_request(self):
+        self.screen.observe = AsyncMock(wraps=self.screen.observe)
+        model = Model(["done Report ", "Q2\n", lambda: self.screen.push(1, jpeg("blue"), display_id=47)])
+        self.assertEqual(await self.agent(model, turns=1).run(), "Report Q2")
+        self.screen.observe.assert_awaited_once()
+        self.assertEqual([system for system, _, _ in model.requests], [SYSTEM])
+        self.assertEqual(self.memory.history(10).splitlines(), ["[1] reported: Report Q2"])
+
+    async def test_done_requires_a_successful_end_of_stream(self):
+        model = Model(["done First\n", ConnectionError("cut off")])
+        with self.assertRaisesRegex(ConnectionError, "cut off"):
+            await self.agent(model).run()
+        self.assertEqual(self.memory.history(10), "")
 
     async def test_screen_change_mid_batch_keeps_remaining_actions(self):
         model = Model(["type Maya\n", lambda: self.screen.push(2, jpeg("black")),
@@ -339,7 +325,7 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         agent = Agent(self.screen, model, self.memory, first_turn=1000, log=lambda _: None)
         self.assertEqual(await agent.run(), "verified")
         self.assertEqual([m["turn"] for m in agent.metrics], [1000, 1001])
-        for _, prompt, _ in model.requests + model.checks:
+        for _, prompt, _ in model.requests:
             self.assertNotIn("Turn ", prompt)
             self.assertNotIn("10000", prompt)
         with self.assertRaisesRegex(RuntimeError, r"Turn limit \(10000\)"):
@@ -356,7 +342,7 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         model = Model(["press a\nho", "ld shift 100\npress b\n", check_dispatch], ["done Checked"])
         agent = self.agent(model)
         self.assertEqual(await asyncio.wait_for(agent.run(), 1), "Checked")
-        self.assertIn("\n".join(commands), model.checks[-1][1])
+        self.assertIn("\n".join(commands), model.requests[-1][1])
         self.assertEqual(agent.metrics[0]["actions"][1]["verb"], "hold")
 
     async def test_wait_cannot_delay_or_dispatch_a_following_action(self):
@@ -470,7 +456,7 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
                          ["click 1 10 20", "click 1 30 40"])
         self.assertEqual(model.closed, 1)
 
-    async def test_each_action_uses_its_own_display_and_review_refreshes_all_of_them(self):
+    async def test_each_action_uses_its_own_display_and_next_turn_refreshes_all_of_them(self):
         self.screen.push(7, jpeg("blue"), display_id=42)
         self.screen.push(2, jpeg("green"), display_id=17)
 
@@ -478,7 +464,7 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
             self.screen.push(3, jpeg("red"), display_id=17)
             self.screen.push(2, jpeg("black"))
 
-        model = Model(["click 3 10 20\nmove 1 30 40\nclick 2 50 60"], ["done Saved\n", update])
+        model = Model(["click 3 10 20\nmove 1 30 40\nclick 2 50 60\n", update], ["done Saved"])
         agent = self.agent(model)
         self.assertEqual(await agent.run(), "Saved")
         self.assertEqual([(cmd.display_id, frame.display_id, frame.seq)
@@ -487,9 +473,8 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([d["display_id"] for d in agent.metrics[0]["displays"]], [0, 42, 17])
         self.assertEqual([a["display_id"] for a in agent.metrics[0]["actions"]], [17, 0, 42])
         self.assertEqual(model.requests[0][2], (jpeg(), jpeg("blue"), jpeg("green")))
-        _, prompt, images = model.checks[-1]
-        self.assertEqual(images, (jpeg("black"), jpeg("blue"), jpeg("red")))
-        self.assertIn("Displays 1=320x200 2=320x200 3=320x200", prompt)
+        self.assertIn("Displays 1=320x200 2=320x200 3=320x200", model.requests[0][1])
+        self.assertEqual(model.requests[1][2], (jpeg("black"), jpeg("blue"), jpeg("red")))
 
     async def test_drag_between_displays_keeps_one_pressed_button(self):
         self.screen.push(7, jpeg("blue"), display_id=42)
@@ -514,29 +499,15 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.screen.dispatch.await_args.args[0].line, "move 1 5 6")
         self.assertIn("skipped: command 1 (click)", model.requests[1][1])
 
-    async def test_review_retries_if_display_configuration_changed(self):
-        model = Model(["done First\n", lambda: self.screen.push(1, jpeg("blue"), display_id=47)],
-                      ["done Second"])
-        self.assertEqual(await self.agent(model).run(), "Second")
-        self.assertIn("Display configuration changed during final check", model.requests[1][1])
-        self.assertEqual([call[0] for call in model.checks], [REVIEW])
-
-    async def test_review_keeps_the_last_significantly_changed_display_through_small_edits(self):
+    async def test_past_view_survives_small_edits_and_only_appears_on_recall(self):
         self.screen.push(1, jpeg("black"), display_id=33)
+        edited = jpeg(patch=(40, 40, 45, 45))
         model = Model([lambda: self.screen.push(2, jpeg(), display_id=33)],
-                      [lambda: self.screen.push(3, jpeg(patch=(40, 40, 45, 45)), display_id=33)],
-                      ["done Read"])
-        agent = self.agent(model)
-        await agent.run()
-        self.assertTrue(all(len(request[2]) == 2 for request in model.requests))
-        _, prompt, images = model.checks[-1]
-        self.assertEqual(images, (jpeg(), jpeg(patch=(40, 40, 45, 45)), jpeg("black")))
-        self.assertIn("Image 3: earlier view of display 2. Image 2 is current.", prompt)
-        self.assertEqual(agent.metrics[-1]["review"][0]["images"], 3)
-        # A new instruction on the same desktop has independent visual history.
-        model = Model(["done Read"])
-        await self.agent(model).run()
-        self.assertEqual(len(model.checks[-1][2]), 2)
+                      [lambda: self.screen.push(3, edited, display_id=33)],
+                      ["recall 1"], ["done Read"])
+        await self.agent(model, turns=4).run()
+        self.assertEqual([len(images) for _, _, images in model.requests], [2, 2, 2, 3])
+        self.assertEqual(model.requests[-1][2], (jpeg(), edited, jpeg("black")))
 
     async def test_only_measured_positions_reach_the_model_while_relative_inputs_chain(self):
         self.screen.push(1, jpeg("blue"), display_id=21)
@@ -546,14 +517,13 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
             (frames, {"pending": 1, "cursor": (0, 21, 30)}),
             (frames, {"pending": 0, "cursor": (0, 1, 2)}),
             (frames, {"pending": 0, "cursor": (0, 4, 5)}),
-            (frames, {"pending": 0, "cursor": (21, 88, 90)}),
         ])
         model = Model(["delta 4 8"], ["delta 0 5"], ["scroll 0 40"], ["done Moved"])
         self.assertEqual(await self.agent(model, turns=4).run(), "Moved")
         self.assertEqual([(cmd.display_id, cmd.point) for (cmd, _), _ in self.screen.dispatch.await_args_list],
                          [(21, (74, 68)), (21, (74, 73)), (0, (1, 2))])
-        expected = ["cursor 2 70 60", "cursor 1 21 30", "cursor 1 1 2", "cursor 1 4 5", "cursor 2 88 90"]
-        for (_, prompt, _), position in zip(model.requests + model.checks, expected, strict=True):
+        expected = ["cursor 2 70 60", "cursor 1 21 30", "cursor 1 1 2", "cursor 1 4 5"]
+        for (_, prompt, _), position in zip(model.requests, expected, strict=True):
             self.assertEqual([line for line in prompt.splitlines() if line.startswith("cursor ")], [position])
 
     async def test_pending_keyboard_input_does_not_pin_the_pointer(self):
@@ -562,20 +532,12 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
             (frames, {"pending": 0, "cursor": (0, 10, 20)}),
             (frames, {"pending": 1, "cursor": (0, 70, 80)}),
             (frames, {"pending": 0, "cursor": (99, 20, 30)}),
-            (frames, {"pending": 0}),
         ])
         model = Model(["press tab"], ["down mouse1\nup mouse1"], ["done Clicked"])
         self.assertEqual(await self.agent(model).run(), "Clicked")
         self.assertEqual(self.screen.dispatch.await_args_list[1].args[0].point, (70, 80))
         self.assertIn("cursor 1 70 80", model.requests[1][1])
         self.assertNotIn("cursor ", model.requests[2][1])
-        self.assertNotIn("cursor ", model.checks[0][1])
-
-    async def test_changed_screen_goes_to_reviewer_without_cancelling_done(self):
-        model = Model(["done First\n", lambda: self.screen.push(2, jpeg("black"))])
-        self.assertEqual(await self.agent(model).run(), "First")
-        self.assertEqual(model.checks[-1][2], (jpeg("black"),))
-        self.assertEqual(len(model.requests), 1)
 
     async def test_inspection_supplements_full_screen_for_one_turn(self):
         model = Model(["inspect 1 10 20 80 50\npress enter\n", lambda: self.screen.push(2, jpeg("black"))],
@@ -603,7 +565,6 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Image 2: past view from turn 1, read-only", model.requests[2][1])
         self.assertEqual(agent.metrics[2]["recalled_turn"], 1)
         self.assertEqual(model.requests[3][2], (jpeg("black"),))
-        self.assertEqual(model.checks[-1][2], (jpeg("black"), jpeg()))
         self.screen.dispatch.assert_not_awaited()
 
     async def test_secondary_detail_remains_actionable_alongside_read_only_recall(self):

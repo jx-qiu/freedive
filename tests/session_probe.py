@@ -57,12 +57,7 @@ async def probe(args):
             await ask("yellow", "What color does the note specify for the marker?", "purple", 1)
             if session.window.diagnostics["context_before"]:
                 raise RuntimeError("Expected fresh context after rollover")
-    checks = []
-    answer = await client.complete("Reply with a single English color.", "Name this color.", [card("green")],
-                                   metrics=checks)
-    if answer.lower().rstrip(".") != "green" or checks[0]["context_before"]:
-        raise RuntimeError("Independent visual check failed")
-    print("Native multimodal continuation, compaction and independent verification passed.")
+    print("Native multimodal continuation and compaction passed.")
 
 
 if __name__ == "__main__":

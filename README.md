@@ -51,7 +51,7 @@ Include the original expression on the same line.
 
 Actions already posted to macOS cannot be recalled. The agent shuts down capture between instructions. It never sends a partially received command after an interruption.
 
-In interactive live mode, the panel returns after capture and input have stopped. It leaves the current app in focus until you click the panel. **Finished** includes the result after the independent check passes. **Paused** explains the blocker and what the agent needs from you. The model decides when it needs help after trying viable alternatives. Click **Resume** to continue a paused or interrupted task with a fresh observation, or type a new instruction.
+In interactive live mode, the panel returns after capture and input have stopped. It leaves the current app in focus until you click the panel. **Finished** shows the result the agent supplied with `done RESULT`. **Paused** explains the blocker and what the agent needs from you. The model decides when it needs help after trying viable alternatives. Click **Resume** to continue a paused or interrupted task with a fresh observation, or type a new instruction.
 
 With noninteractive input, a result card stays up for up to eight seconds. A request for assistance exits with status 2. The terminal retains the message and session ID for continuing with `--task-id`.
 
@@ -85,7 +85,7 @@ The client connects to `/v1/skydive` over WebSocket on loopback. You can also pr
 - Omit `--execute` for preview. Omit `--task` for the live instruction panel or preview terminal prompt. A noninteractive invocation runs one instruction and needs `--task`.
 - Pass `--task-id ID` with the session ID shown in the panel or terminal to continue with its history and files. Enter a new prompt as usual. A restart preserves text memory and observes the current desktop.
 - Each instruction gets up to **10,000 turns** (`--turns`) by default, with no overall time limit. `--budget` controls the text memory estimate.
-- To cap an instruction at 15 active minutes, run `make live SKYDIVE_TIMEOUT=900` or pass `--timeout 900` to the CLI. The flag overrides `SKYDIVE_TIMEOUT`. The cap includes planning, model requests, input, compaction and completion checks. Time waiting for user input or an unlocked desktop is excluded.
+- To cap an instruction at 15 active minutes, run `make live SKYDIVE_TIMEOUT=900` or pass `--timeout 900` to the CLI. The flag overrides `SKYDIVE_TIMEOUT`. The cap includes planning, model requests, input and compaction. Time waiting for user input or an unlocked desktop is excluded.
 - Individual display and model requests still have deadlines. A timeout stops the instruction and identifies what timed out. The agent never automatically replays sent input.
 
 The model can return **up to six actions per observation**, one per line. To observe again without acting, it returns a single period (`.`) as the entire response. The model reports completion or a blocker on a separate turn with `done` or `stop`.
@@ -148,7 +148,7 @@ The model specifies coordinates in local image pixels. [Display mapping](native/
 
 The [executor](native/Client/InputExecutor.swift) posts tagged events to the system HID stream. Literal typing uses layout-aware keystrokes with Unicode fallback. The [event tap](native/Client/Takeover.swift) ignores the agent’s own tagged events and yields to physical input.
 
-If a later input depends on a visual change, the model ends the batch and checks the next observation. It can return `.` on successive turns until the screen is ready. Each turn samples the latest available frames, which can be unchanged. A period never enters the input queue, delays other commands or releases held inputs. The agent checks completion only after observing an empty queue.
+If a later input depends on a visual change, the model ends the batch and checks the next observation. It can return `.` on successive turns until the screen is ready. Each turn samples the latest available frames, which can be unchanged. A period never enters the input queue, delays other commands or releases held inputs.
 
 See the [historical Safari benchmark](docs/phase2b.md) for earlier measurements of observation latency and task completion.
 
@@ -158,13 +158,11 @@ By default the agent acts on the first observation. Pass `--plan` to request a s
 
 Passive turns (`.` or immediate EOS) add no entry to task memory. The model can explicitly save a fact with `note FACT`. SQLite records commands as `sent` on dispatch. A sent command does not prove that the app acted on it.
 
-The live model already has its own output, so incremental updates skip echoes of commands and notes. They still include retrieval results and feedback. Rebuilt context windows and completion reviews preserve the action syntax, group repeated command sequences and keep one copy of repeated errors. Explicit `history` pages include event IDs for pagination.
+The live model already has its own output, so incremental updates skip echoes of commands and notes. They still include retrieval results and feedback. Rebuilt context windows preserve the action syntax, group repeated command sequences and keep one copy of repeated errors. Explicit `history` pages include event IDs for pagination.
 
 The agent keeps up to four past images in memory. When the scene changes substantially, it saves the prior view of the display with the largest change. `recall 5` adds the saved view from turn 5 for comparison. Historical images are read-only and stay out of SQLite.
 
-In live mode, a proposed `done` triggers a fresh observation of every display and a separate check against the goal and action record. Verification can also include one earlier view of a display.
-
-The reviewer receives neither the proposed plan nor previous review feedback. It must give evidence for the requested outcomes before a final `OK`. On rejection, the next action request gets only the reviewer's closing reason, capped at 512 characters. A bare approval produces a missing-evidence notice. Each proposed completion costs one extra request. The check relies on the model's interpretation of the evidence.
+The agent decides when the task is complete. It should check the outcome before returning `done RESULT` alone. That response ends the instruction without another screenshot or model call. Any inputs already in the queue finish before control returns to you. You can still take over during that time. A reported result can be wrong.
 
 - [Session](agent/__main__.py) reads live instructions from an idle-only [nonactivating panel](native/Client/InstructionPanel.swift) over a private pipe. It keeps the launcher quiet while working. Terminal preview and noninteractive `--task` calls work independently of the panel.
 - [Desktop](agent/desktop.py) exchanges JSON messages and JPEGs with the [Swift client](native/Client/Client.swift) over private process pipes. The keyboard layout and input implementation incorporate code from [Freefall](docs/FREEFALL-LICENSE.txt).
@@ -173,15 +171,15 @@ The reviewer receives neither the proposed plan nor previous review feedback. It
 - [Memory](agent/memory.py) pins the latest user goal. Virtual files, notes and paged history remain available across windows. The default text budget is 12,000 estimated tokens at three UTF-8 bytes each, excluding instructions, turn metadata, images and output.
 - [Persistent sessions](agent/persistent.py) append observations at generation boundaries. The [gateway](gateway/skydive_gateway.py) keeps the request open inside vLLM. With two available slots, summarization can overlap actions starting at 80% of the model context. The next window receives a fresh observation and a compact text history. See [setup and measured results](docs/sessions.md).
 
-The [independent research notes](https://github.com/leezhuuuuu/skydive-research/blob/main/docs/02-architecture/model-and-inference.md) inspired the visual budgets and memory design. The gateway leaves KV cache management to vLLM. Each plan, summary and completion review uses a separate stream so its output cannot dispatch desktop input.
+The [independent research notes](https://github.com/leezhuuuuu/skydive-research/blob/main/docs/02-architecture/model-and-inference.md) inspired the visual budgets and memory design. The gateway leaves KV cache management to vLLM. Plans and summaries use separate text streams that cannot dispatch desktop input.
 
 ## Tests and local state
 
-Each live or preview process writes all its instructions to one directory under `.state/runs/<session>/`. The directory name matches the displayed session ID by default. With `--task-id`, a new process reuses the selected text memory and gets a separate trace directory. To find the latest run, use `ls -td .state/runs/*/ | head -1`. Each numbered JSON file records one request in order, including planning, actions, summaries and completion checks. The `trace` paths in `.state/metrics.jsonl` are relative to `.state/`.
+Each live or preview process writes all its instructions to one directory under `.state/runs/<session>/`. The directory name matches the displayed session ID by default. With `--task-id`, a new process reuses the selected text memory and gets a separate trace directory. To find the latest run, use `ls -td .state/runs/*/ | head -1`. Each numbered JSON file records one request in order, including planning, actions and summaries. The `trace` paths in `.state/metrics.jsonl` are relative to `.state/`.
 
 Follow `previous` to reconstruct a streaming context. Each fresh context begins with `system`. Each update contains `prefix`, numbered image labels and JPEGs in model order, then `prompt`. The JPEGs include all display views, inspection crops and recalled images. Slots in `reused_slots` receive an unchanged-image label and refer to earlier pixels. Their files share storage through hard links. The `output` field preserves the model reply, including partial text on interruption. Check the action metrics to see which inputs were dispatched.
 
-The client appends new turns to `.state/metrics.jsonl` at each pause, completion and exit. Turn numbers continue across resumes and follow-ups, including interrupted model requests. Each turn records its status, text source, recognized event counts and available token usage. Observation-only turns have status `ok` and an empty action list. The `planning`, `summaries` and `review` entries cover extra calls. The metrics file omits prompts, image bytes, raw events and exception messages.
+The client appends new turns to `.state/metrics.jsonl` at each pause, completion and exit. Turn numbers continue across resumes and follow-ups, including interrupted model requests. Each turn records its status, text source, recognized event counts and available token usage. Observation-only turns have status `ok` and an empty action list. The `planning` and `summaries` entries cover extra calls. The metrics file omits prompts, image bytes, raw events and exception messages.
 
 - `displays` records each display ID, frame number, resolution, capture timestamp and estimated age. `encode_ms` measures native resizing, JPEG encoding and thumbnail generation. `capture.snapshot_ms` measures the request through receipt of all selected images and thumbnails.
 - `prefix_bytes` measures the text history appended before images. `context_before` and `context_tokens` give the window occupancy before and after the turn. `images_sent` and `jpeg_bytes_sent` count the uploaded images.

@@ -12,7 +12,7 @@ export SKYDIVE_MODEL=DeepSeek-V4.1-Flash-1214
 make live
 ```
 
-The banner shows `persistent vLLM`. Live mode, preview, and the benchmark runners all connect to `/v1/skydive`. The client sends the optional bearer token on each connection. Planning, summarization and completion review each open a fresh context on the same gateway and close it when the call finishes.
+The banner shows `persistent vLLM`. Live mode, preview, and the benchmark runners all connect to `/v1/skydive`. The client sends the optional bearer token on each connection. Planning and summarization each open a fresh text context on the same gateway and close it when the call finishes.
 
 Use the gateway from this revision for multi-display sessions. Older gateways cap a request at three images. The serving engine needs room for one image per active display plus up to two extra images for detail and recall. Update the middleware and restart the server when it is idle if it still enforces the old cap.
 
@@ -29,7 +29,7 @@ The gateway runs in the vLLM Python API process. It uses private vLLM 0.35.0 API
 .venv/bin/python -m tests.session_probe
 ```
 
-The probe sends synthetic color cards. It checks visual continuity, reuse of an unchanged card, concurrent summarization, retention of a note added during compaction and an independent visual check in a fresh window. It lowers the watermark for this test only.
+The probe sends synthetic color cards. It checks visual continuity, reuse of an unchanged card, concurrent summarization and retention of a note added during compaction. It lowers the watermark for this test only.
 
 ## What persists
 
@@ -44,7 +44,7 @@ The native client captures each active display continuously during the instructi
 - Physical takeover, `/stop`, a model request for assistance and desktop lock all pause capture, command dispatch and the active instruction deadline in interactive sessions. The same desktop process, agent, visual history, WebSocket and vLLM request survive the pause. The reader drains any ongoing generation and discards the remaining commands. Resume waits for this boundary, checks the connection and appends an interruption notice, recent dispatch records and fresh images, even when the images are identical. Unlocking resumes work automatically only if there is no manual pause.
 - The gateway waits up to 24 hours between requests by default. Set `SKYDIVE_GATEWAY_IDLE_SECONDS` to a positive number of seconds in the vLLM server environment. Install the updated gateway and restart the server to apply the change. Idle contexts can retain GPU cache and a sequence slot. The idle timeout is separate from the active response timeout.
 - **Send** appends the new goal and fresh images to the same action stream. This works during a pause and after a completed instruction. Turn and request numbers continue throughout the process. A new goal gets a fresh allowance of turns and active time. **Resume** keeps the remaining allowance for the paused goal.
-- Completion checks and optional plans use independent streams. With two or more slots, the action stream survives both accepted and rejected reviews. With just one slot, the client releases it for the check and rebuilds the next action window from memory. Quitting releases the session.
+- A standalone `done RESULT` finishes the instruction on the action stream. The session stays open for follow-ups until you quit. On a single-slot server, requesting an optional plan for a new instruction releases the previous action window and the client rebuilds it from memory.
 - If the socket expired or the interrupted generation cannot finish cleanly, the next resume or instruction opens a fresh window using saved text memory and current images. Connection failures during ordinary execution still stop that instruction without replaying actions.
 
 The gateway uses greedy decoding with reasoning disabled. The client checks each action before sending it. A single period (`.`) as the entire response requests another observation. An immediate EOS also completes a turn with zero actions. Both leave the input queue untouched. The client appends the latest observation to the same session without waiting for a redraw. All streams use the gateway's 4,096-token output limit.

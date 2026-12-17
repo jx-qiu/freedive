@@ -281,7 +281,7 @@ async def trial(screen, model, name, args, runner=run_skydive):
             if args.trace:
                 print("Test document", screen.document, path, flush=True)
         start = monotonic()
-        status, turns, accepted, answer = await runner(screen, model, name, prompt, args)
+        status, turns, reported, answer = await runner(screen, model, name, prompt, args)
         try:
             state = await asyncio.to_thread(workspace.checkpoint) if workspace else None
             if path:
@@ -290,13 +290,13 @@ async def trial(screen, model, name, args, runner=run_skydive):
                 external = check(state) if page is None or state.get("seed") == args.seed else None
         except TimeoutError:
             external = None  # Unconfirmed state is neither success nor a false positive.
-        return result_row(name, args.seed, status, turns, monotonic() - start, accepted, external)
+        return result_row(name, args.seed, status, turns, monotonic() - start, reported, external)
 
 
-def result_row(name, seed, status, turns=0, seconds=0, review=False, external=None):
+def result_row(name, seed, status, turns=0, seconds=0, reported=False, external=None):
     return dict(case=name, level=LEVELS[name], seed=None if name in workspace.CASES else seed,
-                status=status, turns=turns, seconds=round(seconds, 2), success=review and external is True,
-                review=review, external=external, false_positive=review and external is False)
+                status=status, turns=turns, seconds=round(seconds, 2), success=reported and external is True,
+                reported=reported, external=external, false_positive=reported and external is False)
 
 
 async def run_cases(screen, model, args, *, browser_errors=(), runner=run_skydive):
@@ -322,7 +322,7 @@ async def run_cases(screen, model, args, *, browser_errors=(), runner=run_skydiv
             "fixture_error", "boundary_page_changed", "boundary_window_changed"
         }:
             break
-    totals = {k: sum(bool(r[k]) for r in results) for k in ("review", "external", "success", "false_positive")}
+    totals = {k: sum(bool(r[k]) for r in results) for k in ("reported", "external", "success", "false_positive")}
     print(json.dumps(dict(requested=len(requested), cases=len(results), skipped=len(requested)-len(results),
                           ungraded=sum(r["external"] is None for r in results), **totals)))
     return 0 if totals["success"] == len(requested) else 1

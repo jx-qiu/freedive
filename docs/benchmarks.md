@@ -69,16 +69,16 @@ For the historical comparison below, the earlier agent was `bb19f05`. The last r
 
 One JSON row per trial separates the following signals.
 
-- `review` means the agent reported completion and its own model review accepted it.
+- `reported` means the agent reported completion. Skydive does this by emitting `done RESULT` alone.
 - `external` is the independent result from a fresh page report, saved artifact or exact expected answer. The model never receives the grader's state or expected answer. A null result is ungraded.
-- `success` requires both checks. `false_positive` counts accepted answers that failed an available independent check. A correct state followed by a timeout or a blocked shortcut earns only the external check.
-- `turns` counts visual decisions, including the completion turn. It excludes planning and review calls. `seconds` includes planning, actions, review and grading. The 120-second limit applies to the agent run. A lower-level operation may also time out sooner.
+- `success` requires a completion report and a passing external grade. `false_positive` counts reported completions that failed an available independent check. A correct state followed by a timeout or a blocked shortcut earns only the external check.
+- `turns` counts visual decisions, including the completion turn. It excludes planning and summarization calls. `seconds` includes the entire agent run and grading. The 120-second limit applies to the agent run. A lower-level operation may also time out sooner.
 
 The last JSON row reports requested, attempted, skipped and ungraded counts. A case setup error stops further input. The process exits successfully only when every requested case passes both checks.
 
 ## Measurements on December 16–17, 2026
 
-These historical measurements predate the switch to visual targeting without label clicks or control maps. All runs used the local agent on Apple silicon with the forwarded `DeepSeek-V4.1-Flash-1214` Responses endpoint, reasoning off, vLLM grammar, a 24-turn cap and a 120-second agent deadline. The [case results](benchmark-results.csv) contain statuses, checks, durations and decision counts. No screenshots or raw model transcripts are included. Each entry is one trial, so small differences and timings are descriptive. The headless runs shared model capacity.
+The historical CSV uses `review` for completion accepted by the former model reviewer. These measurements predate the switch to visual targeting without label clicks or control maps. All runs used the local agent on Apple silicon with the forwarded `DeepSeek-V4.1-Flash-1214` Responses endpoint, reasoning off, vLLM grammar, a 24-turn cap and a 120-second agent deadline. The [case results](benchmark-results.csv) contain statuses, checks, durations and decision counts. No screenshots or raw model transcripts are included. Each entry is one trial, so small differences and timings are descriptive. The headless runs shared model capacity.
 
 ### Native desktop
 

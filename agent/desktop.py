@@ -82,6 +82,11 @@ class Desktop(Screen):
         self.proc.stdin.write(json.dumps(dict(op=op, **fields)).encode() + b"\n")
         await self.proc.stdin.drain()
 
+    async def drain_inputs(self):
+        # Pausing the native client discards its FIFO. Let already sent inputs finish first.
+        if self._pending:
+            await asyncio.wait([item.receipt for item in self._pending.values()])
+
     async def cancel_inputs(self):
         if not self.stopped.is_set() and not self.paused.is_set():
             through = self._serial

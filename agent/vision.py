@@ -144,6 +144,9 @@ class Screen:
             raise RuntimeError(self.reason)
         self.paused.clear()
 
+    async def drain_inputs(self):
+        """Finish submitted inputs before handing control back to the user."""
+
     async def cancel_inputs(self):
         """Release held input and discard any commands still waiting to run."""
 
@@ -244,7 +247,6 @@ def action_views(frames):
 class PastView:
     turn: int
     number: int
-    display_id: int
     thumbnail: Image.Image
     jpeg: bytes
 
@@ -265,7 +267,7 @@ class Keyframes:
         for number, view in enumerate(views, 1):
             frame = view.frame
             previous = self.last.get(frame.display_id)
-            current[frame.display_id] = PastView(turn, number, frame.display_id, frame.thumbnail, view.jpeg)
+            current[frame.display_id] = PastView(turn, number, frame.thumbnail, view.jpeg)
             if previous and previous.thumbnail is not frame.thumbnail:
                 change = _difference(previous.thumbnail, frame.thumbnail)
                 if change > threshold:
@@ -274,16 +276,6 @@ class Keyframes:
         if best:
             self.frames.append(best)
         return best is not None
-
-    def evidence(self, frames):
-        """Include one prior distinct view of a display still present at review."""
-        if self.frames:
-            previous = self.frames[-1]
-            for index, frame in enumerate(frames, 1):
-                if frame.display_id == previous.display_id and _difference(
-                        previous.thumbnail, frame.thumbnail) > CHANGE_THRESHOLD:
-                    return index, previous.jpeg
-        return None
 
     def describe(self):
         if not self.frames:

@@ -181,7 +181,7 @@ class LiveBoundaryTests(IsolatedAsyncioTestCase):
             self.assertEqual(await run_cases(self.screen, None, args), 1)
         row, totals = [json.loads(call.args[0]) for call in output.call_args_list]
         self.assertEqual((row["case"], row["status"], row["external"]), ("studio-drag", "fixture_error", None))
-        self.assertEqual(totals, dict(requested=2, cases=1, skipped=1, ungraded=1, success=0, review=0,
+        self.assertEqual(totals, dict(requested=2, cases=1, skipped=1, ungraded=1, success=0, reported=0,
                                       external=0, false_positive=0))
 
     async def test_saves_only_target_the_expected_textedit_window_and_text_area(self):

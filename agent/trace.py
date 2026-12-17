@@ -7,7 +7,7 @@ import sys
 
 from gateway.skydive_gateway import image_label
 
-from .loop import PLAN, REVIEW, SUMMARY
+from .loop import PLAN, SUMMARY
 
 
 class RunTrace:
@@ -31,7 +31,7 @@ class RunTrace:
 
     def start(self, message, images, previous):
         self.number += 1
-        kind = {PLAN: "plan", REVIEW: "review", SUMMARY: "summary"}.get(message["system"], "action")
+        kind = {PLAN: "plan", SUMMARY: "summary"}.get(message["system"], "action")
         path = self.directory / f"{self.number:05}-{kind}.json"
         names = [f"{path.stem}-{i}.jpg" for i in range(1, len(images) + 1)]
         reused = [i for i, value in enumerate(message["images"], 1) if value is None]
