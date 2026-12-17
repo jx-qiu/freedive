@@ -23,8 +23,9 @@ desktop. Keys go to the focused control. Check the destination before typing.
 
 Output only commands, up to {MAX_ACTIONS} per turn, one per line. Use bare arguments.
 TEXT is the literal rest of the line. Quotes and backslashes are literal.
-Send predictable actions together. End the batch when you need a new frame.
-To observe again without acting, output a single period (.) alone.
+Send predictable actions together. End your response to get a new frame.
+To observe without acting, output a single period (.) and end your response.
+Standalone period lines are ignored and never separate actions into turns.
 Recheck the latest images each turn. Act when ready.
 Inputs run in order while you observe and decide. Observations can lag.
 Check results visually before repeating an action or claiming success.
@@ -170,8 +171,6 @@ def parse(line: str, views: Sequence[View], cursor: Cursor | None = None) -> Com
     if not line or len(line) > 4096 or not line.isprintable():
         raise ValueError("Invalid command line")
     verb, _, rest = line.partition(" ")
-    if verb == "." and not rest.strip():
-        return Command(verb, (), verb)
     if verb == "type":
         if not 1 <= len(rest) <= 2000:
             raise ValueError("Use type TEXT with 1 to 2000 printable characters")

@@ -56,17 +56,21 @@ def observation(views, desktop):
 
 
 async def lines(stream):
-    """Dispatch complete lines. Only a successful response can flush the final fragment."""
+    """Skip blank and period-only lines. Only successful EOS flushes the final fragment."""
+    def command(raw):
+        line = raw.removesuffix("\r").lstrip()
+        return "" if line.rstrip() == "." else line
+
     buf = ""
     async with aclosing(stream):
         async for delta in stream:
             *complete, buf = (buf + delta).split("\n")
             for raw in complete:
-                if line := raw.removesuffix("\r").lstrip():
+                if line := command(raw):
                     yield line
             if len(buf) > 4096:
                 raise RuntimeError("Model sent an excessively long command")
-    if line := buf.removesuffix("\r").lstrip():
+    if line := command(buf):
         yield line
 
 
@@ -327,7 +331,7 @@ class Agent:
             if self.screen.stopped.is_set():
                 raise RuntimeError(self.screen.reason)
             count += 1
-            if count > MAX_ACTIONS and line.rstrip(" ") != ".":
+            if count > MAX_ACTIONS:
                 reject("batch_limit", "Command limit reached. Observe again.")
                 break
             try:
@@ -370,14 +374,9 @@ class Agent:
                     if cmd.point:
                         self.queued_cursor = Cursor(frame.display_id, frame.size, cmd.destination or cmd.point)
                     self.memory.record("dry-run" if self.screen.dry_run else "sent", cmd.line)
-                elif verb in {".", "done"}:
+                elif verb in {"done", "stop"}:
                     terminal = cmd
                     break
-                elif verb == "stop":
-                    if count != 1:
-                        reject("stop_mixed", "Use stop alone on its own turn")
-                        break
-                    return Assistance(args[0]), count
                 elif verb == "inspect":
                     self.log(f"  → inspect {args[2] - args[0]}×{args[3] - args[1]}")
                     self.crop = (frame, args)
@@ -405,15 +404,10 @@ class Agent:
         async for _ in commands:
             trailing = True
         if terminal:
-            if terminal.verb == ".":
-                if trailing:
-                    reject("observe_mixed", "End the turn after .")
-                else:
-                    count -= 1  # A final period adds no action, even after a full batch.
-            elif count == 1 and not trailing:
-                return terminal.args[0], count
-            else:
-                reject("done_mixed", "Use done alone on its own turn")
+            if count == 1 and not trailing:
+                message = terminal.args[0]
+                return (Assistance(message) if terminal.verb == "stop" else message), count
+            reject(f"{terminal.verb}_mixed", f"Use {terminal.verb} alone on its own turn")
         if count and len(metric.get("rejections", ())) == count:
             metric["status"] = "rejected"
         return None, count

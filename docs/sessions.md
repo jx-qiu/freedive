@@ -49,7 +49,7 @@ The native client captures each active display continuously during the instructi
 
 The gateway uses the [DeepSeek-V4.1-Flash-1214 sampling recommendations](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214#minimal-inference) of `temperature=1.0` and `top_p=1.0` for actions, plans and summaries. Reasoning stays disabled. All streams use a 4,096-token output limit. Sampling is configured in the server middleware, so restart the gateway after updating it.
 
-The client checks each action before sending it. A single period (`.`) as the entire response requests another observation. An immediate EOS also completes a turn with zero actions. Both leave the input queue untouched. The client appends the latest observation to the same session without waiting for a redraw.
+The client checks and sends complete action lines as they arrive. It ignores blank lines and standalone periods (`.`) anywhere in the stream. Only successful EOS ends the turn and flushes the final fragment. If no commands remain, the input queue stays untouched. The client appends the latest observation to the same session without waiting for a redraw.
 
 In `.state/metrics.jsonl`, look for `backend=session`, `context_before`, `context_tokens`, `context_limit`, `images_sent`, `jpeg_bytes_sent` and `render_ms`. Session input usage counts the incremental update. A reset to zero in `context_before` marks a new window.
 

@@ -123,7 +123,7 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.screen.dispatch.await_args.args[0].line, "press a")
 
     async def test_model_can_still_request_user_only_input(self):
-        model = Model(["stop Sign in to continue\n", "click 1 10 20\n"])
+        model = Model([".\nstop Sign in to continue\n", ".\n."])
         agent = self.agent(model)
         self.assertEqual(await agent.run(), Assistance("Sign in to continue"))
         self.assertEqual(agent.metrics[0]["status"], "paused")
@@ -269,10 +269,11 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([system for system, _, _ in model.requests], [SYSTEM])
         self.assertEqual(self.memory.history(10).splitlines(), ["[1] reported: Report Q2"])
 
-    async def test_done_requires_a_successful_end_of_stream(self):
-        model = Model(["done First\n", ConnectionError("cut off")])
-        with self.assertRaisesRegex(ConnectionError, "cut off"):
-            await self.agent(model).run()
+    async def test_terminal_commands_require_a_successful_end_of_stream(self):
+        for verb in ("done", "stop"):
+            model = Model([f"{verb} First\n.\n", ConnectionError("cut off")])
+            with self.subTest(verb=verb), self.assertRaisesRegex(ConnectionError, "cut off"):
+                await self.agent(model).run()
         self.assertEqual(self.memory.history(10), "")
 
     async def test_screen_change_mid_batch_keeps_remaining_actions(self):
@@ -294,7 +295,7 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn(error, model.requests[1][1])
 
     async def test_unconstrained_stream_respects_batch_limit_and_stop_boundary(self):
-        model = Model(["note ok\n" * 6 + "click 1 10 20"], ["note checking\nstop premature"],
+        model = Model([".\nnote ok\n" * 6 + ".\nclick 1 10 20"], ["note checking\n.\nstop premature"],
                       ["done finished"])
         agent = self.agent(model)
         self.assertEqual(await agent.run(), "finished")
@@ -373,15 +374,20 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(agent.metrics[0]["rejections"], [{"line": 1, "reason": "target"}])
         self.screen.dispatch.assert_not_awaited()
 
-    async def test_period_stops_dispatch_and_rejects_following_commands(self):
-        model = Model([".\n", "press a"], ["type .\n.\n", "press b"], ["done Checked"])
+    async def test_periods_anywhere_preserve_streaming_and_literal_text(self):
+        def check_dispatch():
+            self.assertEqual([call.args[0].line for call in self.screen.dispatch.await_args_list],
+                             ["click 1 40 20", "type ."])
+
+        model = Model([".", "\n\nclick 1 40 20\n.\n", "  .\t\r", "\ntype .\n", check_dispatch,
+                       ".\npress enter\n."], [".\ndone Checked.\n", "."])
         agent = self.agent(model)
-        self.assertEqual(await agent.run(), "Checked")
-        self.assertEqual([m["status"] for m in agent.metrics], ["rejected", "ok", "ok"])
-        for line, m in enumerate(agent.metrics[:2], 1):
-            self.assertEqual(m["rejections"], [{"line": line, "reason": "observe_mixed"}])
-        self.screen.dispatch.assert_awaited_once()
-        self.assertEqual(self.screen.dispatch.await_args.args[0].line, "type .")
+        self.assertEqual(await agent.run(), "Checked.")
+        self.assertEqual([len(m["actions"]) for m in agent.metrics], [3, 0])
+        self.assertTrue(all("rejections" not in m for m in agent.metrics))
+        self.assertEqual(self.memory.history(10).splitlines(), [
+            "[1] click 1 40 20", "[2] type .", "[3] press enter", "[4] reported: Checked.",
+        ])
 
     async def test_period_drains_the_stream_and_propagates_transport_errors(self):
         agent = self.agent(Model([".\n", ConnectionError("cut off")]))
@@ -395,7 +401,7 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
             self.screen.push(2, jpeg("red"))
             self.screen.push(3, jpeg("black"))
 
-        model = Model(["."], [" .\r", "\n"], [], [".", update], ["done Checked"])
+        model = Model(["."], [" .\r", "\n.\n."], [], [".", update], ["done Checked"])
         agent = self.agent(model, turns=5)
         self.assertEqual(await asyncio.wait_for(agent.run(), 1), "Checked")
         self.assertEqual([m["frame"] for m in agent.metrics], [1, 1, 1, 1, 3])
@@ -459,7 +465,7 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([m["frame"] for m in agent.metrics], [1, 2])
 
     async def test_done_must_be_alone(self):
-        model = Model(["done First\n", "click 1 10 20\n"], ["note Progress\ndone Second"],
+        model = Model(["done First\n.\n", "click 1 10 20\n"], ["note Progress\n.\ndone Second"],
                       ["done Third"])
         agent = self.agent(model)
         self.assertEqual(await agent.run(), "Third")
@@ -467,6 +473,14 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(agent.metrics[0]["rejections"], [{"line": 1, "reason": "done_mixed"}])
         self.screen.dispatch.assert_not_awaited()
         self.assertEqual(self.memory.history(10).count("Use done alone"), 2)
+
+    async def test_stop_with_trailing_command_rejects_the_batch(self):
+        model = Model([".\nstop Too soon\n", ".\nclick 1 10 20\n"], ["done Checked"])
+        agent = self.agent(model)
+        self.assertEqual(await agent.run(), "Checked")
+        self.assertEqual(agent.metrics[0]["rejections"], [{"line": 1, "reason": "stop_mixed"}])
+        self.assertNotIn("blocked:", self.memory.history(10))
+        self.screen.dispatch.assert_not_awaited()
 
     async def test_transport_error_after_multiple_commands_is_not_ignored(self):
         model = Model(["click 1 10 20\n", "click 1 30 40\n", ConnectionError("cut off")])

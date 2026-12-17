@@ -202,7 +202,6 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(native_line(typed), typed.line)
         self.assertEqual(native_line(parse("press cmd+a", self.views)), "press cmd+a")
         for line, args in [
-            (".", ()),
             (r"write notes a\nb", ("notes", r"a\nb")),
             ("append notes  c ", ("notes", " c ")),
             ("read notes", ("notes",)),
