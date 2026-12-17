@@ -8,7 +8,7 @@ from .actions import MAX_ACTIONS, OUTPUT_RULES, PHYSICAL, SYSTEM, Cursor, parse
 from .persistent import ActionSession, WindowFull
 from .vision import Keyframes, View, action_views
 
-DEFAULT_TURNS = 1000
+DEFAULT_TURNS = 10_000
 EMPTY_RETRIES = 2
 
 PLAN = """Plan your own execution of the user's current goal on macOS.
@@ -374,6 +374,7 @@ class Agent:
                     self.recalled = args[0], self.keyframes.get(args[0])
                     self.memory.record("recall", line)
                 elif verb == "wait":
+                    metric["requested_wait_ms"] = metric.get("requested_wait_ms", 0) + args[0]
                     await asyncio.sleep(args[0] / 1000)
                 elif verb == "note":
                     self.log("  → note")

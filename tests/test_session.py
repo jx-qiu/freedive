@@ -60,7 +60,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.desktops = []
         self.pending = asyncio.Queue()
         self.logs = asyncio.Queue()
-        self.enterContext(patch.dict(os.environ, SKYDIVE_API_KEY_ENV=""))
+        self.enterContext(patch.dict(os.environ, SKYDIVE_API_KEY_ENV="", SKYDIVE_TIMEOUT=""))
         self.args = cli.options(["--base-url", "http://127.0.0.1:1/v1", "--model", "test",
                                  "--execute", "--task-id", "job"])
         self.enterContext(patch.object(cli, "Desktop", self.desktop))
@@ -88,10 +88,15 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
     def enter(self, line):
         self.reader.feed_data((line + "\n").encode())
 
-    def test_turn_limit_and_override(self):
-        self.assertEqual(self.args.turns, 1000)
+    def test_instruction_limits_and_overrides(self):
+        self.assertEqual(self.args.turns, 10_000)
+        self.assertIsNone(self.args.timeout)
         self.assertFalse(self.args.plan)
-        args = cli.options(["--base-url", "http://localhost:8000/v1", "--model", "test", "--turns", "7", "--plan"])
+        base = ["--base-url", "http://localhost:8000/v1", "--model", "test"]
+        with patch.dict(os.environ, SKYDIVE_TIMEOUT="900"):
+            self.assertEqual(cli.options(base).timeout, 900)
+            args = cli.options([*base, "--turns", "7", "--timeout", "5.5", "--plan"])
+        self.assertEqual(args.timeout, 5.5)
         self.assertTrue(args.plan)
         self.assertEqual(args.turns, 7)
 
@@ -114,6 +119,24 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         screen.locked.set()
         await asyncio.wait_for(screen.waiting_for_unlock.wait(), 2)
         return screen
+
+    async def test_explicit_deadline_cancels_the_stream_without_replaying_input(self):
+        self.args.task = "Fill a field"
+        self.args.timeout = .3
+        await self.start()
+        _, tokens, closed = await self.request()
+        tokens.put_nowait("type draft\npress ent")
+        screen = self.desktops[0]
+        await asyncio.wait_for(screen.closed.wait(), 2)
+        self.assertTrue(closed.is_set())
+        self.assertEqual(screen.actions, ["type draft"])
+        self.enter("/quit")
+        await asyncio.wait_for(self.task, 2)
+        logs = []
+        while not self.logs.empty():
+            logs.append(self.logs.get_nowait())
+        self.assertIn("Stopped · Instruction time limit reached (0.3 active seconds)", logs)
+        self.assertEqual(len(self.desktops), 1)
 
     async def test_lock_suspends_deadline_and_resumes_from_fresh_pixels_and_receipts(self):
         self.args.task = "Check the result"

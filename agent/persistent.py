@@ -169,7 +169,10 @@ class InferenceWindow:
                         raise WindowFull()
                     else:
                         raise GatewayError("Unexpected gateway event")
-        except (TimeoutError, OSError, WebSocketException, ValueError, KeyError) as error:
+        except TimeoutError:
+            phase = "Model gateway connection" if self.ws is None else "Model response"
+            raise GatewayError(f"{phase} timed out after {monotonic() - start:.1f}s") from None
+        except (OSError, WebSocketException, ValueError, KeyError) as error:
             raise GatewayError("Persistent inference failed. Check /v1/skydive and the vLLM gateway log "
                                 f"({type(error).__name__})") from None
 

@@ -80,7 +80,9 @@ The client connects to `/v1/skydive` over WebSocket on loopback. You can also pr
 
 - Omit `--execute` for preview. Omit `--task` to wait for the first terminal prompt. A noninteractive invocation runs one instruction and needs `--task`.
 - Pass `--task-id ID` with a previously printed session ID to continue with its history and files. Enter a new prompt as usual. A restart preserves text memory and observes the current desktop.
-- Each instruction can take up to 1,000 action turns (`--turns`) or 180 active seconds (`--timeout`), whichever comes first. The timeout includes planning, compaction and completion checks and excludes time waiting for user input or an unlocked desktop. To allow more time, use the CLI with a longer timeout, for example `.venv/bin/python -m agent --execute --timeout 3600`. `--budget` controls the text memory estimate.
+- Each instruction gets up to **10,000 turns** (`--turns`) by default, with no overall time limit. `--budget` controls the text memory estimate.
+- To cap an instruction at 15 active minutes, run `make live SKYDIVE_TIMEOUT=900` or pass `--timeout 900` to the CLI. The flag overrides `SKYDIVE_TIMEOUT`. The cap includes planning, model requests, deliberate waits, compaction and completion checks. Time waiting for user input or an unlocked desktop is excluded.
+- Individual display, window and model requests still have deadlines. A timeout stops the instruction and identifies what timed out. The agent never automatically replays sent input.
 
 The model can return **one to six actions per observation**, one per line. It chooses when to end a batch for another look. For example, it can open an app, send a shortcut and type in the same response. The model reports completion or a blocker on a separate turn with `done` or `stop`.
 
@@ -173,7 +175,7 @@ The [independent research notes](https://github.com/leezhuuuuu/skydive-research/
 
 ## Tests and local state
 
-Each completed, empty or failed action turn in `.state/metrics.jsonl` records its status, text source, recognized event counts and available token usage. The `planning`, `summaries` and `review` entries cover extra calls. Diagnostics omit prompts, images, raw events and exception messages.
+Each completed, empty or failed action turn in `.state/metrics.jsonl` records its status, text source, recognized event counts and available token usage. When the model issues `wait`, `requested_wait_ms` totals the durations it requested in that turn. The `planning`, `summaries` and `review` entries cover extra calls. Diagnostics omit prompts, images, raw events and exception messages.
 
 - `capture` records display wait, window snapshot time and dropped display frames. Display capture and window capture completion use the same native session clock. `window_minus_display_ms` is positive when the window timestamp is later.
 - `prefix_bytes` measures the text history appended before images. `context_before` and `context_tokens` give the window occupancy before and after the turn. `images_sent` and `jpeg_bytes_sent` count the uploaded images.

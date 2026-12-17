@@ -38,7 +38,7 @@ Skydive had seven turn limits, one blocked shortcut and one API error during the
 
 ### Turn budget
 
-The live Skydive app allows 1,000 turns. Both benchmark runners used 24 and 120 seconds to preserve the original protocol. Only 10/35 Freefall trials and 7/35 Skydive trials reached turn 24. Of those, two and three respectively already passed the page check. The median elapsed time among the capped Freefall cases was 48.48 seconds. Raising just the turn limit would leave the time limit in effect, and extra turns could also undo correct states. A useful follow-up would run all pairs again at 48 turns and 240 seconds, reporting gains and regressions separately. The results here measure only the original budget.
+At the time of this comparison the live Skydive app allowed 1,000 turns. Both benchmark runners used 24 turns and 120 seconds to preserve the original protocol. Only 10/35 Freefall trials and 7/35 Skydive trials reached turn 24. Of those, two and three respectively already passed the page check. The median elapsed time among the capped Freefall cases was 48.48 seconds. Raising just the turn limit would leave the time limit in effect, and extra turns could also undo correct states. A useful follow-up would run all pairs again at 48 turns and 240 seconds, reporting gains and regressions separately. The results here measure only the original budget.
 
 ## Native Mac run
 

@@ -269,11 +269,14 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([args[0].line for args, _ in self.screen.dispatch.await_args_list],
                          [line for batch in batches for line in batch.splitlines()])
 
-    async def test_default_turn_budget_exceeds_twenty_and_respects_override(self):
-        model = Model(*[["wait 1"] for _ in range(20)], ["done verified"])
-        agent = Agent(self.screen, model, self.memory, log=lambda _: None)
+    async def test_default_turn_budget_and_override(self):
+        model = Model(["wait 1\nwait 2"], ["done verified"])
+        agent = Agent(self.screen, model, self.memory, first_turn=1000, log=lambda _: None)
         self.assertEqual(await agent.run(), "verified")
-        self.assertIn("Turn 21/1000.", model.requests[-1][1])
+        self.assertIn("Turn 1001/10000.", model.requests[-1][1])
+        self.assertEqual(agent.metrics[0]["requested_wait_ms"], 3)
+        with self.assertRaisesRegex(RuntimeError, r"Turn limit \(10000\)"):
+            await Agent(self.screen, Model(["wait 1"]), self.memory, first_turn=10_000, log=lambda _: None).run()
         with self.assertRaisesRegex(RuntimeError, r"Turn limit \(1\)"):
             await self.agent(Model(["wait 1"]), turns=1).run()
 

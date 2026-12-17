@@ -108,6 +108,20 @@ class Planner(Model):
 
 
 class DesktopTests(unittest.IsolatedAsyncioTestCase):
+    async def test_display_and_snapshot_timeouts_identify_the_pending_operation(self):
+        screen = Desktop(execute=False)
+        with self.assertRaisesRegex(TimeoutError, "first display frame"):
+            await screen.latest(timeout=.01)
+        screen.push(1, jpeg())
+        with self.assertRaisesRegex(TimeoutError, "next display frame"):
+            await screen.latest(timeout=.01, after_seq=1)
+        for validation, phase in ((False, "Desktop observation"), (True, "Window validation")):
+            with (self.subTest(phase=phase), patch.object(screen, "_send") as send_request,
+                  patch.object(screen.observations, "get", side_effect=TimeoutError),
+                  self.assertRaisesRegex(TimeoutError, phase)):
+                await screen._snapshot(validation=validation)
+            send_request.assert_awaited_once()
+
     async def test_lock_after_sending_a_click_restarts_on_a_new_capture(self):
         async with connected(execute=True) as (screen, ws, old):
             args = SimpleNamespace(timeout=5, turns=2, plan=False)

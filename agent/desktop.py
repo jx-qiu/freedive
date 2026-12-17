@@ -154,7 +154,11 @@ class Desktop(Screen):
             return
         self.ws = ws
         try:
-            hello = json.loads(await asyncio.wait_for(ws.recv(), 5))
+            try:
+                hello = json.loads(await asyncio.wait_for(ws.recv(), 5))
+            except TimeoutError:
+                self.stop("Mac client handshake timed out after 5s")
+                return
             data = hello["data"]
             if (hello["type"] != "session.create" or data["mode"] != self.mode or
                     data["capture"] != "screen" or data.get("target_app") or
@@ -215,7 +219,11 @@ class Desktop(Screen):
         if validation:
             options["validation"] = True
         await self._send("desktop.observe", **options)
-        state = await asyncio.wait_for(self.observations.get(), 2)
+        try:
+            state = await asyncio.wait_for(self.observations.get(), 2)
+        except TimeoutError:
+            phase = "Window validation" if validation else "Desktop observation"
+            raise TimeoutError(f"{phase} timed out after 2s waiting for the Mac client") from None
         window = None
         if data := state.get("keyboard_window"):
             self.window_seq += 1

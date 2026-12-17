@@ -247,6 +247,21 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             await self.ask([jpeg()], [1])
         self.assertTrue(engine.pending.empty())
 
+    async def test_model_deadlines_identify_the_phase_without_resending(self):
+        with (patch("agent.persistent.connect", side_effect=TimeoutError) as connect,
+              self.assertRaisesRegex(GatewayError, "Model gateway connection timed out")):
+            await self.ask([], [])
+        connect.assert_called_once()
+
+        engine = FakeEngine([])
+        engine.render = lambda *args, **kwargs: asyncio.Event().wait()
+        self.script = iter([engine])
+        await self.session.window._open()
+        self.model.timeout = .05
+        with self.assertRaisesRegex(GatewayError, "Model response timed out"):
+            await self.ask([], [])
+        self.assertEqual(self.connections, [engine])
+
     async def test_interrupt_while_waiting_for_first_action_closes_engine(self):
         engine = FakeEngine([])
         waiting = asyncio.Event()

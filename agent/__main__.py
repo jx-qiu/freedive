@@ -2,6 +2,7 @@
 import argparse
 import asyncio
 import json
+import math
 import os
 import secrets
 import sys
@@ -26,15 +27,18 @@ def options(argv=None):
     parser.add_argument("--task-id", help="continue a previous session with its saved memory")
     parser.add_argument("--turns", type=int, default=DEFAULT_TURNS,
                         help="maximum turns per instruction (default %(default)s)")
-    parser.add_argument("--timeout", type=float, default=180, help="active seconds per instruction, excluding lock time")
+    parser.add_argument("--timeout", type=float, default=os.getenv("SKYDIVE_TIMEOUT") or None,
+                        help="optional active seconds per instruction, excluding lock time (SKYDIVE_TIMEOUT)")
     parser.add_argument("--budget", type=int, default=12000, help="estimated text tokens for task memory")
     args = parser.parse_args(argv)
     if not args.base_url or not args.model:
         parser.error("provide --base-url and --model or set SKYDIVE_BASE_URL and SKYDIVE_MODEL")
     if not args.api_key_env.isidentifier():
         parser.error("--api-key-env must be an environment variable name")
-    if args.turns < 1 or not args.timeout > 0:
-        parser.error("--turns and --timeout must be positive")
+    if args.turns < 1:
+        parser.error("--turns must be positive")
+    if args.timeout is not None and not (0 < args.timeout < math.inf):
+        parser.error("--timeout must be a finite positive number of seconds")
     return args
 
 
@@ -65,9 +69,10 @@ async def operate(screen, args, model, memory, state, log):
             done, _ = await asyncio.wait((work, lock), timeout=remaining, return_when=asyncio.FIRST_COMPLETED)
             if work in done:
                 return work.result()
-            remaining -= clock() - start
-            if not done or remaining <= 0:
-                raise TimeoutError
+            if remaining is not None:
+                remaining -= clock() - start
+                if not done or remaining <= 0:
+                    raise TimeoutError(f"Instruction time limit reached ({args.timeout:g} active seconds)")
         finally:
             work.cancel()
             lock.cancel()
@@ -173,7 +178,5 @@ if __name__ == "__main__":
         asyncio.run(main(options()))
     except KeyboardInterrupt:
         sys.exit("Stopped")
-    except TimeoutError:
-        sys.exit("Timed out waiting for the desktop or the model.")
     except (ValueError, RuntimeError, OSError) as error:
         sys.exit(f"Stopped · {error}")
