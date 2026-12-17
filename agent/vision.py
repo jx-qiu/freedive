@@ -2,9 +2,14 @@
 
 import asyncio
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
+from functools import cached_property
+from hashlib import sha256
 from io import BytesIO
 from math import ceil
+from struct import pack
+from threading import Lock
 from time import monotonic
 
 from PIL import Image, ImageChops
@@ -18,6 +23,34 @@ def _jpeg(image):
     buf = BytesIO()
     image.save(buf, format="JPEG", quality=90)
     return buf.getvalue()
+
+
+@dataclass(frozen=True, init=False)
+class RGB:
+    """An immutable model-sized view. Compare by content without scanning pixels twice."""
+
+    size: tuple[int, int] = field(compare=False)
+    data: bytes = field(repr=False, compare=False)
+    digest: str
+
+    def __init__(self, image: Image.Image):
+        if image.mode != "RGB":
+            raise ValueError("Expected RGB pixels")
+        data = image.tobytes()
+        digest = sha256(pack(">II", *image.size))
+        digest.update(data)
+        object.__setattr__(self, "size", image.size)
+        object.__setattr__(self, "data", data)
+        object.__setattr__(self, "digest", digest.hexdigest())
+
+    @property
+    def image(self) -> Image.Image:
+        return Image.frombytes("RGB", self.size, self.data)
+
+    @cached_property
+    def jpeg(self) -> bytes:
+        """Produce a diagnostic preview only on request."""
+        return _jpeg(self.image)
 
 
 def _difference(a, b):
@@ -41,10 +74,27 @@ def fit(width: int, height: int, budget: int) -> tuple[int, int]:
     return max(1, round(width * lo)), max(1, round(height * lo))
 
 
+class NativePixels:
+    """Defer full-size RGB conversion until an inspection needs it."""
+
+    def __init__(self, load: Callable[[], Image.Image]):
+        self._load = load
+        self._lock = Lock()
+
+    def get(self):
+        # Heartbeats share this loader. A cancelled inspection may still
+        # be running in a worker when the next one starts.
+        with self._lock:
+            if self._load is not None:
+                self._image = self._load()
+                self._load = None  # Release the decoded video frame.
+            return self._image
+
+
 @dataclass
 class Frame:
     seq: int
-    size: tuple[int, int]  # Native input grid, independent of the JPEG dimensions.
+    size: tuple[int, int]  # Native input grid, independent of the model view.
     pixels: Image.Image | None  # Decoded video, local fixtures and masked benchmarks.
     thumbnail: Image.Image
     captured: float | None  # Native session clock shared with command results.
@@ -55,7 +105,11 @@ class Frame:
     view_size: tuple[int, int] | None = None
     detail: bytes | None = field(default=None, repr=False)
     # Keep only the normal view and the most recent inspection for this image.
-    views: dict[str, tuple[tuple[int, ...], bytes]] = field(default_factory=dict, repr=False)
+    views: dict[str, tuple[tuple[int, ...], bytes | RGB]] = field(default_factory=dict, repr=False)
+    native: NativePixels | None = field(default=None, repr=False)
+
+    def cache_rgb(self, preview: Image.Image):
+        self.views["full"] = ((0, 0, *self.size, *preview.size), RGB(preview))
 
     @classmethod
     def decode(cls, seq, jpeg, *, display_id=0, captured=None, encoding_s=0,
@@ -195,30 +249,36 @@ class View:
         self.box = box or (0, 0, *frame.size)
         self.is_detail = box is not None
         l, t, r, b = self.box
-        if frame.view_size is not None and not self.is_detail:
+        if frame.source and frame.view_size is not None and not self.is_detail:
             self.size = frame.view_size
-            self.jpeg = frame.source
+            self.image = frame.source
             return
         self.size = fit(r - l, b - t, budget)
-        if frame.pixels is None:
+        if frame.pixels is None and frame.native is None:
             if frame.detail is None:
                 raise UnavailableTarget("Inspection unavailable")
-            self.jpeg = frame.detail
+            self.image = frame.detail
             return
         if self.size == frame.size and frame.source:
-            self.jpeg = frame.source
+            self.image = frame.source
             return
         slot = "inspection" if self.is_detail else "full"
         key = (*self.box, *self.size)
         cached = frame.views.get(slot)
         if cached and cached[0] == key:
-            self.jpeg = cached[1]
+            self.image = cached[1]
             return
-        src = frame.pixels.crop(self.box) if self.is_detail else frame.pixels
+        src = frame.native.get() if frame.native else frame.pixels
+        if self.is_detail:
+            src = src.crop(self.box)
         if self.size != src.size:
             src = src.resize(self.size, Image.Resampling.LANCZOS)
-        self.jpeg = _jpeg(src)
-        frame.views[slot] = key, self.jpeg
+        self.image = _jpeg(src) if frame.source else RGB(src)
+        frame.views[slot] = key, self.image
+
+    @property
+    def jpeg(self) -> bytes:
+        return self.image.jpeg if isinstance(self.image, RGB) else self.image
 
     def point(self, x: int, y: int):
         w, h = self.size
@@ -248,7 +308,11 @@ class PastView:
     turn: int
     number: int
     thumbnail: Image.Image
-    jpeg: bytes
+    image: bytes | RGB
+
+    @property
+    def jpeg(self) -> bytes:
+        return self.image.jpeg if isinstance(self.image, RGB) else self.image
 
 
 class Keyframes:
@@ -267,7 +331,7 @@ class Keyframes:
         for number, view in enumerate(views, 1):
             frame = view.frame
             previous = self.last.get(frame.display_id)
-            current[frame.display_id] = PastView(turn, number, frame.thumbnail, view.jpeg)
+            current[frame.display_id] = PastView(turn, number, frame.thumbnail, view.image)
             if previous and previous.thumbnail is not frame.thumbnail:
                 change = _difference(previous.thumbnail, frame.thumbnail)
                 if change > threshold:

@@ -9,6 +9,7 @@ Start with the [quickstart](../README.md). The demo runs locally. `make rtc-prob
 | Try the project without a model | [Run the demo](../README.md#try-the-demo) |
 | Connect my Mac to an agent server | [WebRTC setup](webrtc.md) · [Client settings](usage.md#configuration) |
 | Set up my own server | [Add the gateway to vLLM](gateway.md#add-the-gateway-to-vllm) · [Run the agent server](webrtc.md) |
+| Tune image processing | [Direct RGB, CPU preparation and GPU encoding](vision.md) |
 | Check what gets sent and stored | [Privacy and saved data](usage.md#privacy-and-saved-data) |
 | Try a task without clicking or typing | [Preview an instruction](usage.md#preview-an-instruction) |
 | Pause, correct or continue a task | [Steer a live session](usage.md#steer-a-live-session) |

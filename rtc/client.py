@@ -27,6 +27,9 @@ def options(argv=None):
     mode.add_argument("--fixture", action="store_true", help="use two synthetic displays and simulated inputs only")
     p.add_argument("--task")
     p.add_argument("--task-id")
+    p.add_argument("--vision", choices=("pixels", "prepare", "overlap"),
+                   default=os.getenv("FREEDIVE_VISION") or None,
+                   help="select direct RGB, background CPU preprocessing, or concurrent GPU encoding")
     p.add_argument("--plan", action="store_true")
     p.add_argument("--budget", type=int, default=12000)
     p.add_argument("--turns", type=int, default=10000)
@@ -99,7 +102,7 @@ class Frontend:
         self.link.send(dict(op="start", epoch=self.epoch, displays=layout, task=self.task,
                             goal=goal, execute=self.args.execute or self.args.fixture, fixture=self.args.fixture,
                             turns=self.args.turns, timeout=self.args.timeout,
-                            plan=self.args.plan, budget=self.args.budget))
+                            plan=self.args.plan, budget=self.args.budget, vision=self.args.vision))
 
     def resume(self, text=None):
         self.paused.clear()

@@ -3,7 +3,7 @@
 import asyncio
 from contextlib import redirect_stdout
 from functools import partial
-from io import BytesIO, StringIO
+from io import StringIO
 import json
 from pathlib import Path
 import tempfile
@@ -12,7 +12,6 @@ from unittest.mock import patch
 
 from aiohttp import ClientSession
 from aiohttp.test_utils import TestServer
-from PIL import Image
 
 from agent.desktop import CLIENT, _launch
 from rtc.client import header, native, options, session
@@ -79,8 +78,8 @@ class RTCSessionTests(unittest.IsolatedAsyncioTestCase):
         before, after = await self.run_fixture(["cli", "ck 2 400 300\n."], ["done Red and blue"])
         _, prompt, images = self.model.requests[0]
         self.assertIn("Displays 1=1280x800 2=800x600", prompt)
-        for jpeg, size, channel in zip(images, ((1280, 800), (800, 600)), (0, 2), strict=True):
-            with Image.open(BytesIO(jpeg)) as image:
+        for view, size, channel in zip(images, ((1280, 800), (800, 600)), (0, 2), strict=True):
+            with view.image as image:
                 self.assertEqual(image.size, size)
                 rgb = image.getpixel((100, 100))
                 self.assertGreater(rgb[channel], 220)

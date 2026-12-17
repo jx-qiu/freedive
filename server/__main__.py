@@ -18,6 +18,7 @@ from agent.loop import Agent
 from agent.memory import Memory
 from agent.persistent import SessionModel
 from agent.trace import RunTrace
+from agent.visual import VisualPipeline
 from rtc.link import Link
 from rtc.media import decode_meta
 from .screen import RemoteScreen
@@ -74,6 +75,8 @@ class Session:
                     screen.result(msg)
                 elif msg["op"] == "paused":
                     screen.suspend(msg.get("reason"))
+                    if self.model.vision:
+                        self.model.vision.finish(None)
                 elif msg["op"] == "quit":
                     return
 
@@ -81,7 +84,13 @@ class Session:
         start = await self.link.read()
         if start["op"] != "start" or not start["goal"]:
             raise ValueError("Missing initial instruction")
-        self.screen = RemoteScreen(self.send, execute=start["execute"], fixture=start.get("fixture", False))
+        if mode := start.get("vision"):
+            if mode not in ("pixels", "prepare", "overlap"):
+                raise ValueError("Unknown visual input mode")
+            self.model.vision = VisualPipeline(self.model, mode)
+        vision = self.model.vision
+        self.screen = RemoteScreen(self.send, execute=start["execute"], fixture=start.get("fixture", False),
+                                   on_frame=vision.offer if vision else None)
         self.layout(start)
         task = start["task"]
         session = secrets.token_hex(8)
@@ -104,6 +113,8 @@ class Session:
                 for t in tasks:
                     t.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)
+                if vision:
+                    await vision.clear()
                 if self.model.trace:
                     self.model.trace.flush_metrics(self.agent.metrics)
 
@@ -166,6 +177,8 @@ def main():
     parser.add_argument("--model", default=os.getenv("SKYDIVE_MODEL") or "DeepSeek-V4.1-Flash-1214")
     parser.add_argument("--state-dir", type=Path, help="persist task memory here, otherwise keep it in RAM")
     parser.add_argument("--trace", action="store_true", help="save server-side images and requests in --state-dir")
+    parser.add_argument("--vision", choices=("pixels", "prepare", "overlap"), default="prepare",
+                        help="direct RGB, background CPU patches (default), or concurrent GPU vision encoding")
     parser.add_argument("--turn", help="client TURN URI, e.g. turn:127.0.0.1:3478?transport=tcp")
     parser.add_argument("--turn-key-file", type=Path, help="TURN REST shared secret, server only")
     args = parser.parse_args()
@@ -176,7 +189,8 @@ def main():
     if args.state_dir:
         args.state_dir.mkdir(parents=True, exist_ok=True)
     key = os.getenv(os.getenv("SKYDIVE_API_KEY_ENV") or "SKYDIVE_API_KEY")
-    app = app_for(args.token_file.read_text().strip(), lambda: SessionModel(args.base_url, args.model, key),
+    app = app_for(args.token_file.read_text().strip(),
+                  lambda: SessionModel(args.base_url, args.model, key, vision=args.vision),
                   state_dir=args.state_dir, trace=args.trace, turn=args.turn,
                   turn_key=args.turn_key_file.read_text().strip() if args.turn else None)
     web.run_app(app, host="127.0.0.1", port=args.port, access_log=None)

@@ -1,6 +1,6 @@
 """In-process vLLM 0.35.0 extension for DeepSeek action sessions.
 
-Serve on the existing loopback vLLM port with --middleware skydive_gateway.Gateway.
+Serve on the loopback vLLM port with --middleware gateway.skydive_gateway.Gateway.
 One WebSocket owns one resumable engine request, through one context window.
 """
 import asyncio
@@ -25,8 +25,10 @@ class Gateway:
     async def __call__(self, scope, receive, send):
         if scope["type"] == "lifespan":
             from starlette.routing import WebSocketRoute
+            from . import visual
 
             scope["app"].router.routes.append(WebSocketRoute("/v1/skydive", endpoint))
+            scope["app"].router.routes.append(WebSocketRoute("/v1/skydive/vision", visual.endpoint))
         await self.app(scope, receive, send)
 
 
@@ -55,20 +57,27 @@ class Engine:
         content = []
         if message["prefix"]:
             content.append({"type": "input_text", "text": message["prefix"]})
-        # Permit only inline images. Never ask the renderer to fetch a client URL.
+        # WebRTC sends opaque keys. The local benchmark client sends inline JPEGs.
         for slot, image in enumerate(message["images"], 1):
             content.append({"type": "input_text", "text": image_label(slot, image is None)})
             if image is not None:
-                content.append({"type": "input_image", "image_url": "data:image/jpeg;base64," + image})
+                part = {"type": "input_image"}
+                if "vision" not in message:
+                    part["image_url"] = "data:image/jpeg;base64," + image
+                content.append(part)
         content.append({"type": "input_text", "text": message["prompt"]})
-        request = self.request(model=model, instructions=message["system"] if first else None,
-                               input=[{"role": "user", "content": content}],
-                               reasoning={"effort": "none"}, store=False, stream=True,
-                               chat_template_kwargs={"thinking": False, "enable_thinking": False})
-        result = await self.renderer._render_resolved_response_inputs(request, None)
-        if not hasattr(result, "engine_input"):
-            raise ValueError("Cannot render multimodal input")
-        prompt = result.engine_input
+        if "vision" in message:
+            from .visual import render
+            prompt = await render(self, message, content, first)
+        else:
+            request = self.request(model=model, instructions=message["system"] if first else None,
+                                   input=[{"role": "user", "content": content}],
+                                   reasoning={"effort": "none"}, store=False, stream=True,
+                                   chat_template_kwargs={"thinking": False, "enable_thinking": False})
+            result = await self.renderer._render_resolved_response_inputs(request, None)
+            if not hasattr(result, "engine_input"):
+                raise ValueError("Cannot render multimodal input")
+            prompt = result.engine_input
         if not first:
             # vLLM discards the previous chunk's sampled EOS. Each fresh DeepSeek
             # user message renders as BOS, User, ..., Assistant, /think. Replace

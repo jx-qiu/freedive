@@ -23,7 +23,7 @@ The [Mac client](../rtc/client.py) authenticates to the [signaling service](webr
 
 [ScreenCaptureKit](../native/Client/Capture.swift) captures each active, unmirrored display at up to 30 frames per second. [VideoToolbox](../native/Client/VideoEncoder.swift) encodes H.264 in hardware. A [Python relay](../rtc/media.py) uses aiortc to send the encoded packets on one WebRTC track per display. Each frame carries the display ID, sequence number, capture time and sampled input state. On idle displays the Mac repeats frames and records when ScreenCaptureKit last confirmed unchanged pixels.
 
-The server decodes video continuously. At each turn, [RemoteScreen](../server/screen.py) selects the latest sample per display, makes a 128 × 80 grayscale thumbnail for change detection and prepares a model-sized JPEG. It reuses processed pixels across idle repeats and makes close-ups from the decoded source.
+The server decodes video continuously. [RemoteScreen](../server/screen.py) scales each display to its model size during YUV-to-RGB conversion and makes a 128 × 80 grayscale thumbnail for change detection. Each display has its own worker. Idle repeats share the processed image. A close-up reads the full decoded frame on demand.
 
 | View | Size limit | Purpose |
 | --- | --- | --- |
@@ -39,7 +39,9 @@ On the server, the [inference client](../agent/persistent.py) opens a WebSocket 
 
 The first turn includes the operating instructions, current goal, text history, numbered images and display sizes. Later turns add new events and images. They repeat display sizes when the display count or dimensions change. The model sees the measured cursor when available, plus any held inputs, pending commands and input failures.
 
-If an image's number, display, crop, dimensions and JPEG bytes all match the previous turn, the agent sends an “unchanged” label to the model. The Mac continues streaming video. The agent sends full images after a pause, at the start of a new context and for explicitly recalled views.
+If an image's number, display, crop, dimensions and RGB pixels match the previous turn, the agent sends an “unchanged” label to the model. The Mac continues streaming video. The agent includes full views after a pause, at the start of a new context and for explicitly recalled images.
+
+The [vision pipeline](vision.md) sends binary pixels over loopback, then references them by digest in the prompt. By default the gateway prepares image patches during the preceding reply. The GPU mode also computes visual embeddings ahead of time. A turn consumes prepared results only when every required image matches the selected observation.
 
 ### 4. Act while the reply is arriving
 

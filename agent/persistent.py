@@ -10,6 +10,9 @@ from urllib.parse import urlsplit
 from websockets.asyncio.client import connect
 from websockets.exceptions import WebSocketException
 
+from .vision import RGB
+from .visual import VisualPipeline
+
 
 class GatewayError(RuntimeError):
     """Safe to report without exposing server messages or credentials."""
@@ -38,8 +41,9 @@ class SessionModel:
     """Connection settings shared by independent inference windows."""
 
     trace = None
+    vision = None
 
-    def __init__(self, base_url, model, api_key=None, *, watermark=.80, timeout=90):
+    def __init__(self, base_url, model, api_key=None, *, watermark=.80, timeout=90, vision=None):
         self.url = _endpoint(base_url)
         self.model = model.strip()
         if not self.model:
@@ -51,6 +55,8 @@ class SessionModel:
         self.headers = {"Authorization": "Bearer " + api_key} if api_key else {}
         self.watermark = watermark
         self.timeout = timeout
+        if vision:
+            self.vision = VisualPipeline(self, vision)
 
     def window(self):
         return InferenceWindow(self)
@@ -154,6 +160,8 @@ class InferenceWindow:
         self.usage = {}
         self.diagnostics = {"backend": "session", "text_source": "none", "event_types": {}}
         request = None
+        visual = self.model.vision if images and isinstance(images[0], RGB) else None
+        first_token = None
         status = "failed"
         start = monotonic()
         try:
@@ -162,10 +170,14 @@ class InferenceWindow:
                 # Only reuse a live image in the same slot, with the same source,
                 # geometry and bytes. Recalled historical images are always sent.
                 current = tuple(zip(identities, images))
-                payload = []
-                for index, jpeg in enumerate(images):
+                selected = []
+                for index, image in enumerate(images):
                     same = index < min(len(current), len(self.previous)) and current[index] == self.previous[index]
-                    payload.append(None if same else base64.b64encode(jpeg).decode("ascii"))
+                    selected.append(None if same else image)
+                if visual:
+                    payload = [image.digest if image is not None else None for image in selected]
+                else:
+                    payload = [base64.b64encode(b).decode("ascii") if b is not None else None for b in selected]
                 message = dict(model=self.model.model, system=system if fresh else None,
                                prefix=prefix, prompt=prompt, images=payload)
                 if self.model.trace:
@@ -174,11 +186,17 @@ class InferenceWindow:
                     self.diagnostics["trace"] = str(request.path)
                 if self.ws is None:
                     await self._open()
+                if visual and any(selected):
+                    message["vision"] = await visual.select(selected, self.diagnostics)
+                elif visual:
+                    self.diagnostics.update(vision_path="unchanged", rgb_bytes_sent=0)
                 self.diagnostics.update(context_limit=self.limit, context_before=self.used,
                                         prefix_bytes=len(prefix.encode()), images_sent=len(images) - payload.count(None),
-                                        jpeg_bytes_sent=sum(len(b) for b, item in zip(images, payload) if item),
+                                        jpeg_bytes_sent=sum(len(b) for b in selected if isinstance(b, bytes)),
                                         text_bytes=len((prefix + prompt).encode()))
                 await self.ws.send(json.dumps(message, ensure_ascii=False))
+                if visual:
+                    visual.begin(images)
                 while True:
                     event = json.loads(await self.ws.recv())
                     if event["type"] in {"delta", "end", "full"}:
@@ -187,6 +205,10 @@ class InferenceWindow:
                     elapsed = round((monotonic() - start) * 1000)
                     self.diagnostics.setdefault("first_event_ms", elapsed)
                     if event["type"] == "delta":
+                        if first_token is None:
+                            first_token = monotonic()
+                            if visual:
+                                visual.consumed()
                         if request:
                             request.output.append(event["text"])
                         first = self.diagnostics.setdefault("ttft_ms", elapsed)
@@ -216,6 +238,8 @@ class InferenceWindow:
             raise GatewayError("Persistent inference failed. Check /v1/skydive and the vLLM gateway log "
                                 f"({type(error).__name__})") from None
         finally:
+            if visual:
+                visual.finish(first_token)
             if request:
                 await request.finish(status)
 
@@ -245,7 +269,10 @@ class ActionSession:
 
     async def resume(self, *, interrupted=True):
         self.interrupted = interrupted
-        return await self.window.resume()
+        retained = await self.window.resume()
+        if self.model.vision:
+            await self.model.vision.clear()
+        return retained
 
     def stream(self, system, prompt, images, identities):
         if self.window.used:

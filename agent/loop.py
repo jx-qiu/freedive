@@ -6,7 +6,7 @@ from time import monotonic
 
 from .actions import MAX_ACTIONS, QUEUED, SYSTEM, Cursor, parse
 from .persistent import ActionSession, WindowFull
-from .vision import Keyframes, UnavailableTarget, View, action_views
+from .vision import RGB, Keyframes, UnavailableTarget, View, action_views
 
 DEFAULT_TURNS = 10_000
 
@@ -52,7 +52,7 @@ def observation(views, desktop):
     if measured and (location := measured.locate(views)):
         index, _, x, y = location
         context += f"cursor {index} {x} {y}\n"
-    return "Displays " + " ".join(sizes) + "\n", context, tuple(view.jpeg for view in views), displays, measured
+    return "Displays " + " ".join(sizes) + "\n", context, tuple(view.image for view in views), displays, measured
 
 
 async def lines(stream):
@@ -280,7 +280,7 @@ class Agent:
         recalled, self.recalled = self.recalled, None
         past = self.keyframes.describe() if saved or not self.session.window.used else ""
         if recalled:
-            images += (recalled.jpeg,)
+            images += (recalled.image,)
             context += (f"Image {len(images)}: past view from turn {recalled.turn}, read-only "
                         f"(display {recalled.number}). Never target this image.\n")
 
@@ -296,7 +296,9 @@ class Agent:
         self.log(f"Turn {turn} · {description} · waited {wait_ms} ms")
 
         with self._measure_turn(turn=turn, frame=frames[0].seq, width=views[0].size[0], height=views[0].size[1],
-                           jpeg_bytes=sum(map(len, images)), capture=self.screen.observation_metrics, actions=[],
+                           jpeg_bytes=sum(len(img) for img in images if isinstance(img, bytes)),
+                           rgb_bytes=sum(len(img.data) for img in images if isinstance(img, RGB)),
+                           capture=self.screen.observation_metrics, actions=[],
                            displays=displays, recalled_turn=recalled.turn if recalled else None,
                            images=len(images), frame_age_ms=displays[0]["age_ms"], frame_wait_ms=wait_ms,
                            window=self.memory.window_index, first_action_ms=None,

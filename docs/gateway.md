@@ -51,15 +51,15 @@ Next, [check permissions and preview your first task](../README.md#2-check-permi
 
 **Run these steps on the model server.** The gateway uses private APIs in vLLM **0.35.0** and the DeepSeek turn format. The tested model is [DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214). Changing the model name alone does not adapt the gateway to another chat template.
 
-1. Keep a copy of your working launcher. Copy [`skydive_gateway.py`](../gateway/skydive_gateway.py) from the same revision as the client to the server. Keep the filename unchanged.
-2. Add the following exports **before** `vllm serve` in the new launcher. Replace `/path/to/gateway` with the absolute path of the folder containing `skydive_gateway.py`.
+1. Keep a copy of your working launcher. Copy the entire [`gateway/` package](../gateway/) from the same revision as the agent to the server.
+2. Add the following exports **before** `vllm serve` in the new launcher. Replace `/path/to/freedive` with the absolute path of the directory containing `gateway/`.
 
    ```sh
    export VLLM_USE_RUST_FRONTEND=0
-   export PYTHONPATH="/path/to/gateway${PYTHONPATH:+:$PYTHONPATH}"
+   export PYTHONPATH="/path/to/freedive${PYTHONPATH:+:$PYTHONPATH}"
    ```
 
-3. Append `--middleware skydive_gateway.Gateway` to your existing `vllm serve` command. Keep the model path, parallelism and other hardware settings from your working deployment. Bind the service to loopback or a trusted private interface.
+3. Add `--middleware gateway.skydive_gateway.Gateway --enable-mm-embeds` to your existing `vllm serve` command. Keep the model path and worker parallelism. Use one API frontend process because the image connections share its in-memory cache. Bind to `127.0.0.1` and restrict access to trusted clients. The [GPU encoder](vision.md) requires embedding support and a local checkpoint. The two CPU modes work without the embedding flag.
 4. Check capacity using the table below. Restart the server with the new launcher when it is idle, then [test the connection](#3-test-without-sharing-your-desktop) and [start the agent server](webrtc.md).
 
 | Setting | What to allow |

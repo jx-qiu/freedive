@@ -1,6 +1,7 @@
 """The agent's desktop, backed by WebRTC media and an ordered control channel."""
 
 import asyncio
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from time import monotonic
 
@@ -9,7 +10,7 @@ from PIL import Image
 
 from agent.actions import native_line
 from agent.desktop import INPUT_ERRORS, PendingInput
-from agent.vision import Frame, Screen, THUMBNAIL_SIZE, View
+from agent.vision import DISPLAY_TILES, RGB, THUMBNAIL_SIZE, Frame, NativePixels, Screen, View, fit
 
 
 @dataclass
@@ -17,6 +18,7 @@ class Sample:
     meta: dict
     video: VideoFrame
     received: float
+    ready: asyncio.Future[Frame] | None = None
 
     @property
     def confirmed(self):
@@ -30,10 +32,16 @@ class Sample:
         if previous and previous.captured == m["captured"]:
             return replace(previous, seq=m["seq"], local_time=local, encoding_ms=0)
         start = monotonic()
-        pixels = self.video.to_image()
-        thumb = pixels.resize(THUMBNAIL_SIZE, Image.Resampling.BILINEAR).convert("L")
-        frame = Frame(m["seq"], pixels.size, pixels, thumb, m["captured"], local, b"", m["display"])
-        View(frame)  # Cache the model-sized JPEG. Keep pixels for inspection.
+        # Fuse YUV conversion and scaling. Keep the decoded video for precise
+        # inspection crops, without allocating a full-size RGB image up front.
+        size = self.video.width, self.video.height
+        w, h = fit(*size, DISPLAY_TILES)
+        preview = self.video.to_image(width=w, height=h, interpolation="LANCZOS")
+        thumb = preview.resize(THUMBNAIL_SIZE, Image.Resampling.BILINEAR).convert("L")
+        pixels = preview if size == preview.size else None
+        frame = Frame(m["seq"], size, pixels, thumb, m["captured"], local, b"", m["display"],
+                      native=NativePixels(self.video.to_image) if pixels is None else None)
+        frame.cache_rgb(preview)
         frame.encoding_ms = round((monotonic() - start) * 1000, 2)
         return frame
 
@@ -42,7 +50,7 @@ class RemoteScreen(Screen):
     post_input_timeout = .2
     video_timeout = 8
 
-    def __init__(self, send, *, execute: bool, fixture=False):
+    def __init__(self, send, *, execute: bool, fixture=False, on_frame: Callable[[int, RGB], None] | None = None):
         super().__init__()
         self.send = send
         self.dry_run = not execute
@@ -50,6 +58,10 @@ class RemoteScreen(Screen):
         self.epoch = 0
         self.displays = {}
         self.samples: dict[int, Sample] = {}
+        self.on_frame = on_frame
+        self._workers: dict[int, asyncio.Task] = {}
+        self._selected: dict[int, Sample] = {}
+        self._observing = asyncio.Lock()
         self._watchdog = None
         self._serial = 0
         self._pending: dict[int, PendingInput] = {}
@@ -91,13 +103,48 @@ class RemoteScreen(Screen):
         if (frame.width, frame.height) != self.displays[display]:
             self.stop("Video dimensions disagree with the capture grid")
             return
-        self.samples[display] = Sample(meta, frame, monotonic())
+        # All confirmations of the same capture share one CPU conversion.
+        if previous and previous.meta["captured"] == meta["captured"]:
+            ready = previous.ready
+        else:
+            ready = asyncio.get_running_loop().create_future()
+        self.samples[display] = Sample(meta, frame, monotonic(), ready)
+        if not ready.done() and display not in self._workers:
+            self._workers[display] = asyncio.create_task(self._prepare(display, self.epoch))
         self.updated.set()
+
+    async def _prepare(self, display, epoch):
+        # No frame FIFO. While converting one picture, keep only the newest
+        # arrival plus any snapshot already selected by the agent.
+        try:
+            while display in self.displays and self.epoch == epoch:
+                sample = self._selected.get(display)
+                if sample is None or sample.ready.done():
+                    sample = self.samples[display]
+                if sample.ready.done():
+                    break
+                frame = await asyncio.to_thread(sample.prepare, None)
+                if display not in self.displays or self.epoch != epoch:
+                    return
+                sample.ready.set_result(frame)
+                if self.on_frame:
+                    self.on_frame(display, View(frame).image)
+        except Exception as error:
+            self.stop(f"Display preparation failed ({type(error).__name__})")
+        finally:
+            if self._workers.get(display) is asyncio.current_task():
+                del self._workers[display]
 
     def _clear(self, status):
         if self._watchdog:
             self._watchdog.cancel()
             self._watchdog = None
+        for task in self._workers.values():
+            task.cancel()
+        self._workers.clear()
+        for sample in self._selected.values():
+            sample.ready.cancel()
+        self._selected.clear()
         self.displays.clear()
         self.samples.clear()
         self.frames.clear()
@@ -143,6 +190,10 @@ class RemoteScreen(Screen):
         return True
 
     async def observe(self, inspection=None):
+        async with self._observing:
+            return await self._observe()
+
+    async def _observe(self):
         start = monotonic()
         while not self.stopped.is_set() and not self.paused.is_set():
             if self.displays and len(self.samples) == len(self.displays):
@@ -167,6 +218,7 @@ class RemoteScreen(Screen):
         if self.paused.is_set():
             raise asyncio.CancelledError
 
+        epoch = self.epoch
         samples = [self.samples[d] for d in self.displays]
         pending = len(self._pending)
         latest = max(samples, key=lambda s: s.confirmed).meta
@@ -179,12 +231,27 @@ class RemoteScreen(Screen):
             confirmed={d: s.confirmed for d, s in self.samples.items()},
             through={d: s.meta["through"] for d, s in self.samples.items()},
             native_encode_ms={d: s.meta.get("encodeMS") for d, s in self.samples.items()})
-        frames = await asyncio.gather(*(asyncio.to_thread(s.prepare, self.frames.get(d))
-                                        for d, s in zip(self.displays, samples)))
+        prepare_start = monotonic()
+        waiting = [sample.ready for sample in samples if not sample.ready.done()]
+        self.observation_metrics["prepared_displays"] = len(samples) - len(waiting)
+        if waiting:
+            self._selected = dict(zip(self.displays, samples))
+            try:
+                # Cancelling an observation must not cancel a shared conversion.
+                await asyncio.wait(waiting)
+            finally:
+                self._selected.clear()
         if self.stopped.is_set():
             raise RuntimeError(self.reason)
-        if self.paused.is_set():
+        if self.paused.is_set() or self.epoch != epoch:
             raise asyncio.CancelledError
+        frames = []
+        for sample in samples:
+            frame = sample.ready.result()
+            if frame.seq != sample.meta["seq"]:
+                frame = sample.prepare(frame)  # Update heartbeat timing and sequence only.
+            frames.append(frame)
+        self.observation_metrics["prepare_ms"] = round((monotonic() - prepare_start) * 1000, 2)
         self.frames = {f.display_id: f for f in frames}
         self.observation_metrics["snapshot_ms"] = round((monotonic() - start) * 1000, 2)
         return tuple(frames), state

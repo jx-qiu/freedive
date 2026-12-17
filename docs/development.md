@@ -38,7 +38,7 @@ Preview and live sessions record sensitive data. Review [what gets saved](usage.
 3. Follow `previous` back to the start of that model conversation. The first request contains `system`. Read each update in order, starting with `prefix`, then the image labels and JPEGs, then `prompt`.
 4. Compare `output` with `actions` in the metrics. A partial or interrupted reply can contain commands the agent never sent. For a command that did run, check its `native.status` and the **next** observation for the app’s response.
 
-A slot listed in `reused_slots` told the model that its image was unchanged. The corresponding JPEG on disk normally shares storage with the preceding file via a hard link. Recalled images and close-ups appear alongside current displays in the order the model saw them.
+A slot listed in `reused_slots` told the model that its image was unchanged. The corresponding JPEG on disk normally shares storage with the preceding file via a hard link. For WebRTC runs these files are lossy diagnostic previews created by the trace writer. The inference path uses RGB. Recalled images and close-ups appear alongside current displays in the order the model saw them.
 
 ## Find the source of a delay
 
@@ -48,7 +48,8 @@ The server sends metrics over the data channel as input receipts arrive and on p
 | --- | --- |
 | Did the agent wait for a frame? | `capture.frame_wait_ms` measures the wait for media and input receipts. `capture.snapshot_ms` also includes preparation of the server’s display views. |
 | Did the frame follow the last input? | `capture.pending` counts missing receipts. Even at zero, `capture.aligned` can be false if video lags. Compare each display’s `capture.through` with the action’s `native.id` in the same `capture.epoch`. |
-| Did the agent send another image to vLLM? | Compare `images_sent` and `jpeg_bytes_sent` with `images` and `jpeg_bytes`. These counts can drop to zero while WebRTC video continues. |
+| Did the agent send another image to vLLM? | `images_sent` counts image slots included in the prompt. Compare `rgb_bytes_sent` with `rgb_bytes` for foreground uploads and `speculative_bytes` for background uploads. Local JPEG benchmarks use `jpeg_bytes_sent` and `jpeg_bytes`. |
+| Was vision work ready in time? | Check `capture.prepared_displays`, `capture.prepare_ms`, `vision_path`, `vision_ready` and `vision_overlap_ms`. See [vision metrics](vision.md#read-the-metrics). |
 | Did it start a new context? | `context_before` drops to zero in a new window. Compare `context_tokens` with `context_limit`. Input token usage covers the incremental update. |
 | How long did the model take? | `ttft_ms` measures time to the first text, including network and queueing. `render_ms` is the gateway’s input rendering time. `stream_span_ms` spans the first and last text updates. |
 | When did the Mac act? | `first_action_ms` measures time to the first parsed desktop command. For each action, `native.queue_ms` and `native.execution_ms` separate waiting from execution. |

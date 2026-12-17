@@ -8,6 +8,7 @@ import sys
 from gateway.skydive_gateway import image_label
 
 from .loop import PLAN, SUMMARY
+from .vision import RGB
 
 
 class RunTrace:
@@ -53,7 +54,7 @@ class RequestTrace:
 
     def _write_inputs(self, images):
         self.file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        for slot, (name, jpeg) in enumerate(zip(self.record["images"], images), 1):
+        for slot, (name, image) in enumerate(zip(self.record["images"], images), 1):
             target = self.file.with_name(name)
             if slot in self.record["reused_slots"]:
                 prior = Path(self.record["previous"]).stem
@@ -62,7 +63,7 @@ class RequestTrace:
                     continue
                 except OSError:
                     pass  # Keep recording if an earlier screenshot was removed.
-            target.write_bytes(jpeg)
+            target.write_bytes(image.jpeg if isinstance(image, RGB) else image)
         self._write_json()
 
     def _write_json(self):

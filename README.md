@@ -4,7 +4,7 @@
 
 Tell freedive what you want to do in plain language. It looks at your screens, opens apps, clicks and types. You can interrupt it mid-task, correct an instruction or ask a follow-up.
 
-During a task, your Mac streams each display over WebRTC. The server turns the latest frames into observations and sends back commands as the model writes them. Your Mac can act on the first command while the model is still writing the next one.
+During a task, your Mac streams each display over WebRTC. The server [prepares new frames while the model writes commands](docs/vision.md) and sends back each command as it arrives. Your Mac can act on the first command while the model is still writing the next one.
 
 [Try the demo](#try-the-demo) · [Use your own desktop](#use-your-own-desktop) · [How it works](docs/architecture.md) · [Benchmarks](docs/benchmarks.md) · [All docs](docs/README.md)
 
@@ -46,6 +46,7 @@ Directory readback · 'Results for Jev'
 | --- | --- | --- |
 | `make demo` | None | A local script searches the sample directory |
 | `make rtc-probe` | Two synthetic displays | Test the WebRTC connection and model without sharing your desktop |
+| `make rtc-motion` | One changing synthetic display | Verify concurrent GPU encoding and the next observation after a simulated click |
 | `make preview` | All active displays | Terminal shows the first proposed actions |
 | `make live` | All active displays | The agent uses your real mouse and keyboard |
 
