@@ -24,7 +24,7 @@ The design borrows separate dimensions from broader evaluations. [ScreenSpot-Pro
 
 ## Reproduce
 
-Start the [vLLM gateway](sessions.md) first. Use a clean macOS desktop or a dedicated account. The [runner](../tests/live_workspace.py) opens real Safari and TextEdit windows and sends display and window images to the chosen model. A loopback URL can be a forward to another machine. Hide sensitive information first. The runner uses the same background input as `make live`. Apps can still activate themselves. Leave the desktop alone during a run.
+Start the [vLLM gateway](sessions.md) first. Use a clean macOS desktop or a dedicated account. The [runner](../tests/live_workspace.py) opens real Safari and TextEdit windows and sends every display to the chosen model. A loopback URL can be a forward to another machine. Hide sensitive information on all displays first. The runner uses the same foreground mouse and keyboard as `make live`. Enable Screen Recording, Accessibility and Input Monitoring. Leave the desktop alone during a run. Physical input can interrupt it.
 
 ```sh
 make setup .build/fixture-guard
@@ -43,7 +43,7 @@ desk-pin desk-note desk-inbox desk-sync desk-book desk-match \
 file-read file-replace file-edit file-transfer
 ```
 
-Each case has fresh in-memory task history. The runner loads a new local page or opens a randomly named scratch document under `.build/sample-*`. For transfer the source page starts selected. Window setup is excluded from elapsed time. The harness restricts the model's pointer targets, shortcuts and app selection, and checks window identity. The [test-only helper](../tests/FixtureGuard.swift) uses Accessibility to verify the fixture page and focused field. Only the runner sees these checks. A legitimate strategy can hit one of these limits. Use a dedicated account for isolation. The runner leaves the test windows and files available for inspection.
+Each case has fresh in-memory task history. The runner loads a new local page or opens a randomly named scratch document under `.build/sample-*`. For transfer the source page starts selected. Window setup is excluded from elapsed time. The harness restricts pointer targets, shortcuts and app selection. It waits for each action to finish before checking the next one, so timing differs from the streaming live agent. The [test-only helper](../tests/FixtureGuard.swift) checks the foreground window identity and uses Accessibility to verify the fixture page and focused field. The harness maps points from each display to the visible page or document area and rejects gestures that cross other windows. Only the runner sees these checks. A legitimate strategy can hit one of these limits. Use a dedicated account for isolation. The runner leaves the test windows and files available for inspection.
 
 ### Optional WebKit control
 
@@ -61,7 +61,7 @@ env -u SKYDIVE_API_KEY -u SKYDIVE_API_KEY_ENV \
   .venv/bin/python -m tests.headless --seed 17 --turns 24 --timeout 120
 ```
 
-Only the 24 web cases run. Each gets a fresh WebKit context restricted to its fixture on loopback. There is no desktop capture. Both images show the same 1280 × 800 page at the agent's usual two resolutions. The model locates targets in the images, as it does on the Mac. Either image can receive pointer commands. Keyboard input goes to WebKit, with text inserted directly. The adapter waits 80 ms before sampling. These differences rule out directly comparing headless scores with native scores or isolating the effect of native input delivery.
+Only the 24 web cases run. Each gets a fresh WebKit context restricted to its fixture on loopback. There is no desktop capture. The model sees one synthetic display containing the 1280 × 800 page at the usual visual budget. It can inspect a smaller region for detail. Keyboard input goes to WebKit, with text inserted directly. The adapter waits 80 ms before sampling. These differences rule out directly comparing headless scores with native scores or isolating the effect of native input delivery.
 
 For the historical comparison below, the earlier agent was `bb19f05`. The last runner that accepts the Responses backend is in `6b6528e`. Use a matching historical runner and dependencies to reproduce earlier measurements.
 

@@ -52,7 +52,7 @@ Freefall completed filtering, selecting the red diamond and reading the receipt.
 
 The first attempt to select the editor timed out before inference. Two transfer setups also ended before inference. The isolated client was missing the local text-recognition executable, and setup succeeded after I restored it. I counted the first graded attempt for each case and excluded these three setup failures. I also corrected one adapter error by passing the recorded Freefall `answer` and unchanged receipt bytes to the original grader. The initial adapter had supplied the longer `done` summary. No extra model trial was scored.
 
-The [native adapter](../tests/freefall_native.py) uses Freefall's stock Python planner in app-client mode. The suite's guarded Swift client supplies the current test window and accepts whole commands. Visual observations are window pixels, without the rest of the desktop, Accessibility labels or Skydive history. The harness checks window identity, keyboard focus and allowed inputs. It combines separate mouse-down and release commands into one bounded hold or drag. This changes gesture timing and prevents observation during a held gesture. The four editor trials used a [fixture-only patch](../tests/fixture-textedit.patch) to target the verified scratch window when multiple TextEdit processes were running. The [previous native Skydive measurements](benchmarks.md#native-desktop) used display images and Accessibility information.
+The [native adapter](../tests/freefall_native.py) uses Freefall's stock Python planner in app-client mode. The current native adapter selects the display containing the largest visible portion of the fixture and masks pixels outside the visible content area. The harness checks window identity, keyboard focus and allowed inputs. It combines separate mouse-down and release commands into one bounded hold or drag. This changes gesture timing and prevents observation during a held gesture. The four editor trials used a fixture-only patch at the benchmark revision to target the verified scratch window when multiple TextEdit processes were running. The [previous native Skydive measurements](benchmarks.md#native-desktop) used display images and Accessibility information.
 
 ## What ran
 
@@ -63,7 +63,7 @@ The [native adapter](../tests/freefall_native.py) uses Freefall's stock Python p
 
 ## Reproduce
 
-On Apple silicon, follow [WebKit setup](benchmarks.md#optional-webkit-control) and start the forward to the [vLLM gateway](sessions.md). Use a clean upstream source directory separate from the patched Swift checkout. These commands use the repository's Python environment and its optional Playwright installation. Skip the clone and checkout if the pinned sources are already extracted at `.build/upstream/src`. Use the benchmark revision for the corrected answer handling.
+On Apple silicon, follow [WebKit setup](benchmarks.md#optional-webkit-control) and start the forward to the [vLLM gateway](sessions.md). Use a clean upstream source directory for the Python planner. These commands use the repository's Python environment and its optional Playwright installation. Skip the clone and checkout if the pinned sources are already extracted at `.build/upstream/src`. Use the benchmark revision for the corrected answer handling.
 
 ```sh
 rev=4ddb9ab5ba59b7576f63ae4d8a7423344bd25bee
@@ -86,7 +86,7 @@ done
 
 The runners print one JSON object per case and a final count. They exit nonzero when any case misses either check. Omit `--trace` to suppress action logs. Run only one live Freefall instance at a time.
 
-For the optional native run, use a clean Mac desktop with screen recording and Accessibility permissions. The runner opens a disposable Safari window and creates scratch documents in TextEdit. The client sends background input, though apps can still bring themselves forward. The loopback endpoint may forward window images to another machine. Keep personal work away from the test windows.
+For the optional native run, use a clean Mac desktop with Screen Recording, Accessibility and Input Monitoring permissions. The runner opens a disposable Safari window and creates scratch documents in TextEdit. The client uses the real mouse and keyboard. Physical input stops the run. The loopback endpoint may forward window images to another machine. Keep personal work away from the test windows.
 
 ```sh
 make setup .build/fixture-guard
@@ -96,18 +96,8 @@ make setup .build/fixture-guard
   desk-pin desk-note desk-inbox desk-sync desk-book desk-match
 ```
 
-For the four file tasks, build a separate test client from the same Swift revision. This keeps the window selection change out of the app and the upstream Python checkout. Run from the repository root in the same shell.
+Run the four file tasks with the same foreground client.
 
 ```sh
-rig=$(mktemp -d "$PWD/.build/file-rig.XXXXXXXX")
-mkdir -p "$rig/.build/freefall"
-git archive HEAD agent native tests | tar -x -C "$rig"
-git -C .build/freefall archive e369e3ecf6733df6e6de389d2050f487c8f361cf app | tar -x -C "$rig/.build/freefall"
-patch -s -p1 -d "$rig/.build/freefall" < "$rig/native/freefall.patch"
-cp "$rig"/native/{DesktopObservation,WindowStream,DesktopAccess,ControlHost,SyntheticFocus}.swift "$rig/.build/freefall/app/Sources/FreefallClient/"
-cp .build/fixture-guard "$rig/.build/"
-patch -s -p1 -d "$rig" < "$rig/tests/fixture-textedit.patch"
-swift build --package-path "$rig/.build/freefall/app" --product freefall-client -c debug
-PYTHONPATH="$rig:$PYTHONPATH" .venv/bin/python -P -m tests.freefall_native \
-  --execute --trace --seed 17 file-read file-replace file-edit file-transfer
+.venv/bin/python -m tests.freefall_native --execute --trace --seed 17 file-read file-replace file-edit file-transfer
 ```

@@ -1,4 +1,4 @@
-"""Operate the full Mac display with one or more text instructions."""
+"""Operate all Mac displays with one or more text instructions."""
 import argparse
 import asyncio
 import json
@@ -21,7 +21,7 @@ def options(argv=None):
     parser.add_argument("--watermark", type=float, default=.80, help="session compaction fraction (default 0.80)")
     parser.add_argument("--api-key-env", default=os.getenv("SKYDIVE_API_KEY_ENV") or "SKYDIVE_API_KEY",
                         help="environment variable for the optional API key (default SKYDIVE_API_KEY)")
-    parser.add_argument("--execute", action="store_true", help="act in background apps with a separate cursor")
+    parser.add_argument("--execute", action="store_true", help="control the real mouse and keyboard in the foreground")
     parser.add_argument("--plan", action="store_true", help="request an initial text plan before observing")
     parser.add_argument("--task", help="initial instruction (otherwise read from the terminal)")
     parser.add_argument("--task-id", help="continue a previous session with its saved memory")
@@ -140,8 +140,8 @@ async def main(args):
     state = ROOT / ".state"
     state.mkdir(exist_ok=True)
     model = SessionModel(args.base_url, args.model, key, watermark=args.watermark)
-    mode = "Background control" if args.execute else "Preview only"
-    print(f"{mode} · full display and targeted window (even if covered) sent to {model.url.hostname}"
+    mode = "Foreground control · physical input stops the agent" if args.execute else "Preview only"
+    print(f"{mode} · all active displays sent to {model.url.hostname}"
           f" · {args.model!r} · persistent vLLM", flush=True)
     if not interactive:
         return await session(args, model, state)

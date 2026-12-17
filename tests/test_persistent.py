@@ -12,7 +12,7 @@ from websockets.asyncio.server import serve
 from agent.loop import Agent, PLAN, REVIEW, SYSTEM
 from agent.memory import Memory
 from agent.persistent import ActionSession, GatewayError, SessionModel
-from agent.vision import Frame, Screen
+from agent.vision import Screen
 from gateway.skydive_gateway import Engine, serve_session
 from tests.test_loop import jpeg
 
@@ -89,17 +89,15 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         screen = Screen()
         screen.dry_run = False
         screen.push(1, jpeg())
-        screen.keyboard_window = Frame.decode(8, jpeg("red"), window_id=73)
+        screen.push(8, jpeg("red"), display_id=73)
         actions = []
 
         async def observe():
-            return await screen.latest(), dict(keyboard_target="Pad", held=[], pending=0,
-                                               visible_apps=["Unrelated"], frontmost_app="Unrelated",
-                                               target_visibility="covered", unexpected="Private detail")
+            return tuple(screen.frames.values()), dict(held=[], pending=0, unexpected="Private detail")
 
         async def act(cmd, frame):
             actions.append(cmd)
-            screen.keyboard_window = Frame.decode(9, jpeg("black"), window_id=73)
+            screen.push(9, jpeg("black"), display_id=73)
             asyncio.get_running_loop().call_soon(screen.push, 2, jpeg())
 
         screen.observe, screen.dispatch = observe, act
@@ -114,7 +112,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(agent.metrics[-1]["review"][0]["context_before"], 0)
         first, second, third = engine.updates
         self.assertEqual(len(actions), 1)
-        self.assertEqual(actions[0].window_id, 73)
+        self.assertEqual(actions[0].display_id, 73)
         self.assertIn("Inspect the mark", first["prefix"])
         self.assertIsNone(second["system"])
         self.assertEqual(second["prefix"], "")
@@ -124,8 +122,8 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("sent: click 2 10 10", check["prefix"])
         for update in (first, second, third, check):
             text = (update["system"] or "") + update["prefix"] + update["prompt"]
-            self.assertIn('{"keyboard_target":"Pad","held":[],"pending":0}', text)
-            for hidden in ("Unrelated", "Private detail", "target_visibility", "visible_apps", "frontmost_app",
+            self.assertIn('{"held":[],"pending":0}', text)
+            for hidden in ("Private detail", "keyboard_target", "target_visibility", "frontmost_app",
                            "changed in box", "No visible change", "Turn ", "Memory segment"):
                 self.assertNotIn(hidden, text)
         self.assertEqual(second["images"], [None, base64.b64encode(jpeg("black")).decode()])
@@ -494,11 +492,14 @@ class BoundaryTests(unittest.IsolatedAsyncioTestCase):
         async def render(request, previous):
             parts = request["input"][0]["content"]
             self.assertIn("Image 1 unchanged", parts[0]["text"])
-            self.assertEqual(parts[2]["type"], "input_image")
+            self.assertEqual([part["type"] for part in parts].count("input_image"), 4)
+            self.assertIn("Image 5:", parts[-3]["text"])
             return SimpleNamespace(engine_input=original)
 
         engine.renderer = SimpleNamespace(_render_resolved_response_inputs=render)
-        prompt = await engine.render(dict(model="test", prefix="", prompt="now", images=[None, "JPEG"]), False)
+        # Three displays (one unchanged), a detail and a historical image.
+        request = dict(model="test", prefix="", prompt="now", images=[None, "JPEG", "JPEG", "JPEG", "JPEG"])
+        prompt = await engine.render(request, False)
         self.assertEqual(prompt["prompt_token_ids"], [1, 8, 5, 7])
         self.assertEqual(prompt["mm_placeholders"], original["mm_placeholders"])
         self.assertEqual(original["prompt_token_ids"][0], 0)

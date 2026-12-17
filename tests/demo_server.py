@@ -28,7 +28,7 @@ class _Search:
         if not request["images"]:
             return ["Query saved. Check the heading after submitting."]
 
-        encoded, = request["images"]
+        encoded = request["images"][0]
         if encoded is not None:
             self.frame = base64.b64decode(encoded, validate=True)
         data = self.frame

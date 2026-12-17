@@ -2,23 +2,17 @@
 
 A single visual agent for Apple silicon Macs. Describe a task in the terminal and the model chooses which applications to open, where to click, and what to type. You can change the instruction during a run or follow up after it finishes.
 
-## Try the second pointer
+## Foreground control
 
-Run `make cursor-demo` and move your mouse. The agent's colored pointer visits four positions on the main display independently. The demo uses generated gray frames and simulated movement. It needs no API key, takes no screenshots and posts no clicks.
+`make live` gives the agent the Mac’s real pointer and keyboard for the instruction. It sees each active display, brings apps forward, and clicks the visible desktop. macOS resolves menus, overlapping windows, dialogs and keyboard focus. Leave the desktop to the agent while it works.
 
-In `make live`, the colored pointer shows where the agent is acting. The native client sends Quartz mouse, wheel and keyboard events directly to the target process. It leaves your physical pointer in place. To work side by side, leave the agent's window visible and use a different app. The agent's typing goes to the app it last clicked or opened, even if you switch to another app. Scrolling and hovering do not redirect its typing.
-
-Both of you still share a desktop, clipboard and the state of each app. Editing the same field can interfere with the task. Opening an app in the background can leave it covered. The agent can target that window directly with keys, clicks and scrolling. Desktop clicks go to the window on top at the selected point. Some apps ignore background events or activate themselves in response to input.
-
-For background clicks and typing, [synthetic focus](native/SyntheticFocus.swift) lets the app treat the intended window as key while macOS keeps routing your physical keyboard to the foreground app. The client reuses that focus across commands and held inputs. Switching targets, stopping or locking releases it. If you bring the target forward, the client leaves its real focus alone. This uses private macOS interfaces and can behave differently across apps and OS versions. See the [off-screen WebKit test](tests/focus/README.md).
-
-An app that takes exclusive pointer control can temporarily hide your Mac's cursor. Use the overlay Stop button or double Escape with Input Monitoring to stop the agent.
+**Move the mouse, click, scroll or press a key to take over.** The client drops pending commands and releases held inputs. Use `/resume` in the terminal to hand control back. Escape also stops input on the first press.
 
 The [operator prompt](agent/actions.py) tells the model to handle routine decisions, setup, recovery and verification itself. It can switch apps or use a different approach within your instructions. It should finish independent work before asking for help. The prompt requires clear user authorization for sending messages, purchases and deleting user data. These are instructions to the model. Live mode has no separate confirmation dialog for each action.
 
 ## Start a session
 
-Run these commands from the project folder in a logged-in macOS desktop session. Setup uses Swift 6 Command Line Tools, Git, Make, and uv with Python 3.13. The first build downloads the pinned native client and Python dependencies.
+Run these commands from the project folder in a logged-in macOS desktop session. Setup uses macOS 14 or newer, Swift 6 Command Line Tools, Make and uv with Python 3.13. The native client builds from this checkout.
 
 Use a local or forwarded vLLM server running the [Skydive gateway](docs/sessions.md). Export `SKYDIVE_API_KEY` only if your endpoint requires authentication. If your key already has another variable name, [select it once](#configuration) in `local.mk`. Live and preview sessions never prompt for a key.
 
@@ -27,12 +21,14 @@ make doctor
 make live
 ```
 
-1. Check the output of `make doctor`. Enable Screen Recording and Accessibility for your terminal or the client listed by macOS in System Settings → Privacy & Security. Confirm that Screen Recording and Post events pass. Enable Input Monitoring for the global double-Escape stop shortcut. Reopen the terminal if macOS asks.
+1. Enable Screen Recording, Accessibility and Input Monitoring for the terminal or client identified in System Settings → Privacy & Security. Check all three with `make doctor`. Input Monitoring is required for live takeover.
 2. Run `make live`. The ignored `local.mk` on this Mac supplies the endpoint and model. The terminal shows the destination host and waits for your instruction.
-3. Move the pointer onto the display you want to use. Enter an instruction and press Return. That display stays in image 1 for the entire instruction. Image 2 can show a window on another display. The agent can act independently on either image.
-4. To steer the agent, return to the terminal, type the correction and press Return. The agent also waits for follow-ups after finishing. Each instruction gets a fresh set of screen observations and keeps the session's memory.
+3. Enter an instruction and press Return. Image 1 is the main display. Each other active, unmirrored display gets its own numbered image. If the layout changes, control stops. Use `/resume` to capture the new layout.
+4. To steer the agent, take over, return to the terminal and type a correction. Each new instruction gets fresh observations and keeps the session’s text memory.
 
-**Both `make live` and `make preview` send full-display images, task text and the agent's input state to the configured provider.** That state includes the name of the app receiving the agent's keystrokes. The provider can also receive an image of its window, even if it is covered or on another display. Recall and completion checks can include an earlier image from this instruction. Close sensitive windows and hide notifications before starting. `make live` executes background actions without asking on each action. `make preview` continues through observation-only turns and simulates the first command batch for each instruction. `make demo` runs a separate, local AppKit test with a scripted server and no desktop capture.
+**Both `make live` and `make preview` send images of every active display, task text and input state to the configured provider.** Hide sensitive material and notifications on all monitors before starting. An inspected region or historical image may also be sent. Use the [current gateway](docs/sessions.md) so requests with more than three images can be processed.
+
+`make preview` simulates actions and ends after the first command batch. `make demo` runs a local AppKit fixture and scripted model without desktop capture.
 
 ### Example conversation
 
@@ -47,9 +43,9 @@ Include the original expression on the same line.
 | Input | Behavior |
 | --- | --- |
 | New instruction | Cancels the active response and starts from a new full-screen observation. Earlier instructions remain in history. |
-| Ordinary mouse movement, clicks, scrolling and typing | Work continues. If a target changes on screen, the agent can replan. |
+| Physical mouse movement, clicks, scrolling or key presses | Stops live input and cancels the generation. |
 | Mac locks, the display sleeps, or you switch users | Pauses capture and input. Work resumes automatically when your desktop is active and unlocked again. |
-| `/stop`, the cursor's Stop button, or double Escape with Input Monitoring | Stops current work. The terminal remains available. |
+| `/stop` or Escape | Stops current work. The terminal remains available. |
 | `/resume` | Retries the current instruction with the latest state. |
 | `/quit`, Control-D or Control-C | Ends the terminal session. |
 
@@ -59,11 +55,11 @@ In live mode, the terminal and a dismissible overlay card show the agent's final
 
 With noninteractive input, the card stays up for up to eight seconds. A request for assistance exits with status 2. The terminal retains the message and session ID for continuing with `--task-id`.
 
-Leave `make live` running for automatic resume. On lock, the client stops capture, clears queued commands and releases held inputs. The same agent keeps its streaming context and visual history. Any response already in progress finishes without dispatching further actions. On unlock, the agent sends fresh images and a record of the interruption. It restores the keyboard target only if the same app process is still running. A manual stop stays in effect after unlock.
+Leave `make live` running for automatic resume. On lock, the client stops capture, clears queued commands and releases held inputs. The same agent keeps its streaming context and visual history. Any response already in progress finishes without dispatching further actions. On unlock, the agent sends fresh images and a record of the interruption. A manual stop stays in effect after unlock.
 
 The [gateway](docs/sessions.md#what-persists) keeps an idle session for 24 hours by default. Set `SKYDIVE_GATEWAY_IDLE_SECONDS` on the vLLM server to change this. A lost connection, including during system sleep, can still end the session. If the session is unavailable at unlock, the agent rebuilds context from task memory and fresh images.
 
-The native client looks up the app hosting the instruction prompt through the process tree and blocks agent input to that process. If the agent opens the same app, macOS launches a separate background instance and the client reuses it for the rest of that instruction. This keeps commands meant for a shell from becoming new instructions. Apps that refuse a separate instance can return `cannot_isolate_instruction_window`. This separates keyboard input only. Both instances still have access to the same files.
+The native client identifies the app hosting the instruction prompt through the process tree. It blocks typing and ordinary keystrokes while that app has focus. If the agent opens that same app, it requests a separate foreground instance for its work. Both instances still have access to the same files.
 
 ## Configuration
 
@@ -90,7 +86,7 @@ The client connects to `/v1/skydive` over WebSocket on loopback. You can also pr
 - Pass `--task-id ID` with a previously printed session ID to continue with its history and files. Enter a new prompt as usual. A restart preserves text memory and observes the current desktop.
 - Each instruction gets up to **10,000 turns** (`--turns`) by default, with no overall time limit. `--budget` controls the text memory estimate.
 - To cap an instruction at 15 active minutes, run `make live SKYDIVE_TIMEOUT=900` or pass `--timeout 900` to the CLI. The flag overrides `SKYDIVE_TIMEOUT`. The cap includes planning, model requests, deliberate waits, compaction and completion checks. Time waiting for user input or an unlocked desktop is excluded.
-- Individual display, window and model requests still have deadlines. A timeout stops the instruction and identifies what timed out. The agent never automatically replays sent input.
+- Individual display and model requests still have deadlines. A timeout stops the instruction and identifies what timed out. The agent never automatically replays sent input.
 
 The model can return **zero to six actions per observation**, one per line. Ending the response immediately (EOS) requests the latest available images without sending input. For example, it can open an app, send a shortcut and type in the same response. The model reports completion or a blocker on a separate turn with `done` or `stop`.
 
@@ -106,9 +102,9 @@ press enter
 
 The planner sends each complete input command as it arrives. The native client executes inputs in order while the model can keep generating and observing.
 
-Screen changes do not cancel inputs. When a target disappears or its dimensions change, the planner can skip an affected command. The model receives feedback about that command. If native execution fails, the next observation reports `input_failed`. In either case, subsequent commands continue in order. A failed click can therefore leave a following keystroke aimed at the previous target. End the batch when later actions depend on verifying an earlier result.
+Screen content can change while a batch is in progress. A failed click can leave the next keystroke aimed at the previous control. End a batch when later actions depend on verifying an earlier result. The next observation flags a native error with `input_failed`. Malformed DSL ends the batch.
 
-The model can use the images, held inputs and pending count to decide how to recover. The cursor records the last requested position. Native error details stay local. Malformed DSL ends the batch. The native queue allows 12 waiting commands. Overflow stops the instruction.
+The client acknowledges completed commands. When 12 commands are outstanding the producer waits for capacity. The native FIFO continues executing while the model observes and streams. The cursor follows the real pointer when idle and reflects the requested destination during queued gestures.
 
 Absolute pointer and inspection commands start with the number of a current image. Historical images are read-only. For example, `click 1 220 90` targets the desktop at (220, 90), and `click 2 220 90` uses the second image’s own pixel grid. The same rule applies to `double`, `move` and `inspect`. Each image has its origin at the top left. A missing image or an out-of-bounds point is rejected.
 
@@ -130,7 +126,7 @@ up mouse1
 up shift
 ```
 
-`mouse1`, `mouse2` and `mouse3` mean left, right and middle. Multiple keys and one mouse button can stay down at once. A move with the button down drags. `delta DX DY` moves relative to the agent cursor and `scroll DX DY` scrolls there. Positive values go right and down. Use `move N X Y` to establish the cursor on an image first. Release held inputs before switching targets. Opening an app, stopping, locking or disconnecting releases them automatically.
+`mouse1`, `mouse2` and `mouse3` mean left, right and middle. Multiple keys and one mouse button can stay down at once. A move with the button down drags. `delta DX DY` moves relative to the cursor and `scroll DX DY` scrolls there. Positive values go right and down. Use `move N X Y` to establish the cursor on an image first. Release held inputs before switching targets. Opening an app, stopping, locking or disconnecting releases them automatically.
 
 `press shift+right` taps a chord. `hold shift+right 300` holds it for 300 ms. Timed holds last up to five seconds and occupy the native input queue. Use `down` and `up` to interleave other inputs. A single `drag 2 310 400 to 2 310 200` also works when both endpoints are known.
 
@@ -144,25 +140,13 @@ Live commands run with the permissions of that shell. Terminal output is visible
 
 ## How the agent sees the desktop
 
-During an instruction, ScreenCaptureKit captures the display and the current keyboard window independently at up to 30 fps. The display streams over a loopback WebSocket. One decoder works off the event loop and keeps only the newest pending JPEG. This lets stop signals and input errors through during image processing. The [native window stream](native/WindowStream.swift) encodes in parallel and sends the selected sample over loopback when the agent observes or validates a target. A change of app, window or bounds replaces that stream.
+[ScreenCaptureKit](native/Client/Capture.swift) streams each active display independently at up to 30 fps, with a long edge of up to 2,560 pixels. Each stream keeps its latest JPEG. The planner samples all streams at turn boundaries, even if an earlier input is still queued. Identical images can reuse decoded pixels and rendered views.
 
-The model receives observations at turn boundaries. Matching JPEGs can reuse decoded pixels and rendered views. When the image, target and geometry are unchanged, the agent can send a short text marker for that slot. Capturing new frames locally during generation and input adds no images to the current generation.
+The [observation builder](agent/loop.py) labels each display with its image size and estimated age. The model sees held keys and buttons, queue depth, any input failure, the pointer location when available, and the time since the last input. It reads app names and controls from the images.
 
-The agent's `keyboard_target` starts empty and can differ from the user's frontmost app. The `open` action resolves application names without expanding folder aliases. The process that macOS returns at launch receives background input, even when the app is installed through an alias.
+The model specifies coordinates in local image pixels. [Display mapping](native/Client/Display.swift) converts those points to global Quartz coordinates using the display’s origin and scale. An `inspect` request appends a detailed, actionable view of the region on the next turn. All displays keep their usual numbers. To drag between displays, use `move`, `down mouse1`, a `move` on the destination display and `up mouse1`.
 
-Image 2 normally shows the keyboard window at up to 1,280 pixels on its long edge. The client matches the app's Accessibility focus to a window owned by that process. When focus bounds are unavailable it uses the app's frontmost normal window. Before sending pointer input it rechecks the window identity and image dimensions. The native client maps image pixels to global macOS points using the observed window’s bounds and addresses input to that process and window. Images from other displays can have negative global coordinates.
-
-The model reads controls, text and selection state from the images. The [observation builder](agent/loop.py) sends only `keyboard_target`, held keys and buttons (`held`), unfinished command count (`pending`) and any `input_failed` flag as desktop state. Action prompts also include the last requested cursor location (`cursor N X Y`) when it maps to a current image. Both the action model and the completion reviewer use the images to check results.
-
-The [Mac client](native/DesktopObservation.swift) uses read-only Accessibility queries for window validation. macOS still requires permission to post events. Shortcuts and clicks go through the app’s own event handling. Window visibility guides capture and image resolution. The Safari benchmark checks the foreground app before typing. These details and the current turn count and limit stay local. App names and other information visible in the screenshots can still be read by the model.
-
-`type` sends a key-down and key-up pair for each character the active keyboard layout can produce in one stroke, including Shift and Option combinations. Other characters use Unicode events individually. Release any held modifiers or overlapping keys before typing. The receiving app can apply its own smart quotes and autocorrection, and long lines may take time to appear.
-
-For direct mouse input the client also supplies a window number and window-relative position, following [winctl's hit-testing notes](https://github.com/NSExceptional/winctl#readme). These use an undocumented event field and an optional CoreGraphics symbol. Delivery can vary across apps and macOS releases. A successful dispatch alone does not establish that a control responded.
-
-A detail inspection temporarily replaces image 2 with a crop. The display stream already captures up to 2,560 pixels on its long edge. For an inspection of the keyboard window, the [observation request](native/freefall.patch) asks ScreenCaptureKit for up to 2,560 pixels on the next capture of that window, subject to its actual size and scale. The crop uses those extra samples while pointer actions keep the normal window coordinate mapping. Inspection follows changes to the content and resets if the target or its dimensions change.
-
-At the end of a generation the planner uses the newest available images, even if they predate the last input. It never waits for an action acknowledgment or a redraw. The client waits for the first frame at startup. Consecutive observations can show the same frame. A stalled window stream can still trigger a capture refresh independently of input.
+The [executor](native/Client/InputExecutor.swift) posts tagged events to the system HID stream. Literal typing uses layout-aware keystrokes with Unicode fallback. The [event tap](native/Client/Takeover.swift) ignores the agent’s own tagged events and yields to physical input.
 
 `wait MS` inserts a delay of 1 to 10,000 milliseconds into the native input queue. For example, this sequence gives the first keypress at least half a second to take effect.
 
@@ -176,7 +160,7 @@ The delay starts when the wait reaches the front of the queue, after earlier com
 
 Generation and observation continue during a wait. To check the screen before deciding what to send next, end the response. The agent checks completion only after observing an empty queue.
 
-The model gets separate estimated ages for the display and keyboard window and the time since the last input was sent. By default it ends the batch to observe immediately, even if earlier inputs are still pending. The [paired Safari benchmark](docs/phase2b.md) measures observation latency, image age and verified task completion.
+See the [historical Safari benchmark](docs/phase2b.md) for earlier measurements of observation latency and task completion.
 
 ## Agent design
 
@@ -184,15 +168,15 @@ By default the agent acts on the first observation. Pass `--plan` to request a s
 
 The model can optionally start a visual turn with a short `seen` statement to carry facts across screen changes. The agent skips identical successive reports. SQLite records commands as `sent` on dispatch. A sent command does not prove that the app acted on it. The live model already has its own output, so incremental updates skip echoes of commands, observations and notes. They still include retrieval results and feedback. Rebuilt context windows and completion reviews include the action history with repeated entries grouped. Only explicit `history` pages need event IDs for pagination.
 
-The agent keeps up to four past views in memory for the current instruction. When a window changes substantially or the target switches, it saves the preceding normal window view, or the display if no window was available. The model gets the available past turn numbers when the list changes or a fresh context starts. `recall 5` adds the saved view from turn 5 to the next observation for comparison. Only current images accept commands. Historical JPEGs never enter SQLite.
+The agent keeps up to four past images in memory. When the scene changes substantially, it saves the prior view of the display with the largest change. `recall 5` adds the saved view from turn 5 for comparison. Historical images are read-only and stay out of SQLite.
 
-In live mode, a proposed `done` triggers a separate check against the current goal, action record and images. The client recaptures the keyboard window and resumes the task if its identity changed. For verification, it can also include the last distinct view of that same window. This evidence survives minor edits and clears on a target or instruction change. Each request includes at most two current images and one historical image.
+In live mode, a proposed `done` triggers a fresh observation of every display and a separate check against the goal and action record. Verification can also include one earlier view of a display.
 
 The reviewer receives neither the proposed plan nor previous review feedback. It must give evidence for the requested outcomes before a final `OK`. On rejection, the next action request gets only the reviewer's closing reason, capped at 512 characters. A bare approval produces a missing-evidence notice. Each proposed completion costs one extra request. The check relies on the model's interpretation of the evidence.
 
 - [Session](agent/__main__.py) listens to terminal input while the model streams. A correction cancels the request, closes the native connection and starts the new instruction with the same SQLite memory. A local interruption closes the current connection and drops pending commands.
-- [Desktop](agent/desktop.py) connects to a [pinned Freefall client](https://github.com/walidboulanouar/freefall/tree/e369e3ecf6733df6e6de389d2050f487c8f361cf/app) over a private loopback WebSocket. The [patch](native/freefall.patch) keeps the visual pointer independent, excludes both cursors from screen capture and routes keyboard actions to the agent's selected process. See the [Freefall license](docs/FREEFALL-LICENSE.txt).
-- [Vision](agent/vision.py) budgets images in tiles of 32 × 32 pixels. The display receives up to 768 tiles alone or 384 beside a keyboard window. The window receives up to 768 tiles when visible and 1,024 otherwise. An explicit inspection can use up to 2,048 tiles for one turn. Provider token counts can differ from these tile counts.
+- [Desktop](agent/desktop.py) exchanges JSON messages and JPEGs with the [Swift client](native/Client/Client.swift) over private process pipes. The keyboard layout and input implementation incorporate code from [Freefall](docs/FREEFALL-LICENSE.txt).
+- [Vision](agent/vision.py) splits 1,536 tiles of 32 × 32 pixels across displays, capped at 768 per display. An inspection can use up to 2,048 additional tiles. Provider token counts can differ from tile counts.
 - [Planner](agent/loop.py) parses complete [action lines](agent/actions.py) as they arrive. A final fragment is usable only after successful response completion.
 - [Memory](agent/memory.py) pins the latest user goal. Virtual files, notes and paged history remain available across windows. The default text budget is 12,000 estimated tokens at three UTF-8 bytes each, excluding instructions, turn metadata, images and output.
 - [Persistent sessions](agent/persistent.py) append observations at generation boundaries. The [gateway](gateway/skydive_gateway.py) keeps the request open inside vLLM. With two available slots, summarization can overlap actions starting at 80% of the model context. The next window receives a fresh observation and a compact text history. See [setup and measured results](docs/sessions.md).
@@ -203,12 +187,12 @@ The [independent research notes](https://github.com/leezhuuuuu/skydive-research/
 
 Each turn in `.state/metrics.jsonl` records its status, text source, recognized event counts and available token usage. Observation-only turns have status `ok` and an empty action list. Each `wait` action records the requested delay in `wait_ms`. Its `elapsed_ms` measures the time to send the command. The `planning`, `summaries` and `review` entries cover extra calls. Diagnostics omit prompts, images, raw events and exception messages.
 
-- `capture` records display wait, window snapshot time and dropped display frames. Display capture and window capture completion use the same native session clock. `window_minus_display_ms` is positive when the window timestamp is later.
+- `displays` records each display ID, frame number, resolution, capture timestamp and estimated age. `capture.snapshot_ms` measures receiving and decoding the selected frames.
 - `prefix_bytes` measures the text history appended before images. `context_before` and `context_tokens` give the window occupancy before and after the turn. `images_sent` and `jpeg_bytes_sent` count the uploaded images.
 - `ttft_ms` includes network and queue time. `stream_span_ms` measures the first through last text deltas. A bounded reader continues during command validation. `render_ms` measures the gateway's input rendering time.
-- `actions` records each queued command's verb, start and elapsed time, including window validation and sending when applicable. These times can overlap model output and exclude native execution.
+- `actions` records each queued command's verb, start and elapsed time, including the display ID for pointer actions. These times can overlap model output and exclude native execution.
 
-`make test` covers steering during a partial response, desktop observations, native command boundaries, interruption, compaction, and a 100-step memory test. `make pointer-test` exercises window visibility, Swift event routing, independent pointer movement and double Escape using synthetic windows and a recording backend. `make check` includes both suites, the [AppKit directory](tests/demo.py) and native dry-run commands using synthetic gray frames. These checks do not drive other apps or transmit desktop screenshots.
+`make test` covers steering during a partial response, desktop observations, native command boundaries, interruption, compaction, and a 100-step memory test. `make pointer-test` checks display geometry, tagged Quartz events, takeover, held input and cancellation with a recording backend. `make check` includes both suites, the [AppKit directory](tests/demo.py) and native dry-run commands on two synthetic displays. These checks do not drive other apps or transmit desktop screenshots.
 
 The [live benchmark](docs/benchmarks.md) has 28 independently graded tasks on a dashboard, canvas, scheduling app and native documents. It requires explicit execution and sends real screen images to your configured model.
 

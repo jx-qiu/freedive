@@ -52,8 +52,6 @@ class Engine:
             content.append({"type": "input_text", "text": message["prefix"]})
         # Permit only inline images. Never ask the renderer to fetch a client URL.
         for slot, image in enumerate(message["images"], 1):
-            if slot > 3:
-                raise ValueError("Too many images")
             if image is None:
                 content.append({"type": "input_text", "text": f"\nImage {slot} unchanged since last turn.\n"})
             else:

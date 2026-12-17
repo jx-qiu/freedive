@@ -10,9 +10,9 @@ if find_spec("freefall"):
     from freefall.clock import SessionClock
     from freefall.commands import parse_line
     from freefall.types import DisplayGeometry, Frame
-    from agent.vision import Frame as WindowFrame
+    from agent.vision import Frame as DisplayFrame
     from tests.freefall_bench import PageBackend
-    from tests.freefall_native import WindowBackend
+    from tests.freefall_native import DisplayBackend
     from tests.live_workspace import Boundary
     from tests.test_actions_vision import jpeg
 
@@ -71,31 +71,40 @@ class PageBackendTests(IsolatedAsyncioTestCase):
 
 
 @skipUnless(find_spec("freefall"), "optional upstream Freefall checkout required")
-class WindowBackendTests(IsolatedAsyncioTestCase):
+class DisplayBackendTests(IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        self.window = WindowFrame.decode(1, jpeg((800, 600)), window_id=3)
-        self.screen = Mock(keyboard_window=self.window, act=AsyncMock(return_value=None),
-                           _snapshot=AsyncMock(return_value=(self.window, {})))
-        backend = WindowBackend(self.screen)
+        self.display = DisplayFrame.decode(1, jpeg((800, 600)), display_id=3)
+        self.screen = Mock(act=AsyncMock(return_value=None))
+        backend = DisplayBackend(self.screen, self.display)
         self.executor = backend.executor(backend, SessionClock(), live=True)
-        backend.window = self.window
+        backend.display = self.display
         self.frame = backend.ring(2).push(Frame(b"", 800, 600, 0))
 
     async def send(self, line):
         cmd = parse_line(line, width=800, height=600)
         return await asyncio.to_thread(asyncio.run, self.executor.execute(cmd, self.frame))
 
-    async def test_stale_pointer_is_never_sent(self):
-        self.screen._snapshot.return_value = (WindowFrame.decode(2, self.window.source, window_id=4), {})
-        result = await self.send("click 15 87")
-        self.assertIn("Stale", result.error)
-        self.screen.act.assert_not_awaited()
+    async def test_choose_display_covering_the_foreground_fixture(self):
+        other = DisplayFrame.decode(2, self.display.source, display_id=4)
+        self.screen.observe = AsyncMock(return_value=((other, self.display), {}))
+        self.screen.visible_box.side_effect = lambda frame: (0, 0, 100 if frame is other else 500, 100)
+        self.assertIs(await DisplayBackend.snapshot(self.screen), self.display)
+        self.screen.visible_box.side_effect = lambda frame: (0, 0, -50, 100)
+        with self.assertRaises(Boundary):
+            await DisplayBackend.snapshot(self.screen)
+
+    async def test_pointer_uses_the_observed_display_after_new_frames_arrive(self):
+        self.executor.backend.display = DisplayFrame.decode(2, self.display.source, display_id=4)
+        self.assertTrue((await self.send("click 15 87")).injected)
+        cmd, frame = self.screen.act.await_args.args
+        self.assertEqual(cmd.display_id, 3)
+        self.assertIs(frame, self.display)
 
     async def test_drag_is_one_owned_gesture(self):
         for line in ("move 20 180", "hold mouse left", "move 50 200", "release mouse"):
             self.assertTrue((await self.send(line)).injected)
         actions = [c.args[0] for c in self.screen.act.await_args_list]
-        self.assertEqual([(a.verb, a.args, a.window_id) for a in actions], [
+        self.assertEqual([(a.verb, a.args, a.display_id) for a in actions], [
             ("move", (20, 180), 3), ("drag", (20, 180, 50, 200), 3),
         ])
 

@@ -47,7 +47,7 @@ class VirtualDesktop(Screen):
     async def resume(self):
         self.waiting_for_unlock.set()
         await self.unlock.wait()
-        self.current = self.keyboard_window = None
+        self.current = None
         self.locked.clear()
         self.push(1, jpeg("blue"))
 

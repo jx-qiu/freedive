@@ -16,7 +16,7 @@ from urllib.request import urlopen
 
 from agent.actions import Command
 from agent.desktop import Desktop
-from agent.vision import Frame, Screen
+from agent.vision import Screen
 from tests.headless import WebKit
 from tests.latency import MaskedSafari
 from tests.live_workspace import Boundary, LEVELS, Safari, options, run_cases, run_skydive
@@ -103,145 +103,133 @@ class HeadlessTests(IsolatedAsyncioTestCase):
 
 
 class LiveBoundaryTests(IsolatedAsyncioTestCase):
-    async def test_wait_reaches_native_queue_without_targeting_a_field(self):
-        screen = Safari(execute=True)
-        screen._send = AsyncMock()
-        screen.push(1, jpeg())
-        for document in (None, 37):
-            screen.document = document
-            await screen.act(Command("wait", (250,), "wait 250"), screen.current)
-            self.assertEqual(screen._send.await_args.kwargs["cmds"][0]["line"], "wait 250")
-        self.assertEqual(screen._send.await_count, 2)
+    def setUp(self):
+        self.screen = Safari(execute=True)
+        self.screen.owned, self.screen.workspace = 37, Mock()
+        self.screen.markers = {"Work queue"}
+        self.screen.push(3, jpeg("red"), display_id=4)
+        self.screen.push(2, jpeg("blue"), display_id=9)
+        # The fixture occupies a portion of a Retina display above and left
+        # of the main display. One small panel covers part of that portion.
+        self.screen.displays = {
+            4: dict(id=4, x=0, y=0, width=320, height=200, shotWidth=320, shotHeight=200),
+            9: dict(id=9, x=-160, y=-100, width=160, height=100, shotWidth=320, shotHeight=200),
+        }
+        self.fixture = dict(id=37, content=[-140, -70, -20, -10], focus="other",
+                            covers=[[-90, -60, -70, -20]])
+        self.guard = self.enterContext(patch("tests.live_workspace.fixture_guard", return_value=self.fixture))
+        self.send = self.screen.dispatch_and_wait = AsyncMock(return_value=None)
 
-    async def test_latency_fixture_masks_desktop_pixels_and_app_names(self):
+    async def test_wait_acknowledged_before_later_inputs(self):
+        cmd = Command("wait", (250,), "wait 250")
+        await self.screen.act(cmd, self.screen.current)
+        self.send.assert_awaited_once_with(cmd, self.screen.current)
+        self.guard.assert_not_awaited()
+
+    async def test_latency_fixture_masks_other_displays_overlays_and_chrome(self):
         screen = MaskedSafari(execute=True)
         screen.owned, screen.workspace = 37, Mock()
-        screen.keyboard_window = Frame.decode(4, jpeg("blue"), window_id=37)
-        display = Frame.decode(8, jpeg("red"), captured=1.25)
-        allowed = dict(keyboard_target="Safari", target_visibility="on another display",
-                       held=["shift"], pending=1, input_failed=True)
-        state = dict(allowed, visible_apps=["Private"], frontmost_app="Private")
-        with patch.object(Desktop, "observe", return_value=(display, state)):
-            masked, metadata = await screen.observe()
-            self.assertEqual(masked.pixels.getextrema(), ((112, 112),) * 3)
-            self.assertNotEqual(masked.source, display.source)
-            self.assertEqual((masked.seq, masked.captured), (8, 1.25))
+        screen.displays = self.screen.displays
+        frames = tuple(self.screen.frames.values())
+        allowed = dict(held=["shift"], pending=1, input_failed=True)
+        with patch.object(Desktop, "observe", return_value=(frames, dict(allowed, private="Private"))):
+            (main, other), metadata = await screen.observe()
+            self.assertEqual(main.pixels.getextrema(), ((112, 112),) * 3)
+            self.assertEqual((main.display_id, other.display_id), (4, 9))
+            self.assertEqual((main.seq, other.seq), (3, 2))
+            self.assertEqual(other.pixels.getpixel((100, 20)), (112, 112, 112))
+            self.assertEqual(other.pixels.getpixel((160, 100)), (112, 112, 112))
+            self.assertGreater(other.pixels.getpixel((100, 100))[2], 250)
             self.assertEqual(metadata, allowed)
             screen.owned = 38
             with self.assertRaises(Boundary):
                 await screen.observe()
 
     async def test_private_marker_and_focus_guard_never_appear_in_observations(self):
-        screen = Safari(execute=True)
-        screen.owned, screen.workspace, screen.markers = 37, Mock(), {"Work queue"}
-        window = Mock(window_id=37)
-        window.pixels.height = 600
-        state = {"keyboard_target": "Safari"}
-        with (patch.object(Desktop, "_snapshot", return_value=(window, state)),
-              patch("tests.live_workspace.subprocess.check_output", return_value=b"90 field\n") as guard):
-            self.assertEqual(await screen._snapshot(), (window, {"keyboard_target": "Safari"}))
-            self.assertEqual(guard.call_args.args[0][1:], ["37", "600", "Work queue"])
-            guard.return_value = b"-1 other\n"
-            with self.assertRaisesRegex(Boundary, "page_changed"):
-                await screen._snapshot()
+        frames = tuple(self.screen.frames.values())
+        with patch.object(Desktop, "observe", return_value=(frames, {"pending": 1})):
+            self.assertEqual(await self.screen.observe(), (frames, {"pending": 1}))
+        self.guard.assert_awaited_once_with("check", "Work queue")
 
-    async def test_window_click_validation_still_checks_the_fixture(self):
-        screen = Safari(execute=True)
-        screen.owned, screen.workspace, screen.markers = 37, Mock(), {"Work queue"}
-        screen.keyboard_window = Frame.decode(4, jpeg(), window_id=37)
-        screen._send = AsyncMock()
-        click = Command("click", (12, 100), "click 2 12 100", 37)
-        snapshot = (screen.keyboard_window, {"keyboard_target": "Safari"})
-        with (patch.object(Desktop, "_snapshot", return_value=snapshot) as observe,
-              patch("tests.live_workspace.fixture_guard", return_value=(-1, "other")) as guard):
-            with self.assertRaisesRegex(Boundary, "page_changed"):
-                await screen.dispatch(click, screen.keyboard_window)
-            observe.assert_awaited_once_with(validation=True)
-            screen._send.assert_not_awaited()
-            guard.return_value = (90, "other")
-            await screen.dispatch(click, screen.keyboard_window)
-            screen._send.assert_awaited_once()
+    async def test_pointer_rechecked_before_dispatch(self):
+        frame = self.screen.frames[9]
+        click = Command("click", (80, 100), "", 9)
+        await self.screen.act(click, frame)
+        self.send.assert_awaited_once_with(click, frame)
+        self.guard.side_effect = Boundary("page_changed")
+        with self.assertRaisesRegex(Boundary, "page_changed"):
+            await self.screen.act(click, frame)
+        self.send.assert_awaited_once()
 
-    async def test_setup_calibrates_the_content_boundary_from_the_fixture_header(self):
-        screen = Safari(execute=True)
-        screen.keyboard_window = Mock()
-        screen.keyboard_window.pixels.size = (960, 600)
-        screen.setup_action, screen.observe = AsyncMock(), AsyncMock()
+    async def test_rejects_unrelated_display_chrome_overlays_and_unsafe_drag_paths(self):
+        frame = self.screen.frames[9]
+        for cmd in (Command("press", ("cmd+r",), ""), Command("click", (100, 150), "", 4),
+                    Command("click", (100, 20), "", 9), Command("click", (160, 100), "", 9),
+                    Command("drag", (100, 100, 100, 20), "", 9), Command("drag", (100, 100, 250, 100), "", 9)):
+            with self.assertRaises(Boundary):
+                await self.screen.act(cmd, self.screen.frames.get(cmd.display_id, frame))
+        self.send.assert_not_awaited()
+
+    async def test_setup_requires_the_disposable_safari_window_and_address_bar(self):
+        self.screen.setup_action = AsyncMock()
         workspace = Mock(url="http://localhost", state={"ready": True})
-        with patch("tests.live_workspace.fixture_guard", return_value=(106, "other")) as guard:
-            await screen.load(workspace, "Studio")
-            guard.assert_awaited_once_with(screen.keyboard_window, ["Studio"])
-        self.assertEqual((screen.size, screen.top), ((960, 600), 96))
+        with self.assertRaises(Boundary):
+            await self.screen.load(workspace, "Studio")
+        self.screen.setup_action.assert_awaited_once_with("press cmd+l")
+        self.fixture["focus"] = "field"
+        await self.screen.load(workspace, "Studio")
+        self.guard.assert_awaited_with("check", "Studio")
+        self.assertIs(self.screen.workspace, workspace)
 
-    async def test_transfer_creates_a_separate_background_editor(self):
-        screen = Safari(execute=True)
-        screen.workspace = Mock()
+    async def test_transfer_creates_a_separate_editor_and_returns_to_the_fixture(self):
         path = Path(".build/sample-abc/sample-abc.txt")
-        with (patch("tests.live_workspace.subprocess.run") as launch,
-              patch("tests.live_workspace.subprocess.check_output", return_value=b"53\n")):
-            await screen.open_document(path)
-        self.assertEqual(screen.document, 53)
+        self.screen.activate = AsyncMock()
+        self.guard.side_effect = [dict(id=53), self.fixture]
+        with patch("tests.live_workspace.subprocess.run") as launch:
+            await self.screen.open_document(path)
+        self.assertEqual(self.screen.document, 53)
+        self.screen.activate.assert_awaited_once_with(37)
         self.assertEqual(launch.call_args.args[0], [
-            "open", "-n", "-g", "-a", "TextEdit", str(path), "--args", "-ApplePersistenceIgnoreState", "YES"
+            "open", "-n", "-a", "TextEdit", str(path), "--args", "-ApplePersistenceIgnoreState", "YES"
         ])
 
     async def test_setup_failure_is_ungraded_and_skips_remaining_cases(self):
-        screen = Safari(execute=True)
-        screen.new_window = AsyncMock(side_effect=TimeoutError)
+        self.screen.new_window = AsyncMock(side_effect=TimeoutError)
         args = Mock(cases=["studio-drag", "complete"], seed=42, trace=False)
         with patch("builtins.print") as output:
-            self.assertEqual(await run_cases(screen, None, args), 1)
+            self.assertEqual(await run_cases(self.screen, None, args), 1)
         row, totals = [json.loads(call.args[0]) for call in output.call_args_list]
         self.assertEqual((row["case"], row["status"], row["external"]), ("studio-drag", "fixture_error", None))
         self.assertEqual(totals, dict(requested=2, cases=1, skipped=1, ungraded=1, success=0, review=0,
                                       external=0, false_positive=0))
 
     async def test_saves_only_target_the_expected_textedit_window_and_text_area(self):
-        screen = Safari(execute=True)
-        screen.document = 37
-        screen.keyboard_window = Mock(window_id=37)
+        self.screen.document = 53
+        self.screen.workspace = None
         save = Command("press", ("cmd+s",), "press cmd+s")
-        with patch.object(Desktop, "act", new_callable=AsyncMock) as send:
-            for window, focus in [(38, "editor"), (37, "other")]:
-                screen._guarded_snapshot = AsyncMock(return_value=(Mock(window_id=window), {}, focus))
-                with self.assertRaises(Boundary):
-                    await screen.act(save, None)
-            screen._guarded_snapshot = AsyncMock(return_value=(screen.keyboard_window, {}, "editor"))
-            for cmd in (Command("open", ("Another App",), ""), Command("press", ("cmd+n",), ""),
-                        Command("click", (80, 100), ""), Command("click", (80, 20), "", 37)):
-                with self.assertRaises(Boundary):
-                    await screen.act(cmd, None)
-            send.assert_not_awaited()
-            await screen.act(save, None)
-            send.assert_awaited_once_with(save, None)
-
-    async def test_rejects_shortcuts_display_clicks_and_drags_into_browser_chrome(self):
-        screen = Safari(execute=True)
-        screen.owned, screen.size, screen.top = 12, (800, 600), 75
-        screen.keyboard_window = Mock()
-        screen.keyboard_window.pixels.size = screen.size
-        with patch.object(Desktop, "act", new_callable=AsyncMock) as send:
-            for cmd in (Command("press", ("cmd+r",), ""), Command("click", (100, 150), ""),
-                        Command("drag", (100, 150, 100, 20), "", 12)):
-                with self.assertRaises(Boundary):
-                    await screen.act(cmd, None)
-            send.assert_not_awaited()
+        for window, focus in [(37, "editor"), (53, "other")]:
+            self.fixture.update(id=window, focus=focus)
+            with self.assertRaises(Boundary):
+                await self.screen.act(save, self.screen.current)
+        self.fixture.update(id=53, focus="editor")
+        for cmd in (Command("open", ("Another App",), ""), Command("press", ("cmd+n",), "")):
+            with self.assertRaises(Boundary):
+                await self.screen.act(cmd, self.screen.current)
+        self.send.assert_not_awaited()
+        await self.screen.act(save, self.screen.current)
+        self.send.assert_awaited_once_with(save, self.screen.current)
 
     async def test_page_must_still_have_keyboard_focus_before_typing_in_active_safari(self):
-        screen = Safari(execute=True)
-        screen._guarded_snapshot = AsyncMock(return_value=(None, {"frontmost_app": "Safari"}, "field"))
-        screen.workspace = Mock()
-        screen.workspace.checkpoint.return_value = dict(textFocus=True, pageFocus=False)
+        self.fixture["focus"] = "field"
+        self.screen.workspace.checkpoint.return_value = dict(textFocus=True, pageFocus=False)
         cmd = Command("type", ("text",), "")
-        with patch.object(Desktop, "act", new_callable=AsyncMock) as send:
+        for action in (cmd, Command("press", ("enter",), "")):
             with self.assertRaisesRegex(Boundary, "outside_field"):
-                await screen.act(cmd, None)
-            with self.assertRaisesRegex(Boundary, "outside_field"):
-                await screen.act(Command("press", ("enter",), ""), None)
-            send.assert_not_awaited()
-            screen.workspace.checkpoint.return_value = dict(textFocus=True, pageFocus=True)
-            await screen.act(cmd, None)
-            send.assert_awaited_once_with(cmd, None)
+                await self.screen.act(action, self.screen.current)
+        self.send.assert_not_awaited()
+        self.screen.workspace.checkpoint.return_value = dict(textFocus=True, pageFocus=True)
+        await self.screen.act(cmd, self.screen.current)
+        self.send.assert_awaited_once_with(cmd, self.screen.current)
 
 
 class WorkspaceTests(TestCase):

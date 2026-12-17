@@ -1,4 +1,4 @@
-"""Keep the latest display frame and map model coordinates to desktop pixels."""
+"""Keep the latest frame of each display and map image coordinates to its pixels."""
 
 import asyncio
 from collections import deque
@@ -9,6 +9,8 @@ from time import monotonic
 
 from PIL import Image, ImageChops
 
+CHANGE_THRESHOLD = .08
+
 
 def _jpeg(image):
     buf = BytesIO()
@@ -16,9 +18,9 @@ def _jpeg(image):
     return buf.getvalue()
 
 
-def _different(a, b):
+def _difference(a, b):
     diff = ImageChops.difference(a, b)
-    return sum(diff.histogram()[32:]) > diff.width * diff.height * .08
+    return sum(diff.histogram()[32:]) / (diff.width * diff.height)
 
 
 def fit(width: int, height: int, budget: int) -> tuple[int, int]:
@@ -45,37 +47,25 @@ class Frame:
     captured: float | None  # Native session clock shared with command results.
     local_time: float  # Local receipt time minus native encoding time.
     source: bytes = field(repr=False)
-    window_id: int | None = None
-    detail: Image.Image | None = field(default=None, repr=False)
-    capture_ms: float | None = None
-    window_source: str | None = None
+    display_id: int = 0
     encoding_ms: float = 0
     # Keep only the normal view and the most recent inspection for this image.
     views: dict[str, tuple[tuple[int, ...], bytes]] = field(default_factory=dict, repr=False)
 
     @classmethod
-    def decode(cls, seq, jpeg, *, window_id=None, captured=None, encoding_s=0, grid=None,
+    def decode(cls, seq, jpeg, *, display_id=0, captured=None, encoding_s=0,
                previous=None, received=None):
         local_time = (monotonic() if received is None else received) - encoding_s
         # Reuse identical frames without repeating image processing.
-        if (previous and previous.window_id == window_id and previous.source == jpeg
-                and (not grid or tuple(grid) == previous.pixels.size) and previous.detail is None):
+        if previous and previous.display_id == display_id and previous.source == jpeg:
             return replace(previous, seq=seq, captured=captured, local_time=local_time,
-                           encoding_ms=round(encoding_s * 1000, 2), capture_ms=None, window_source=None)
+                           encoding_ms=round(encoding_s * 1000, 2))
         with Image.open(BytesIO(jpeg)) as image:
             if image.format != "JPEG" or image.width * image.height > 16_000_000:
                 raise ValueError("Bad source frame")
             rgb = image.convert("RGB")
-        detail = None
-        if grid and tuple(grid) != rgb.size:
-            # An inspection can carry extra samples on the same native input grid.
-            if not (0 < grid[0] <= rgb.width and 0 < grid[1] <= rgb.height):
-                raise ValueError("Bad window grid")
-            detail = rgb
-            rgb = rgb.resize(tuple(grid), Image.Resampling.LANCZOS)
-            jpeg = _jpeg(rgb)
         thumb = rgb.resize((128, 80), Image.Resampling.BILINEAR).convert("L")
-        return cls(seq, rgb, thumb, captured, local_time, jpeg, window_id, detail,
+        return cls(seq, rgb, thumb, captured, local_time, jpeg, display_id,
                    encoding_ms=round(encoding_s * 1000, 2))
 
     @property
@@ -83,25 +73,31 @@ class Frame:
         return round((monotonic() - self.local_time) * 1000)
 
     def same_grid(self, newer: "Frame") -> bool:
-        return self.window_id == newer.window_id and self.pixels.size == newer.pixels.size
-
-    def changed(self, newer: "Frame") -> bool:
-        """Select distinct visual evidence for review, independently of input routing."""
-        return not self.same_grid(newer) or (
-            self.pixels is not newer.pixels and _different(self.thumbnail, newer.thumbnail))
+        return self.display_id == newer.display_id and self.pixels.size == newer.pixels.size
 
 
 class Screen:
     def __init__(self):
-        self.current: Frame | None = None
-        self.keyboard_window: Frame | None = None
+        self.frames: dict[int, Frame] = {}
         self.updated = asyncio.Event()
         self.stopped = asyncio.Event()
         self.locked = asyncio.Event()
         self.reason = "User interrupted"
-        self.detail_window = None
         self.observation_metrics = {}
         self.dispatch_metrics = {}
+
+    @property
+    def current(self) -> Frame | None:
+        return next(iter(self.frames.values()), None)
+
+    @current.setter
+    def current(self, frame: Frame | None):
+        if frame is None:
+            self.frames.clear()
+            self.updated.clear()
+        else:
+            self.frames = {frame.display_id: frame}
+            self.updated.set()
 
     def stop(self, reason: str):
         if not self.stopped.is_set():
@@ -109,20 +105,26 @@ class Screen:
         self.stopped.set()
         self.updated.set()
 
-    def push(self, seq: int, jpeg: bytes, *, captured: float | None = None, encoding_s: float = 0):
-        if self.current and seq <= self.current.seq:
+    async def cancel_inputs(self):
+        """Release held input and discard any commands still waiting to run."""
+
+    def push(self, seq: int, jpeg: bytes, *, display_id=0, captured: float | None = None, encoding_s: float = 0):
+        previous = self.frames.get(display_id)
+        if previous and seq <= previous.seq:
             return
-        self.current = Frame.decode(seq, jpeg, previous=self.current, captured=captured, encoding_s=encoding_s)
+        self.frames[display_id] = Frame.decode(seq, jpeg, display_id=display_id, previous=previous,
+                                               captured=captured, encoding_s=encoding_s)
         self.updated.set()
 
     async def act(self, command, observed: Frame):
         self.dispatch_metrics = {}
         if self.stopped.is_set():
             raise RuntimeError(self.reason)
-        latest = self.current
-        if command.point and command.window_id is None and not observed.same_grid(latest):
-            return "Display resized"
-        return await self.dispatch(command, latest)
+        if command.point:
+            latest = self.frames.get(command.display_id)
+            if not latest or not observed.same_grid(latest):
+                return "Display changed or disconnected"
+        return await self.dispatch(command, observed)
 
     async def latest(self, timeout: float = 8) -> Frame:
         try:
@@ -136,9 +138,9 @@ class Screen:
             raise TimeoutError(f"Timed out after {timeout:g}s waiting for the first display frame") from None
         raise RuntimeError(self.reason)
 
-    async def observe(self) -> tuple[Frame, dict | None]:
-        """Synthetic screens have no macOS app state."""
-        return await self.latest(), None
+    async def observe(self) -> tuple[tuple[Frame, ...], dict | None]:
+        await self.latest()
+        return tuple(self.frames.values()), None
 
 
 class UnavailableTarget(ValueError):
@@ -149,23 +151,19 @@ class View:
     def __init__(self, frame: Frame, budget: int, box: tuple[int, int, int, int] | None = None):
         self.frame = frame
         self.box = box or (0, 0, *frame.pixels.size)
-        self.is_crop = self.box != (0, 0, *frame.pixels.size)
+        self.is_detail = box is not None
         l, t, r, b = self.box
-        src = frame.detail if box and frame.detail is not None else frame.pixels
-        sx, sy = src.width / frame.pixels.width, src.height / frame.pixels.height
-        region = round(l * sx), round(t * sy), round(r * sx), round(b * sy)
-        self.size = fit(region[2] - region[0], region[3] - region[1], budget)
-        if src is frame.pixels and not self.is_crop and self.size == frame.pixels.size:
+        self.size = fit(r - l, b - t, budget)
+        if self.size == frame.pixels.size:
             self.jpeg = frame.source
             return
-        slot = "inspection" if box else "full"
+        slot = "inspection" if self.is_detail else "full"
         key = (*self.box, *self.size)
         cached = frame.views.get(slot)
         if cached and cached[0] == key:
             self.jpeg = cached[1]
             return
-        if self.is_crop:
-            src = src.crop(region)
+        src = frame.pixels.crop(self.box) if self.is_detail else frame.pixels
         if self.size != src.size:
             src = src.resize(self.size, Image.Resampling.LANCZOS)
         self.jpeg = _jpeg(src)
@@ -189,42 +187,65 @@ class View:
                 l + ceil((x + w) * (r - l) / width), t + ceil((y + h) * (b - t) / height))
 
 
-def action_views(frame, window, desktop):
-    """Spend more pixels on the only view of a covered or off-display target."""
-    if window is None:
-        return View(frame, 768), None
-    visible = desktop.get("target_visibility") == "visible"
-    return View(frame, 384), View(window, 768 if visible else 1024)
+def action_views(frames):
+    """Split the live visual budget evenly, keeping one full view per display."""
+    budget = min(768, 1536 // len(frames))
+    return tuple(View(frame, budget) for frame in frames)
+
+
+@dataclass(frozen=True)
+class PastView:
+    turn: int
+    number: int
+    display_id: int
+    thumbnail: Image.Image
+    jpeg: bytes
 
 
 class Keyframes:
-    """One instruction's visual history. Store JPEGs, never actionable views."""
+    """Keep up to four past images without retaining full decoded displays."""
 
     def __init__(self):
-        self.frames = deque(maxlen=4)
-        self.last = None
+        self.frames: deque[PastView] = deque(maxlen=4)
+        self.last: dict[int, PastView] = {}
 
-    def observe(self, turn, view) -> bool:
-        """Return whether the available recall choices changed."""
-        frame = view.frame
-        saved = False
-        if self.last:
-            previous, target, thumbnail, jpeg = self.last
-            if target != frame.window_id or _different(thumbnail, frame.thumbnail):
-                self.frames.append((previous, target, jpeg))
-                saved = True
-        self.last = turn, frame.window_id, frame.thumbnail, view.jpeg
-        return saved
+    def observe(self, turn, views) -> bool:
+        # recall TURN identifies one image. Favor the largest visual change
+        # when more than one display changed on the same turn.
+        current = {}
+        best = None
+        threshold = CHANGE_THRESHOLD
+        for number, view in enumerate(views, 1):
+            frame = view.frame
+            previous = self.last.get(frame.display_id)
+            current[frame.display_id] = PastView(turn, number, frame.display_id, frame.thumbnail, view.jpeg)
+            if previous and previous.thumbnail is not frame.thumbnail:
+                change = _difference(previous.thumbnail, frame.thumbnail)
+                if change > threshold:
+                    best, threshold = previous, change
+        self.last = current
+        if best:
+            self.frames.append(best)
+        return best is not None
+
+    def evidence(self, frames):
+        """Include one prior distinct view of a display still present at review."""
+        if self.frames:
+            previous = self.frames[-1]
+            for index, frame in enumerate(frames, 1):
+                if frame.display_id == previous.display_id and _difference(
+                        previous.thumbnail, frame.thumbnail) > CHANGE_THRESHOLD:
+                    return index, previous.jpeg
+        return None
 
     def describe(self):
         if not self.frames:
             return ""
-        choices = [f"{turn} {'window' if target is not None else 'display'}" for turn, target, _ in self.frames]
+        choices = [f"{item.turn} display {item.number}" for item in self.frames]
         return "Past views available via recall: " + ", ".join(choices) + ".\n"
 
     def get(self, turn):
-        for past, _, jpeg in self.frames:
-            if past == turn:
-                return jpeg
+        for item in self.frames:
+            if item.turn == turn:
+                return item
         raise ValueError("No saved view for that turn. Choose a listed turn.")
-

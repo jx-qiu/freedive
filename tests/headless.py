@@ -7,7 +7,6 @@ Only synthetic page pixels are sent to the configured vision model.
 import asyncio
 from collections import deque
 from contextlib import suppress
-from dataclasses import replace
 
 from agent.vision import Screen
 from .live_workspace import Boundary, inference_client, options, run_cases, run_skydive
@@ -23,7 +22,7 @@ for key in ("left", "right"):
 
 
 class WebKit(Screen):
-    """The display and focused window are two views of a single isolated page."""
+    """One synthetic display contains the isolated page."""
     dry_run = False
     document = None
     owned = 1
@@ -54,14 +53,13 @@ class WebKit(Screen):
         await self.context.route("**/*", local_only)
         self.page = await self.context.new_page()
         await self.page.goto(workspace.url)
-        self.current = self.keyboard_window = None
+        self.current = None
 
     async def observe(self):
         await asyncio.sleep(.08)
         jpeg = await self.page.screenshot(type="jpeg", quality=90)
         self.push(self.current.seq + 1 if self.current else 1, jpeg)
-        self.keyboard_window = replace(self.current, window_id=self.owned, views={})
-        return self.current, dict(keyboard_target="WebKit", target_visibility="visible", pending=len(self.pending))
+        return (self.current,), dict(pending=len(self.pending))
 
     async def dispatch(self, cmd, frame):
         if cmd.verb == "press":

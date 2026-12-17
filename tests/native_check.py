@@ -1,81 +1,74 @@
-"""Real Swift client, real WebSocket, gray frames, simulated input, no model."""
+"""Exercise the real Swift process and input FIFO on two synthetic displays."""
 
-import argparse
 import asyncio
 from unittest.mock import patch
 
 from agent.actions import Cursor, parse
 from agent.desktop import Desktop, _launch
-from agent.vision import View
+from agent.vision import action_views
 
 
-class Probe(Desktop):
-    """Collect dry-run results for assertions outside the agent loop."""
-
-    def _results(self, results):
-        for result in results:
-            self.results.put_nowait(result)
+async def fixture(binary, mode, **kwargs):
+    assert mode == "--preview"
+    return await _launch(binary, "--fixture", **kwargs)
 
 
 async def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--cursor", action="store_true", help="show the agent cursor on the main display")
-    demo = parser.parse_args().cursor
-
-    async def offline(binary, *args, **kwargs):
-        if args[args.index("--mode") + 1] != "dry-run":
-            raise AssertionError("This check requires a dry run")
-        if demo:
-            args += ("--overlay",)
-        return await _launch(binary, *args, "--no-capture", **kwargs)
-
-    with patch("agent.desktop._launch", offline):
-        async with Probe(execute=False) as screen:
-            screen.results = asyncio.Queue()
-            frame, desktop = await screen.observe()
-            if desktop["held"] or desktop["pending"] or desktop["keyboard_target"] or desktop["frontmost_app"]:
-                raise AssertionError("Expected idle input and no app metadata with capture disabled")
-            if any(low != high for low, high in frame.pixels.getextrema()):
-                raise AssertionError("Expected a plain synthetic image")
-            view = View(frame, 768)
-            lines = ("open TextEdit", "press cmd+n", "press cmd+a", "press cmd+f",
-                     "open Safari", "press cmd+l", "click 1 40 70", "double 1 40 70",
-                     "right 1 40 70", "drag 1 40 70 to 1 90 95", "down w", "down mouse1",
-                     "delta -5 15", "wait 50", "up mouse1", "up w",
-                     "hold 1 40 70 left 25", "hold 1 40 70 right 25",
-                     "press f2", "press 7", "press option+left", "hold shift+a+space 25",
-                     "type Test", "press enter", "scroll 0 -100",
-                     "open TextEdit", "press cmd+shift+t", "type print('Hello')", "press cmd+s",
-                     "press cmd+shift+g", "open Terminal", "press cmd+n", "type nano hello.py", "press enter",
-                     "type print('Hello')", "press ctrl+o", "press enter", "press ctrl+x", "press ctrl+c",
-                     "type python3 -m py_compile hello.py && python3 hello.py", "press enter")
-            if demo:
-                print("Move your mouse while the agent cursor visits four points. No clicks are posted.",
-                      flush=True)
-                w, h = view.size
-                lines = [f"move 1 {int(w*x)} {int(h*y)}" for x, y in
-                         ((.25, .35), (.75, .35), (.75, .65), (.25, .65))]
+    with patch("agent.desktop._launch", fixture):
+        async with Desktop(execute=False) as screen:
+            frames, state = await screen.observe()
+            assert [f.display_id for f in frames] == [11, 22] and screen.displays[22]["x"] < 0
+            assert state == {"held": [], "pending": 0}
+            assert all(low == high for f in frames for low, high in f.pixels.getextrema())
+            views = action_views(frames)
+            commands = (
+                "open TextEdit", "press cmd+n", "press cmd+a", "press cmd+f",
+                "open Safari", "press cmd+l", "click 1 40 70", "double 2 40 70",
+                "right 1 40 70", "drag 2 40 70 to 2 90 95", "down w", "down mouse1",
+                "delta -5 15", "wait 50", "up mouse1", "up w",
+                "hold 1 40 70 left 25", "hold 2 40 70 right 25",
+                "press f2", "press 7", "press option+left", "hold shift+a+space 25",
+                "type Test", "press enter", "move 2 10 10", "scroll 0 -100",
+                "open TextEdit", "press cmd+n", "type print('Hello')", "press cmd+s",
+                "open Terminal", "press cmd+n", "type python3 hello.py", "press enter",
+                "type Hello 世界", "press cmd+tab", "press cmd+space", "press escape",
+            )
             cursor = None
-            for index, line in enumerate(lines, 1):
-                cmd = parse(line, view, cursor=cursor)
-                error = await screen.act(cmd, frame)
+            for line in commands:
+                cmd = parse(line, views, cursor)
+                frame = screen.frames[cmd.display_id] if cmd.point else frames[0]
+                error = await screen.dispatch_and_wait(cmd, frame)
+                assert not error, (line, error)
                 if cmd.point:
-                    cursor = Cursor(None, frame.pixels.size, cmd.destination or cmd.point)
-                if error:
-                    raise AssertionError(f"{line} rejected by client: {error}")
-                if demo:
-                    await asyncio.sleep(1.7)
-                if index % 6 == 0 or index == len(lines):
-                    for sent in lines[(index - 1) // 6 * 6:index]:
-                        result = await asyncio.wait_for(screen.results.get(), 3)
-                        if not result["ok"]:
-                            raise AssertionError(f"{sent} failed: {result.get('error')}")
+                    cursor = Cursor(cmd.display_id, frame.pixels.size, cmd.destination or cmd.point)
+                if line == "down mouse1":
                     _, state = await screen.observe()
-                    expected = ["w", "mouse1"] if line == "down mouse1" else []
-                    if state["held"] != expected or state["pending"]:
-                        raise AssertionError(f"Unexpected native input state after {line}: {state}")
+                    assert state["held"] == ["w", "mouse1"]
+            for line in ("down w", "wait 250", "up w"):
+                await screen.act(parse(line, views), frames[0])
+            _, during = await screen.observe()
+            assert during["pending"] > 0
+            # Flood the FIFO during a wait. All commands must run in order.
+            for _ in range(20):
+                await screen.act(parse("press a", views), frames[0])
+            assert not await screen.dispatch_and_wait(parse("press b", views), frames[0])
+            _, after = await screen.observe()
+            assert after == {"held": [], "pending": 0}, after
+            await screen.dispatch_and_wait(parse("down shift", views), frames[0])
+            for line in ("wait 5000", "press a"):
+                await screen.act(parse(line, views), frames[0])
+            await screen.cancel_inputs()
+            _, after = await screen.observe()
+            assert after == {"held": [], "pending": 0} and not screen._pending
+        # A disconnect must preempt the native hold without waiting for its deadline.
+        async with asyncio.timeout(3):
+            async with Desktop(execute=False) as other:
+                frames, _ = await other.observe()
+                await other.act(parse("hold a 5000", views), frames[0])
+                _, during = await other.observe()
+                assert during["pending"] == 1
 
-    print(f"Native check passed · synthetic frame and {len(lines)} dry-run acknowledgments")
+    print("Native check passed · two synthetic displays, simulated input, FIFO and interruption")
 
 
 if __name__ == "__main__":

@@ -14,6 +14,8 @@ make live
 
 The banner shows `persistent vLLM`. Live mode, preview, and the benchmark runners all connect to `/v1/skydive`. The client sends the optional bearer token on each connection. Planning, summarization and completion review each open a fresh context on the same gateway and close it when the call finishes.
 
+Use the gateway from this revision for multi-display sessions. Older gateways cap a request at three images. The serving engine needs room for one image per active display plus up to two extra images for detail and recall. Update the middleware and restart the server when it is idle if it still enforces the old cap.
+
 ## Prepare a server
 
 The gateway runs in the vLLM Python API process. It uses private vLLM 0.35.0 APIs and the DeepSeek chat template. Recheck the turn delimiters, image offsets and cancellation behavior before changing the model or vLLM version.
@@ -31,10 +33,10 @@ The probe sends synthetic color cards. It checks visual continuity, reuse of an 
 
 ## What persists
 
-The native client captures the display continuously during the instruction. Each completed generation can start another observation while the native queue is executing earlier commands. The agent uses the latest available images and reports held inputs, queue depth and the last requested cursor location. Earlier inputs may still be pending or invisible in the images. It never feeds video into an ongoing decode.
+The native client captures each active display continuously during the instruction. Each completed generation can start another observation while the native queue is executing earlier commands. The agent uses the latest available images and reports held inputs, queue depth and the real pointer when idle or its requested destination when busy. Earlier inputs may still be pending or invisible in the images. It never feeds video into an ongoing decode.
 
 - One WebSocket owns one resumable vLLM generation request per context window. The first turn includes the instructions, goal, working memory and current images. Later turns append new events and observation metadata through `StreamingInput`.
-- For each current image slot, the client compares the window identity, crop, dimensions and exact JPEG bytes with the previous turn. An unchanged slot becomes a short text marker. A recalled historical image always travels in full. A new window starts with full current images.
+- For each current image slot, the client compares the display identity, crop, dimensions and exact JPEG bytes with the previous turn. An unchanged slot becomes a short text marker. A recalled historical image always travels in full. A new window starts with full current images.
 - The single `--watermark` defaults to 0.80. For the tested 307,200-token deployment, the summarizer starts at 245,760 tokens of accumulated context, including visual tokens. The text memory budget limits the history included when rebuilding a window.
 - With two slots, the agent keeps acting while a separate text-only stream summarizes a snapshot. At the next boundary after it finishes, the agent publishes the summary, retains intervening events and reopens the stream. The new window still incurs prefill latency. With one slot, the agent releases its request before summarizing.
 - The gateway reserves 4,096 output tokens before admitting an update. If the update cannot fit, it declines it before decoding. The client finishes compaction and observes again. A first observation that cannot fit is an error.

@@ -147,12 +147,12 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((pressed.verb, pressed.args), ("press", ("enter",)))
         self.assertIn(f"sent: type {text}\n", model.requests[1][1])
 
-    async def test_changing_goal_and_app_only_changes_the_supplied_data(self):
+    async def test_changing_goal_only_changes_the_supplied_data(self):
         # Hold observations and model replies fixed. Compare the actual planning,
         # action and review requests, including image selection.
-        async def requests(goal, app):
-            self.screen.keyboard_window = Frame.decode(1, jpeg(), window_id=27)
-            self.screen.observe = AsyncMock(return_value=(self.screen.current, {"keyboard_target": app}))
+        self.screen.push(1, jpeg("blue"), display_id=27)
+
+        async def requests(goal):
             model = Model(["seen Ready\ndone Verified"])
             with (closing(Memory(":memory:", "test", goal)) as memory,
                   patch.object(Frame, "age_ms", 0),
@@ -163,15 +163,14 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
                 system, prompt, *images = call.args
                 prompt = call.kwargs.pop("prefix", "") + prompt
                 self.assertIn(f"Goal: {goal}\n", prompt)
-                prompt = prompt.replace(f"Goal: {goal}\n", "Goal: <goal>\n").replace(app, "<app>")
+                prompt = prompt.replace(f"Goal: {goal}\n", "Goal: <goal>\n")
                 result.append((system, prompt, images, call.kwargs))
             return result
 
-        baseline = await requests("Check the shape color.", "DrawingPad")
-        for goal, app in [("Compile hello world.", "Terminal"), ("Play Minecraft at mcjs.link.", "Safari"),
-                          ("Sort the work queue by budget.", "Harbor Desk")]:
+        baseline = await requests("Check the shape color.")
+        for goal in ["Compile hello world.", "Play Minecraft at mcjs.link.", "Sort the work queue by budget."]:
             with self.subTest(goal=goal):
-                self.assertEqual(await requests(goal, app), baseline)
+                self.assertEqual(await requests(goal), baseline)
 
     async def test_seen_carries_facts_across_screens_without_counting_as_an_action(self):
         model = Model(["seen The badge nu", "mber is 72.\nclick 1 20 40\n", lambda: self.screen.push(2, jpeg("black"))],
@@ -404,86 +403,90 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
                          ["click 1 10 20", "click 1 30 40"])
         self.assertEqual(model.closed, 1)
 
-    async def test_review_refreshes_covered_target_despite_unrelated_display_change(self):
-        old = Frame.decode(1, jpeg(), window_id=33)
-        new = Frame.decode(2, jpeg("black"), window_id=33)
-        windows = iter([old, new])
+    async def test_each_action_uses_its_own_display_and_review_refreshes_all_of_them(self):
+        self.screen.push(7, jpeg("blue"), display_id=42)
+        self.screen.push(2, jpeg("green"), display_id=17)
 
-        async def observe():
-            self.screen.keyboard_window = next(windows)
-            return self.screen.current, {"keyboard_target": "Editor"}
+        def update():
+            self.screen.push(3, jpeg("red"), display_id=17)
+            self.screen.push(2, jpeg("black"))
 
-        self.screen.observe = observe
-        model = Model(["done Saved\n", lambda: self.screen.push(2, jpeg("blue"))])
-        self.assertEqual(await self.agent(model).run(), "Saved")
+        model = Model(["click 3 10 20\nmove 1 30 40\nclick 2 50 60"], ["done Saved\n", update])
+        agent = self.agent(model)
+        self.assertEqual(await agent.run(), "Saved")
+        self.assertEqual([(cmd.display_id, frame.display_id, frame.seq)
+                          for (cmd, frame), _ in self.screen.dispatch.await_args_list],
+                         [(17, 17, 2), (0, 0, 1), (42, 42, 7)])
+        self.assertEqual([d["display_id"] for d in agent.metrics[0]["displays"]], [0, 42, 17])
+        self.assertEqual([a["display_id"] for a in agent.metrics[0]["actions"]], [17, 0, 42])
+        self.assertEqual(model.requests[0][2], (jpeg(), jpeg("blue"), jpeg("green")))
         _, prompt, images = model.checks[-1]
-        self.assertEqual(images, (jpeg("blue"), new.source))
-        self.assertIn("Image 2: keyboard window", prompt)
-        self.assertIn('"keyboard_target":"Editor"', prompt)
-        self.assertNotIn("Image 2 changed", prompt)
+        self.assertEqual(images, (jpeg("black"), jpeg("blue"), jpeg("red")))
+        self.assertIn("Image 2: display 2", prompt)
+        self.assertIn("Image 3: display 3", prompt)
 
-    async def test_replaced_window_is_not_evidence_for_completion(self):
-        windows = iter([11, 12, 12, 12])
+    async def test_drag_between_displays_keeps_one_pressed_button(self):
+        self.screen.push(7, jpeg("blue"), display_id=42)
+        model = Model(["move 2 50 60\ndown mouse1\nmove 1 10 20\nup mouse1"], ["done Moved"])
+        self.assertEqual(await self.agent(model).run(), "Moved")
+        self.assertEqual([(cmd.verb, cmd.display_id, cmd.point)
+                          for (cmd, _), _ in self.screen.dispatch.await_args_list],
+                         [("move", 42, (50, 60)), ("down", 42, (50, 60)),
+                          ("move", 0, (10, 20)), ("up", None, None)])
+        self.assertIn("cursor 1 10 20", model.requests[1][1])
 
-        async def observe():
-            self.screen.keyboard_window = Frame.decode(1, jpeg(), window_id=next(windows))
-            return self.screen.current, {"keyboard_target": "Editor"}
+    async def test_unplugged_display_is_never_replaced_with_a_different_one(self):
+        self.screen.push(1, jpeg("blue"), display_id=35)
 
-        self.screen.observe = observe
-        model = Model(["done First"], ["done Second"])
+        def swap():
+            del self.screen.frames[35]
+            self.screen.push(1, jpeg("red"), display_id=43)
+
+        model = Model(["click 2 ", swap, "10 20\nmove 1 5 6"], ["done Done"])
+        self.assertEqual(await self.agent(model).run(), "Done")
+        self.screen.dispatch.assert_awaited_once()
+        self.assertEqual(self.screen.dispatch.await_args.args[0].line, "move 1 5 6")
+        self.assertIn("skipped: command 1 (click)", model.requests[1][1])
+
+    async def test_review_retries_if_display_configuration_changed(self):
+        model = Model(["done First\n", lambda: self.screen.push(1, jpeg("blue"), display_id=47)],
+                      ["done Second"])
         self.assertEqual(await self.agent(model).run(), "Second")
-        self.assertIn("Keyboard window changed during final check", model.requests[1][1])
+        self.assertIn("Display configuration changed during final check", model.requests[1][1])
         self.assertEqual([call[0] for call in model.checks], [REVIEW])
 
-    async def test_review_evidence_depends_on_window_change_regardless_of_action(self):
-        first = Frame.decode(1, jpeg(), window_id=33)
-        last = Frame.decode(2, jpeg("black"), window_id=33)
-        other = Frame.decode(3, jpeg("black"), window_id=44)
-        minor = Frame.decode(4, jpeg(patch=(40, 40, 45, 45)), window_id=33)
-
-        async def observe():
-            self.screen.keyboard_window = next(windows)
-            return self.screen.current, {"keyboard_target": "Editor"}
-
-        self.screen.observe = observe
-        for action in ("move 2 20 20\nscroll 0 120", "press pagedown", "drag 1 10 10 to 1 10 90", "click 2 90 60", ""):
-            with self.subTest(action=action):
-                windows = iter([first, last, last])
-                model = Model([action], ["done Read"])
-                agent = self.agent(model)
-                await agent.run()
-                self.assertEqual(len(model.requests[1][2]), 2)
-                for _, prompt, _ in model.requests + model.checks:
-                    self.assertNotIn("changed in box", prompt)
-                    self.assertNotIn("No visible change", prompt)
-                _, prompt, images = model.checks[-1]
-                self.assertEqual(images[1:], (last.source, first.source))
-                self.assertIn("Image 3: earlier view of the same window. Image 2 is current.", prompt)
-                self.assertEqual(agent.metrics[-1]["review"][0]["images"], 3)
-
-        for target in (first, other, minor):
-            windows = iter([first, target, target])
-            model = Model(["move 2 20 20\nscroll 0 120"], ["done Read"])
-            await self.agent(model).run()
-            _, prompt, images = model.checks[-1]
-            self.assertEqual(images[1:], (target.source,))
-            self.assertNotIn("Image 3", prompt)
-
-        # Minor edits leave the source view useful. Replace it on the next
-        # substantial transition and clear it when changing windows.
-        for third, expected in ((last, (last.source, first.source)),
-                                (minor, (minor.source, last.source)), (other, (other.source,))):
-            windows = iter([first, last, third, third])
-            model = Model(["move 2 20 20\nscroll 0 120"], ["press down"], ["done Read"])
-            await self.agent(model).run()
-            self.assertEqual(model.checks[-1][2][1:], expected)
-            self.assertTrue(all(len(request[2]) == 2 for request in model.requests))
-
-        # A shared desktop can already have a window from a different instruction.
-        windows = iter([first, first])
+    async def test_review_keeps_the_last_significantly_changed_display_through_small_edits(self):
+        self.screen.push(1, jpeg("black"), display_id=33)
+        model = Model([lambda: self.screen.push(2, jpeg(), display_id=33)],
+                      [lambda: self.screen.push(3, jpeg(patch=(40, 40, 45, 45)), display_id=33)],
+                      ["done Read"])
+        agent = self.agent(model)
+        await agent.run()
+        self.assertTrue(all(len(request[2]) == 2 for request in model.requests))
+        _, prompt, images = model.checks[-1]
+        self.assertEqual(images, (jpeg(), jpeg(patch=(40, 40, 45, 45)), jpeg("black")))
+        self.assertIn("Image 3: earlier view of display 2. Image 2 is current.", prompt)
+        self.assertEqual(agent.metrics[-1]["review"][0]["images"], 3)
+        # A new instruction on the same desktop has independent visual history.
         model = Model(["done Read"])
         await self.agent(model).run()
         self.assertEqual(len(model.checks[-1][2]), 2)
+
+    async def test_queued_relative_inputs_use_the_requested_position_then_resume_at_real_cursor(self):
+        self.screen.push(1, jpeg("blue"), display_id=21)
+        frames = tuple(self.screen.frames.values())
+        self.screen.observe = AsyncMock(side_effect=[
+            (frames, {"pending": 0, "cursor": (21, 70, 60)}),
+            (frames, {"pending": 1, "cursor": (21, 70, 60)}),
+            (frames, {"pending": 0, "cursor": (0, 1, 2)}),
+            (frames, {"pending": 0, "cursor": (0, 1, 2)}),
+        ])
+        model = Model(["delta 4 8"], ["delta 0 5"], ["done Moved"])
+        self.assertEqual(await self.agent(model).run(), "Moved")
+        self.assertEqual([(cmd.display_id, cmd.point) for (cmd, _), _ in self.screen.dispatch.await_args_list],
+                         [(21, (74, 68)), (21, (74, 73))])
+        for request, expected in zip(model.requests, ["cursor 2 70 60", "cursor 2 74 68", "cursor 1 1 2"]):
+            self.assertIn(expected, request[1])
 
     async def test_changed_screen_goes_to_reviewer_without_cancelling_done(self):
         model = Model(["done First\n", lambda: self.screen.push(2, jpeg("black"))])
@@ -504,9 +507,9 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
                 with Image.open(BytesIO(image)) as view:
                     sizes[-1].append(view.size)
         self.assertEqual(sizes, [[(320, 200)], [(320, 200), (80, 50)], [(320, 200)]])
-        self.assertIn("Image 2: detail of display, 80x50 pixels.", model.requests[1][1])
+        self.assertIn("Image 2: detail of display 1, 80x50 pixels.", model.requests[1][1])
 
-    async def test_recalled_frame_is_read_only_and_expires_before_review(self):
+    async def test_recalled_frame_is_read_only_and_expires_before_next_turn(self):
         model = Model([lambda: self.screen.push(2, jpeg("black"))],
                       ["recall 1"], ["click 2 10 20"], ["done Compared"])
         agent = self.agent(model, turns=4)
@@ -517,24 +520,23 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Image 2: past view from turn 1, read-only", model.requests[2][1])
         self.assertEqual(agent.metrics[2]["recalled_turn"], 1)
         self.assertEqual(model.requests[3][2], (jpeg("black"),))
-        self.assertEqual(model.checks[-1][2], (jpeg("black"),))
+        self.assertEqual(model.checks[-1][2], (jpeg("black"), jpeg()))
         self.screen.dispatch.assert_not_awaited()
 
-    async def test_recall_adds_only_one_historical_window_and_never_targets_it(self):
-        windows = iter([11, 12, 12, 12, 12])
-
-        async def observe():
-            ident = next(windows)
-            color = "black" if ident == 11 else "blue"
-            self.screen.keyboard_window = Frame.decode(1, jpeg(color), window_id=ident)
-            return self.screen.current, {"keyboard_target": "Editor"}
-
-        self.screen.observe = observe
-        model = Model([], ["recall 1"], ["click 3 2 2"], ["done Checked"])
+    async def test_secondary_detail_remains_actionable_alongside_read_only_recall(self):
+        self.screen.push(1, jpeg("black"), display_id=49)
+        model = Model([lambda: self.screen.push(2, jpeg("yellow"), display_id=49)],
+                      ["inspect 2 10 20 80 50\nrecall 1"], ["click 4 2 2\nclick 3 5 6"], ["done Checked"])
         await self.agent(model, turns=4).run()
-        self.assertEqual(model.requests[2][2], (jpeg(), jpeg("blue"), jpeg("black")))
-        self.assertEqual(model.checks[-1][2], (jpeg(), jpeg("blue")))
-        self.screen.dispatch.assert_not_awaited()
+        _, prompt, images = model.requests[2]
+        self.assertEqual(len(images), 4)
+        self.assertEqual(images[:2], (jpeg(), jpeg("yellow")))
+        self.assertEqual(images[3], jpeg("black"))
+        self.assertIn("Image 3: detail of display 2", prompt)
+        self.assertIn("Image 4: past view from turn 1, read-only", prompt)
+        self.screen.dispatch.assert_awaited_once()
+        command, frame = self.screen.dispatch.await_args.args
+        self.assertEqual((command.display_id, frame.display_id, command.point), (49, 49, (15, 26)))
 
     async def test_crop_and_full_display_keep_independent_coordinates(self):
         for number, point in ((1, (5, 6)), (2, (15, 26))):
@@ -545,7 +547,7 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
                 self.screen.dispatch.assert_awaited_once()
                 command = self.screen.dispatch.await_args.args[0]
                 self.assertEqual(command.point, point)
-                self.assertIsNone(command.window_id)
+                self.assertEqual(command.display_id, 0)
 
     async def test_batches_can_span_focus_changes_and_use_the_same_frame(self):
         model = Model(["open Editor\npress cmd+n\ntype example\npress enter"],
@@ -566,7 +568,7 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([m["frame"] for m in agent.metrics], [1, 3])
         system, prompt, images = model.requests[1]
         self.assertIn("Observations can lag", system)
-        self.assertIn(f"Frame age at request ~{agent.metrics[1]['frame_age_ms']} ms", prompt)
+        self.assertIn(f"Image 1: display 1, ~{agent.metrics[1]['frame_age_ms']} ms old", prompt)
         self.assertLess(agent.metrics[1]["frame_wait_ms"], 100)
         with Image.open(BytesIO(images[0])) as image:
             self.assertEqual(image.getpixel((0, 0)), (0, 0, 0))

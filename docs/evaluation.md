@@ -2,11 +2,11 @@
 
 See the [current benchmark](benchmarks.md) for the 28-task suite and latest results. This page records earlier evaluations on the original 13 dashboard tasks. The command below selects that subset under today's stricter checks.
 
-The [task definitions and scoring rules](../tests/workspace.py) run against a [local dashboard](../tests/workspace.html) in a new Safari window. The browser reports its state to a temporary server on loopback. Only the test runner receives that state. The agent sees its normal desktop and keyboard window, with the same instructions it uses for other tasks.
+The [task definitions and scoring rules](../tests/workspace.py) run against a [local dashboard](../tests/workspace.html) in a new Safari window. The browser reports its state to a temporary server on loopback. Only the test runner receives that state. The agent sees all active displays, with the same instructions it uses for other tasks.
 
 ## Reproduce
 
-Run from the project root with the forwarded [vLLM gateway](sessions.md) available. The following command sends real display and window images to the configured endpoint. A localhost forward may lead to a remote machine. Hide sensitive content first and leave the test window alone. The current runner sends background input to Safari.
+Run from the project root with the forwarded [vLLM gateway](sessions.md) available. The following command sends images of all displays to the configured endpoint. A localhost forward may lead to a remote machine. Hide sensitive content first and leave the test window alone. The current runner controls Safari using the real pointer and keyboard. Physical input interrupts it.
 
 ```sh
 make setup .build/fixture-guard

@@ -1,9 +1,7 @@
-"""Paired native latency benchmark. The only visible pixels sent are the guarded Safari fixture."""
+"""Foreground benchmark with desktop pixels outside the visible fixture masked."""
 import asyncio
-from dataclasses import replace
 from io import BytesIO
 from time import monotonic
-from unittest.mock import patch
 
 from PIL import Image
 
@@ -12,36 +10,35 @@ from tests import live_workspace as suite
 
 
 class MaskedSafari(suite.Safari):
-    mask = None
-    guard_seconds = 0.
+    def visible_box(self, frame):
+        return suite.pixel_box(self.displays[frame.display_id], self.fixture["content"])
+
+    def masked(self, frame):
+        pixels = Image.new("RGB", frame.pixels.size, "#707070")
+        visible = self.visible_box(frame)
+        if visible[2] > visible[0] and visible[3] > visible[1]:
+            pixels.paste(frame.pixels.crop(visible), visible)
+        for rect in self.fixture["covers"]:
+            cover = suite.pixel_box(self.displays[frame.display_id], rect, outward=True)
+            if cover[2] > cover[0] and cover[3] > cover[1]:
+                pixels.paste("#707070", cover)
+        data = BytesIO()
+        pixels.save(data, format="JPEG", quality=90)
+        return Frame.decode(frame.seq, data.getvalue(), display_id=frame.display_id,
+                            captured=frame.captured, received=frame.local_time + frame.encoding_ms / 1000,
+                            encoding_s=frame.encoding_ms / 1000)
+
+    async def check(self):
+        start = monotonic()
+        fixture = await super().check()
+        self.observation_metrics["guard_ms"] = round((monotonic() - start) * 1000, 2)
+        return fixture
 
     async def observe(self):
-        self.guard_seconds = 0.
-        frame, state = await super().observe()
-        self.observation_metrics["guard_ms"] = round(self.guard_seconds * 1000, 2)
-        if not self.workspace:
-            return frame, state  # Local setup only, before the agent starts.
-        window = self.keyboard_window
-        if not window or window.window_id != self.owned or state["keyboard_target"] != "Safari":
-            raise suite.Boundary("window_changed")
-        if self.mask is None or self.mask.pixels.size != frame.pixels.size:
-            data = BytesIO()
-            Image.new("RGB", frame.pixels.size, "#707070").save(data, format="JPEG")
-            self.mask = Frame.decode(0, data.getvalue())
-        display = replace(self.mask, seq=frame.seq, captured=frame.captured,
-                          local_time=frame.local_time, encoding_ms=frame.encoding_ms)
-        fields = ("keyboard_target", "target_visibility", "held", "pending", "input_failed")
-        return display, {key: state[key] for key in fields if key in state}
-
-    async def guard(self, *args):
-        start = monotonic()
-        try:
-            return await _guard(*args)
-        finally:
-            self.guard_seconds += monotonic() - start
-
-
-_guard = suite.fixture_guard
+        frames, state = await super().observe()
+        masked = await asyncio.to_thread(lambda: tuple(self.masked(frame) for frame in frames))
+        fields = ("held", "pending", "input_failed")
+        return masked, {key: state[key] for key in fields if key in state}
 
 
 async def main(args):
@@ -49,8 +46,7 @@ async def main(args):
         raise ValueError("Specify only browser fixtures")
     model = suite.inference_client(args)
     async with MaskedSafari(execute=True) as screen:
-        with patch.object(suite, "fixture_guard", screen.guard):
-            return await suite.run_cases(screen, model, args)
+        return await suite.run_cases(screen, model, args)
 
 
 if __name__ == "__main__":
