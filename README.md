@@ -152,7 +152,7 @@ A detail inspection temporarily replaces image 2 with a crop. The display stream
 
 At the end of a generation the planner uses the newest available images, even if they predate the last input. It never waits for an action acknowledgment or a redraw. Startup requires a display frame, and a blank model response explicitly requests a newer one. A stalled window stream can still trigger a capture refresh independently of input.
 
-The model gets separate estimated ages for the display and keyboard window and the time since the last input was sent. It locates changes visually and can issue `wait 200` to check again. The [paired Safari benchmark](docs/phase2b.md) measures observation latency, image age and verified task completion.
+The model gets separate estimated ages for the display and keyboard window and the time since the last input was sent. By default it ends the batch to observe immediately, even if earlier inputs are still pending. It can use `wait MS` when the task requires a specific delay. The [paired Safari benchmark](docs/phase2b.md) measures observation latency, image age and verified task completion.
 
 ## Agent design
 

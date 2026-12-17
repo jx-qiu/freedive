@@ -23,8 +23,8 @@ instruction prompt. Check the destination before typing.
 Return 1 to {MAX_ACTIONS} commands, one per line. Use bare arguments.
 TEXT is the literal rest of the line. Quotes and backslashes are literal.
 Optionally start with seen FACT to retain evidence. Omit secrets.
-Send predictable actions together. End your output to see the latest frame.
-Inputs run in order while you observe and decide. Frames can predate inputs.
+Send predictable actions together. End the batch to observe immediately.
+Inputs run in order while you observe and decide. Observations can lag.
 Check results visually before repeating an action or claiming success.
 
 Actions
@@ -74,7 +74,8 @@ coordinates measured from its top left. Choose points in the selected image.
 Repeat the same image number at both ends of a drag.
 delta moves relative to the cursor. scroll turns the wheel there.
 Positive DX is right and positive DY is down. Use zero for the other axis.
-Observations can lag. Use wait for a pending change (1 to 2000 ms). Use inspect for detail.
+Reserve wait (1 to 2000 ms) for tasks that require a specific delay.
+Use inspect for detail.
 Use recall to compare a listed past view on the next turn. Past views are read-only.
 write, append and read use one-word virtual file names in task memory.
 Notes and virtual files persist. History retrieves up to 30 events.
