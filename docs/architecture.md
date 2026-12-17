@@ -1,22 +1,29 @@
 # How freedive works
 
-The model chooses actions from screenshots. Python checks each command and keeps the task history. The Mac client captures displays and posts input.
+The Mac captures displays and executes inputs. A [server-side agent](../server/__main__.py) decodes video, prepares observations, manages task history and checks the model’s commands. One agent controls all displays.
+
+```text
+Mac (Swift + Python)      WebRTC                    Agent server                 vLLM
+ScreenCaptureKit   ────── H.264 per display ──────▶ latest decoded frames
+panel, receipts    ────── data channel ───────────▶ agent loop ─── observations ─▶ gateway
+Quartz executor    ◀───── data channel ──────────── parser     ◀── command text ──┘
+```
 
 A **turn** pairs a desktop observation with one model reply. A **session** can span many turns and multiple user instructions.
 
-To follow one turn without sharing your screen, run `make demo`. In the [scripted search](../tests/demo_server.py), the agent types `Jev`, clicks Search and checks the results on a later turn. The [demo](../tests/demo.py) uses the same Python loop as live mode, with a local test window and scripted replies in place of the desktop and model server.
+Use `make rtc-probe` to exercise WebRTC with synthetic displays. For an offline example, run `make demo`. In the [scripted search](../tests/demo_server.py), the agent types `Jev`, clicks Search and checks the results on a later turn. The [demo](../tests/demo.py) uses the same Python loop as live mode, with a local test window and scripted replies in place of the desktop and model server.
 
 ## Follow a live instruction
 
 ### 1. Read the goal
 
-[The session controller](../agent/__main__.py) receives an instruction from the [Mac panel](../native/Client/InstructionPanel.swift) over a private pipe. The panel hides before the agent starts work. [The agent loop](../agent/loop.py) normally asks the model for actions on the first observation. With `--plan`, it first requests a short text plan. Only the action stream can drive the desktop.
+The [Mac client](../rtc/client.py) authenticates to the [signaling service](webrtc.md) with a token. It sends the instruction from the [panel](../native/Client/InstructionPanel.swift) or preview terminal and the display layout over an ordered WebRTC data channel. The panel hides before the agent starts work. [The agent loop](../agent/loop.py) normally asks the model for actions on the first observation. With `--plan`, it first requests a short text plan. Only the action stream can drive the desktop.
 
 ### 2. Capture the desktop
 
-[ScreenCaptureKit](../native/Client/Capture.swift) keeps the latest frame of each active, unmirrored display at up to 30 frames per second. At the start of a turn, [the Python client](../agent/desktop.py) requests those frames over a pipe. The model gets one snapshot per turn, even while capture continues.
+[ScreenCaptureKit](../native/Client/Capture.swift) captures each active, unmirrored display at up to 30 frames per second. [VideoToolbox](../native/Client/VideoEncoder.swift) encodes H.264 in hardware. A [Python relay](../rtc/media.py) uses aiortc to send the encoded packets on one WebRTC track per display. Each frame carries the display ID, sequence number, capture time and sampled input state. On idle displays the Mac repeats frames and records when ScreenCaptureKit last confirmed unchanged pixels.
 
-The [Swift renderer](../native/Client/ImageRenderer.swift) uses Core Image with Metal when available. It encodes a JPEG for the model and makes a 128 × 80 grayscale thumbnail for change detection. Python forwards the desktop JPEGs without decoding them.
+The server decodes video continuously. At each turn, [RemoteScreen](../server/screen.py) selects the latest sample per display, makes a 128 × 80 grayscale thumbnail for change detection and prepares a model-sized JPEG. It reuses processed pixels across idle repeats and makes close-ups from the decoded source.
 
 | View | Size limit | Purpose |
 | --- | --- | --- |
@@ -24,23 +31,23 @@ The [Swift renderer](../native/Client/ImageRenderer.swift) uses Core Image with 
 | Each display | 1,536 tiles of 32 × 32 pixels | Show the entire display, main display first |
 | Optional close-up | 2,048 additional tiles | Show a detailed region for the next turn |
 
-Each display has its own size allowance. The renderer counts tiles to decide how much to resize an image. The model counts visual tokens separately.
+Each display has its own size allowance. The server counts tiles to decide how much to resize an image. The model counts visual tokens separately.
 
 ### 3. Send the observation
 
-The [inference client](../agent/persistent.py) opens a WebSocket to the [gateway](../gateway/skydive_gateway.py). The gateway keeps a single vLLM request open across turns. It appends new observations between replies through vLLM's `StreamingInput`.
+On the server, the [inference client](../agent/persistent.py) opens a WebSocket to the [gateway](../gateway/skydive_gateway.py). The gateway keeps a single vLLM request open across turns. It appends new observations between replies through vLLM's `StreamingInput`.
 
 The first turn includes the operating instructions, current goal, text history, numbered images and display sizes. Later turns add new events and images. They repeat display sizes when the display count or dimensions change. The model sees the measured cursor when available, plus any held inputs, pending commands and input failures.
 
-If an image's number, display, crop, dimensions and JPEG bytes all match the previous turn, Python sends an “unchanged” label. It sends full images after a pause, at the start of a new context and for explicitly recalled views.
+If an image's number, display, crop, dimensions and JPEG bytes all match the previous turn, the agent sends an “unchanged” label to the model. The Mac continues streaming video. The agent sends full images after a pause, at the start of a new context and for explicitly recalled views.
 
 ### 4. Act while the reply is arriving
 
 The model can send up to six [action lines](actions.md) per reply. The [parser](../agent/actions.py) checks each line as it arrives. If a final line lacks a newline, the agent waits for the gateway to confirm success before using it. A connection failure stops the instruction without replaying earlier inputs.
 
-For a click, [Python](../agent/vision.py) converts the model's image coordinates into capture pixels. [Swift](../native/Client/Display.swift) uses the display's scale and origin to convert those pixels into global macOS coordinates. The [input executor](../native/Client/InputExecutor.swift) posts tagged Quartz events in order. For typing, it uses the current keyboard layout with a Unicode fallback.
+For a click, the [server](../agent/vision.py) converts the model’s image coordinates into capture pixels and sends the command with its source display, frame sequence and action ID over the data channel. [Swift](../native/Client/Display.swift) uses the display's scale and origin to convert those pixels into global macOS coordinates. The [input executor](../native/Client/InputExecutor.swift) posts tagged Quartz events in order. For typing, it uses the current keyboard layout with a Unicode fallback.
 
-Python waits for an acknowledgment once 12 commands are outstanding. The next observation can arrive while earlier actions are still running. Even after the executor acknowledges a click, the app may take time to redraw or ignore the click entirely.
+The server allows up to 12 outstanding commands. After short actions it waits up to 200 ms for receipts and a frame captured or confirmed after execution. Observations can overlap holds and drags. A receipt reports the executor’s outcome on the Mac. Only a later observation can show how the app responded.
 
 ### 5. Check the result
 
@@ -50,7 +57,9 @@ The model can request another observation, send more actions, ask for help with 
 
 The [event tap](../native/Client/Takeover.swift) recognizes the agent's tagged events and pauses live control on physical input. A [desktop lock](../native/Client/DesktopAccess.swift) also suspends capture and execution. The [native client](../native/Client/Client.swift) clears the queue and releases held keys and buttons. It cannot take back events already posted to macOS.
 
-The WebSocket reader lets any reply finish while discarding unsent commands. On resume, Python checks the connection and sends recent dispatch records, an interruption notice and fresh images. If the connection expired, Python rebuilds context from saved text and the current screen. See [session controls](usage.md) for how to resume or change the instruction.
+On resume, the Mac sends a fresh layout with a new sequence of frames. A counter (`epoch`) increments each time capture starts and lets both sides discard old frames, actions and receipts. The agent discards unsent commands and checks its vLLM connection. It sends an interruption notice, recent dispatch records and fresh images, rebuilding context from task memory if the inference window expired.
+
+Loss of the WebRTC connection ends control. The Mac releases held inputs locally. The server also stops if a display delivers no usable video for eight seconds during active control. Check the desktop before [starting another session](usage.md).
 
 ## How long tasks fit in memory
 
@@ -60,11 +69,11 @@ The agent keeps three kinds of history with different lifetimes.
 | --- | --- | --- |
 | Model context | The conversation and images in the active vLLM request | A new context starts after compaction or recovery from a lost connection. |
 | [Visual history](../agent/vision.py) | Up to four earlier views in process memory | On a substantial scene change, the agent saves the previous view of the display that changed most. |
-| [Task memory](../agent/memory.py) | The goal, prior requests, actions, notes, virtual files and summaries in SQLite | Each new instruction becomes the current goal. A later process can reopen this history with `--task-id`. |
+| [Task memory](../agent/memory.py) | The goal, prior requests, actions, notes, virtual files and summaries in SQLite | Each new instruction becomes the current goal. With `--state-dir` on the server, a later session can reopen it using `--task-id`. Otherwise it lives in memory for one connection. |
 
 Within one context, Python sends retrieved text and feedback without repeating the model's own commands. When rebuilding context it groups repeated commands and errors. The default `--budget` allows 12,000 estimated tokens for text memory at three UTF-8 bytes each. This excludes images, system instructions, turn metadata and model output.
 
-**Compaction** replaces older conversation with a summary. It begins at 80% of the model's context capacity by default (`--watermark 0.80`), including image tokens.
+**Compaction** replaces older conversation with a summary. It begins at 80% of the model's context capacity by default, including image tokens.
 
 - With two available sequence slots, a separate text stream summarizes earlier events while the agent keeps acting.
 - With one slot, the agent releases the action request before summarizing.

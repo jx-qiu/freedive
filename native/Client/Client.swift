@@ -10,22 +10,30 @@ struct Request: Decodable {
     let op: String
     var id: Int?
     var display: UInt32?
+    var sourceDisplay: UInt32?
+    var seq: Int?
     var line: String?
     var message: String?
     var inspection: Inspection?
     var original: Bool?
 }
 
-/// Keep JPEG writes off the main thread so the event tap can always preempt input.
+/// Headers and their binary payloads form a single ordered message on the pipe.
 private let output = DispatchQueue(label: "skydive.output")
-private func send(_ fields: [String: Any], images: [Data] = []) {
+func send(_ fields: [String: Any], images: [Data] = [], written: (@Sendable () -> Void)? = nil) {
     var data = try! JSONSerialization.data(withJSONObject: fields)
     data.append(10)
     let header = data
     output.async {
         let stream = FileHandle.standardOutput
-        stream.write(header)
-        for data in images { stream.write(data) }
+        do {
+            try stream.write(contentsOf: header)
+            for data in images { try stream.write(contentsOf: data) }
+        } catch {
+            // ClientMain handles SIGPIPE on the main actor and releases held inputs.
+            raise(SIGPIPE)
+        }
+        written?()
     }
 }
 
@@ -33,6 +41,9 @@ private func send(_ fields: [String: Any], images: [Data] = []) {
 final class Client {
     private let fixture: Bool
     private let live: Bool
+    private let streaming: Bool
+    private var video: VideoOutput?
+    private var displayChanges: NSObjectProtocol?
     private let executor: InputExecutor
     private let panel: StatusPanel?
     private var captures: [Capture] = []
@@ -45,9 +56,10 @@ final class Client {
     private var finished = false
     private var active = false
 
-    init(live: Bool, fixture: Bool, overlay: Bool) {
+    init(live: Bool, fixture: Bool, overlay: Bool, streaming: Bool) {
         self.live = live
         self.fixture = fixture
+        self.streaming = streaming
         executor = InputExecutor(live: live)
         panel = overlay ? StatusPanel() : nil
     }
@@ -65,7 +77,10 @@ final class Client {
         guard !finished, access?.check() != false else { return }
         active = true
         if fixture {
-            captures = Capture.fixture()
+            do {
+                captures = try streaming ? Capture.videoFixture() : Capture.fixture()
+                if streaming { try startVideo() }
+            } catch { stop("Cannot start video fixture: \(error)") }
             return
         }
         if live {
@@ -86,10 +101,10 @@ final class Client {
                 let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
                 try Task.checkCancellation()
                 let own = content.applications.filter { $0.processID == getpid() }
-                let displays = Display.active()
+                let displays = activeDisplays()
                 guard !displays.isEmpty else { throw ClientError("No active display") }
                 for display in displays {
-                    let capture = Capture(display)
+                    let capture = Capture(display, streaming: streaming)
                     guard let source = content.displays.first(where: { $0.displayID == capture.display.id }) else {
                         throw ClientError("Display unavailable")
                     }
@@ -102,13 +117,30 @@ final class Client {
                     if Task.isCancelled { capture.stop(); return }
                     captures.append(capture)
                 }
+                if streaming { try startVideo() }
                 startup = nil
             } catch {
                 if !Task.isCancelled, access?.check() != false {
-                    stop("Display capture failed. Check Screen Recording in make doctor.")
+                    stop((error as? ClientError)?.message ?? "Display capture failed. Check Screen Recording in make doctor.")
                 }
             }
         }
+    }
+
+    private func startVideo() throws {
+        if !fixture {
+            guard validLayout() else { return }
+            displayChanges = NotificationCenter.default.addObserver(
+                forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated { _ = self?.validLayout() }
+            }
+        }
+        video = try VideoOutput(captures: captures, fixture: fixture,
+            inputs: { [weak self] in
+                guard let self else { return ([], 0) }
+                return (self.executor.held, self.queue.count + (self.worker == nil ? 0 : 1))
+            }, onFailure: { [weak self] in self?.stop($0) })
     }
 
     private func cancelInputs() {
@@ -120,6 +152,10 @@ final class Client {
 
     private func clear() {
         active = false
+        if let displayChanges { NotificationCenter.default.removeObserver(displayChanges) }
+        displayChanges = nil
+        video?.stop()
+        video = nil
         tap?.stop()
         tap = nil
         startup?.cancel()
@@ -152,8 +188,12 @@ final class Client {
         output.async { exit(0) }
     }
 
+    private func activeDisplays() -> [Display] {
+        streaming ? Display.active().map(\.videoGrid) : Display.active()
+    }
+
     private func validLayout() -> Bool {
-        guard fixture || captures.map(\.display) == Display.active() else {
+        guard fixture || captures.map(\.display) == activeDisplays() else {
             pause("Display layout changed.")
             return false
         }
@@ -183,7 +223,7 @@ final class Client {
         case "cancel":
             cancelInputs()
             if let id = request.id { send(["event": "cancelled", "through": id]) }
-        case "observe":
+        case "observe" where !streaming:
             observation = Task {
                 do {
                     while !Task.isCancelled {
@@ -195,11 +235,16 @@ final class Client {
                 }
             }
         case "input":
+            if streaming, video?.accepts(request) != true {
+                pause("Invalid input observation.")
+                return
+            }
             guard request.line != nil, request.id != nil, queue.count < 12 else {
                 stop("Input queue full")
                 return
             }
             queue.append((request, CACurrentMediaTime()))
+            video?.record()
             pump()
         default:
             stop("Invalid client request")
@@ -267,8 +312,14 @@ final class Client {
             }
             guard !Task.isCancelled else { return }
             result["finished"] = CACurrentMediaTime()
-            send(result)
             worker = nil
+            if let video {
+                result["held"] = executor.held
+                result["seq"] = item.seq
+                result["sourceDisplay"] = item.sourceDisplay
+                video.record(through: item.id)
+            }
+            send(result)
             pump()
         }
     }

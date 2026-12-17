@@ -1,8 +1,7 @@
 import CoreImage
 import ScreenCaptureKit
 
-/// One slot per display, continuously updated by ScreenCaptureKit. The pipe
-/// carries only the samples selected at an observation boundary.
+/// Local benchmarks request JPEGs at observation boundaries.
 struct Sample {
     let seq: Int
     var captured: Double
@@ -31,20 +30,32 @@ struct Sample {
     }
 }
 
+/// ScreenCaptureKit can confirm that pixels stayed unchanged. Keep the original
+/// capture timestamp distinct from the last such confirmation.
+struct VideoFrame {
+    let pixels: CVPixelBuffer
+    let captured: Double
+    var confirmed: Double
+}
+
 final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     let display: Display
     private let queue = DispatchQueue(label: "skydive.capture", qos: .userInitiated)
     let viewSize: CGSize
     private let lock = NSLock()
     private var latest: Sample?
+    private let streaming: Bool
+    private var video: VideoFrame?
     private var failed = false
     private var stream: SCStream?
     var onLoss: (@MainActor (Capture) -> Void)?
 
-    var available: Bool { lock.withLock { !failed && latest != nil } }
+    var available: Bool { lock.withLock { !failed && (latest != nil || video != nil) } }
+    var latestVideo: VideoFrame? { lock.withLock { video } }
 
-    init(_ display: Display) {
+    init(_ display: Display, streaming: Bool = false) {
         self.display = display
+        self.streaming = streaming
         let size = CGSize(width: display.shotWidth, height: display.shotHeight)
         viewSize = ImageRenderer.fit(size, tiles: 1536)
     }
@@ -56,7 +67,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         cfg.height = display.shotHeight
         cfg.showsCursor = true
         cfg.minimumFrameInterval = CMTime(value: 1, timescale: 30)
-        cfg.queueDepth = 3
+        cfg.queueDepth = streaming ? 4 : 3
         cfg.pixelFormat = kCVPixelFormatType_32BGRA
         let stream = SCStream(filter: filter, configuration: cfg, delegate: self)
         self.stream = stream
@@ -75,8 +86,9 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
 
     private func invalidate(stopped: Bool) {
         let lost = lock.withLock {
-            let lost = latest != nil
+            let lost = latest != nil || video != nil
             latest = nil
+            video = nil
             failed = failed || stopped
             return lost || stopped
         }
@@ -88,11 +100,19 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
               let info = (CMSampleBufferGetSampleAttachmentsArray(buffer, createIfNecessary: false)
                           as? [[SCStreamFrameInfo: Any]])?.first,
               let raw = info[.status] as? Int, let status = SCFrameStatus(rawValue: raw) else { return }
-        let captured = (info[.displayTime] as? NSNumber).map {
-            CMClockMakeHostTimeFromSystemUnits($0.uint64Value).seconds
-        } ?? CACurrentMediaTime()
+        let captured: Double
+        if let time = info[.displayTime] as? NSNumber, time.uint64Value > 0 {
+            captured = CMClockMakeHostTimeFromSystemUnits(time.uint64Value).seconds
+        } else if buffer.presentationTimeStamp.isNumeric, buffer.presentationTimeStamp.seconds > 0 {
+            captured = buffer.presentationTimeStamp.seconds
+        } else {
+            captured = CACurrentMediaTime()
+        }
         if status == .idle {
-            lock.withLock { latest?.captured = captured }
+            lock.withLock {
+                if let prior = video?.confirmed, captured > prior { video?.confirmed = captured }
+                latest?.captured = captured
+            }
             return
         }
         if status == .blank || status == .suspended || status == .stopped {
@@ -102,11 +122,35 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         guard status == .complete, let pixels = buffer.imageBuffer,
               CVPixelBufferGetWidth(pixels) == display.shotWidth,
               CVPixelBufferGetHeight(pixels) == display.shotHeight else { return }
+        if streaming {
+            lock.withLock { video = VideoFrame(pixels: pixels, captured: captured, confirmed: captured) }
+            return
+        }
         let seq = lock.withLock { (latest?.seq ?? 0) + 1 }
         do {
             let sample = try Sample(seq: seq, captured: captured, image: CIImage(cvPixelBuffer: pixels), size: viewSize)
             lock.withLock { latest = sample }
         } catch { invalidate(stopped: true) }
+    }
+
+    static func videoFixture() throws -> [Capture] {
+        let renderer = CIContext()
+        return try [Display(id: 11, x: 0, y: 0, width: 640, height: 400, shotWidth: 1280, shotHeight: 800),
+                    Display(id: 22, x: -800, y: -60, width: 800, height: 600, shotWidth: 800, shotHeight: 600)]
+            .map { display in
+                var pixels: CVPixelBuffer?
+                let attrs = [kCVPixelBufferIOSurfacePropertiesKey: [:] as [String: Any]] as CFDictionary
+                guard CVPixelBufferCreate(nil, display.shotWidth, display.shotHeight, kCVPixelFormatType_32BGRA,
+                                          attrs, &pixels) == kCVReturnSuccess, let pixels else {
+                    throw ClientError("Cannot allocate fixture display")
+                }
+                let image = CIImage(color: display.id == 11 ? .red : .blue)
+                renderer.render(image, to: pixels)
+                let capture = Capture(display, streaming: true)
+                let time = CACurrentMediaTime()
+                capture.video = VideoFrame(pixels: pixels, captured: time, confirmed: time)
+                return capture
+            }
     }
 
     func read() throws -> Sample? {

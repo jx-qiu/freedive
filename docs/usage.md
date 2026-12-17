@@ -1,6 +1,6 @@
 # Using freedive
 
-[Start with the demo](../README.md#try-the-demo) if this is your first run. To use your desktop, [connect a model](gateway.md) and check your [Mac permissions](../README.md#2-check-permissions).
+[Start with the demo](../README.md#try-the-demo) if this is your first run. To use your desktop, [connect to the agent server](webrtc.md) and check your [Mac permissions](../README.md#2-check-permissions).
 
 [Controls](#steer-a-live-session) · [Privacy](#privacy-and-saved-data) · [Configuration](#configuration) · [Command line](#command-line) · [Troubleshooting](#troubleshooting)
 
@@ -29,80 +29,74 @@ Pausing stops capture, clears queued commands and releases held keys and mouse b
 
 ### Preview an instruction
 
-Run `make preview` and type the task in Terminal. A line such as `→ dry run 'open Calculator'` shows a proposed action. The preview simulates the first batch, then waits for another instruction. If the model asks for another look before acting, you may see several turns. A preview cannot verify the eventual result in an app.
+Run `make preview` and type the task in Terminal. A line such as `→ simulated 'open Calculator'` shows a proposed action. The preview simulates the first batch, then waits for another instruction. If the model asks for another look before acting, you may see several turns. A preview cannot verify the eventual result in an app.
 
 In Terminal, type `/stop` to pause, `/resume` to continue or `/quit` to exit. In live mode, use the panel. The terminal running `make live` ignores typed instructions.
 
+Use `make rtc-probe` to test the connection with two synthetic displays and simulated input.
+
 ## Privacy and saved data
 
-**Preview and live both capture every active, unmirrored display.** Close private windows and hide notifications on all monitors. The model can see task text, screenshots, pointer and input state, close-ups and earlier views. If you forward a port, that data reaches the remote server. Check who operates it and how they handle requests.
+**Preview and live stream every active, unmirrored display while the agent works.** Close private windows and hide notifications on all monitors. The agent server receives continuous video, including frames between model turns. The model sees selected images, task text, pointer and input state, close-ups and earlier views. Check who operates the server and how they handle requests.
 
 Live control uses your current apps and accounts. The agent can type into a terminal and run commands with that shell’s permissions. The [model instructions](../agent/actions.py) ask for clear authorization before messaging others, spending money or deleting data. There is no separate approval dialog for each action. Supervise the session and verify its results.
 
-freedive keeps these **unencrypted** files in the project folder until you remove them. Even a failed connection can leave a screenshot on disk.
+The WebRTC client writes turn metrics on the Mac. By default the server keeps task history in memory for the session. The server operator can enable persistent memory and, separately, detailed traces. These files are **unencrypted**.
 
-| Location | Contents |
-| --- | --- |
-| `.state/runs/` | Screenshots, instructions, model replies and text sent with each request |
-| `.state/tasks.sqlite` | Task history, typed strings, notes, summaries and the agent’s virtual files |
-| `.state/metrics.jsonl` | Session and task IDs, action names, timing and status for each turn |
+| Location | When written | Contents |
+| --- | --- | --- |
+| Mac `.state/metrics.jsonl` | WebRTC client | Task and session IDs, display and input timing, action names, status and token counts |
+| Server `DIR/tasks.sqlite` | `--state-dir DIR` | Task history, typed strings, notes, summaries and virtual files |
+| Server `DIR/runs/` and `DIR/metrics.jsonl` | `--state-dir DIR --trace` | Per-request screenshots, instructions, model replies and turn metrics |
 
-Git ignores `.state/`. Keep it out of bug reports and shared archives. To clear all local history, quit every session, then move `.state/` to the Trash. This also removes the memory used by `--task-id`. Removing just a run folder leaves text in the database. Local cleanup has no effect on records held by your server.
+Git ignores `.state/`. Keep it out of bug reports and shared archives. It may also contain your access token and old [direct-mode runs](development.md#read-a-run). Removing local metrics leaves remote records untouched.
 
 ## Configuration
 
-For one Terminal session, use the [shell exports in the quickstart](../README.md#1-connect-a-model). To save settings for `make preview` and `make live`, create a file named `local.mk` beside the `Makefile`. Git ignores it.
+The Mac needs a [loopback WebRTC signaling URL and a token file](webrtc.md). The following exports show the defaults. Keep the token itself out of commands, task text and source control.
 
-```make
-SKYDIVE_BASE_URL = http://127.0.0.1:8000/v1
-SKYDIVE_MODEL = DeepSeek-V4.1-Flash-1214
-SKYDIVE_TIMEOUT = 900
+```sh
+export FREEDIVE_URL=ws://127.0.0.1:8100/rtc
+export FREEDIVE_TOKEN_FILE=.state/rtc.token
 ```
 
-The timeout is optional. This example allows 15 minutes of active work per instruction. For a single run, override a saved value with `make live SKYDIVE_TIMEOUT=300`.
+To save settings for Make, create a git-ignored `local.mk` beside the `Makefile`. Only Make reads this file. Its assignments take precedence over shell exports. Direct Python commands use your exported variables or command-line flags.
 
-**Authentication is optional.** If your server requires a key, export it as `SKYDIVE_API_KEY` before starting freedive. If another variable already holds it, add only that variable’s name to `local.mk`.
+Run `make live SKYDIVE_TIMEOUT=300` to limit each instruction to five minutes of active work.
 
-```make
-SKYDIVE_API_KEY_ENV = MY_MODEL_KEY
-```
-
-The client sends a bearer token only when the selected variable has a value. It never prompts for a key. Keep the value out of `local.mk`, commands visible on screen and task text.
-
-**Only Make reads `local.mk`.** Its assignments take precedence over shell exports. Direct Python commands, probes and benchmark runners use your exported variables or command-line flags. For the alternate key example, use `export SKYDIVE_API_KEY_ENV=MY_MODEL_KEY` in your shell.
+Configure `SKYDIVE_BASE_URL` and `SKYDIVE_MODEL` on the agent server for the [vLLM gateway](gateway.md). If that gateway requires a key, export `SKYDIVE_API_KEY` there or set `SKYDIVE_API_KEY_ENV` to the variable holding the key. The WebRTC token is a separate credential.
 
 ## Command line
 
-Run `make setup` once to build the client and Python environment. Run `.venv/bin/python -m agent --help` for all options. The following examples assume you exported the [connection settings](gateway.md#configure-the-mac).
+Run `make setup` once to build the client and Python environment. Run `.venv/bin/python -m rtc.client --help` for all options.
 
 To preview one instruction and exit, redirect standard input from `/dev/null`.
 
 ```sh
-.venv/bin/python -m agent --task 'Open Calculator.' --turns 5 --timeout 60 </dev/null
+.venv/bin/python -m rtc.client --task 'Open Calculator.' --turns 5 --timeout 60 </dev/null
 ```
 
-To continue a previous task in the live panel, replace the example ID with the one shown in your panel or terminal.
+If the server uses persistent memory, replace the example ID with a previous task ID from that server.
 
 ```sh
-.venv/bin/python -m agent --execute --task-id 8a3ec2d1f618b729
+.venv/bin/python -m rtc.client --execute --task-id 8a3ec2d1f618b729
 ```
 
-Enter a new instruction. The agent reads saved text memory and looks at the current desktop. It starts a new [run directory](development.md#read-a-run) and cannot restore old windows or unsaved documents.
+Enter a new instruction. The agent reads saved text memory and looks at the current desktop. It cannot restore old windows or unsaved documents.
 
 | Option | Behavior |
 | --- | --- |
-| `--base-url`, `--model` | Override `SKYDIVE_BASE_URL` and `SKYDIVE_MODEL`. Both settings are required. |
-| `--api-key-env NAME` | Read the key from this environment variable. |
+| `--url URL`, `--token-file PATH` | Override `FREEDIVE_URL` and `FREEDIVE_TOKEN_FILE`. |
 | `--execute` | Allow real input. Omitting this flag selects preview. |
+| `--fixture` | Use two synthetic displays for a single instruction. Supply `--task` and omit `--execute`. |
 | `--task TEXT` | Start immediately with this instruction. In a terminal, the session stays open for follow-ups. |
-| `--task-id ID` | Reuse saved text memory and virtual files. |
+| `--task-id ID` | Reuse saved text memory and virtual files. Requires `--state-dir` on the server. |
 | `--turns N` | Allow up to 10,000 model turns per instruction by default, including turns with no actions. |
 | `--timeout SECONDS` | Override `SKYDIVE_TIMEOUT`. By default there is no overall deadline. The timer excludes pauses. Individual requests still have deadlines. |
 | `--plan` | Ask the model for a short text plan before it observes the desktop. |
 | `--budget N` | Limit the text history included when rebuilding context. Default 12,000 estimated tokens, minimum 128. |
-| `--watermark FRACTION` | Start [summarizing history](architecture.md#how-long-tasks-fit-in-memory) at this fraction of model capacity. Default 0.80, strictly between 0 and 1. |
 
-Without an interactive terminal, supply `--task`. The process runs one instruction, prints the result and exits. A manual pause or request for help returns exit status 2. In live mode a result card appears for up to eight seconds.
+Without an interactive terminal, supply `--task`. The process runs one instruction, prints the result and exits. A manual pause or request for help returns exit status 2.
 
 ## Troubleshooting
 
@@ -111,8 +105,8 @@ Without an interactive terminal, supply `--task`. The process runs one instructi
 | `uv`, `swift` or `make` is missing | Follow the [installation links](../README.md#try-the-demo), reopen Terminal and run `uv --version`, `swift --version` and `make --version`. |
 | `make doctor` reports `check permission` | Enable the listed permission under **System Settings → Privacy & Security**. Reopen the terminal app if macOS asks. The command exits with an error until all three checks pass. Preview only needs Screen Recording. |
 | `0 active` displays or capture is paused | Unlock the Mac, wake the display and run from the active desktop session. Check `make doctor` again. |
-| The display layout changed | Check all newly connected displays for sensitive content, then resume to capture the new layout. |
-| The model or URL is missing or wrong | Check whether `local.mk` overrides shell settings. Direct Python commands need exported values or flags. |
-| `Persistent inference failed` or connection timeout | Check the [gateway and tunnel](gateway.md#troubleshooting). `make doctor` only checks the Mac. |
+| The display layout changed | Check newly connected displays for sensitive content. Restart if you now have more displays than at session start. |
+| Missing token, authentication failure or WebRTC connection timeout | Run `make rtc-probe`. Check the [signaling URL, token file and media route](webrtc.md). `make doctor` only checks the Mac. |
+| `Persistent inference failed` | Check the [gateway](gateway.md#troubleshooting) from the agent server. |
 | The agent reports success too soon | Inspect the app yourself. Tell the agent what is still missing and how to check it. |
 | Time or turn limit reached | Review what changed before sending a new instruction. The agent cannot roll back partial work. |

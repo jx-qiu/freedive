@@ -1,11 +1,13 @@
 # Connect a model server
 
-The Mac client sends screenshots to a model that decides what to do next. The [freedive gateway](../gateway/skydive_gateway.py) runs inside the vLLM server and keeps the conversation open between actions. Preview, live control and freedive’s benchmark runs all use it. [The demo](../README.md#try-the-demo) works without it.
+The [WebRTC agent server](webrtc.md) sends selected images to the [freedive gateway](../gateway/skydive_gateway.py) inside vLLM. The gateway keeps the conversation open between actions. Set up the gateway on the same host as the agent server. [The demo](../README.md#try-the-demo) works without it.
 
-- **Someone else runs the server.** Get the gateway address, served model name and any required credentials from the operator. [Configure the Mac](#configure-the-mac).
+- **Someone else runs the agent server.** Follow the [WebRTC client setup](webrtc.md#connect-the-mac). The Mac needs the agent token and a route for media.
 - **You run the server.** Start with a working vLLM deployment and [add the gateway](#add-the-gateway-to-vllm). Building the Mac client does not install vLLM or download model weights.
 
 ## Configure the Mac
+
+This section is for benchmarks and direct comparison runs with `python -m agent`. For `make live` and `make preview`, configure the vLLM URL on the agent server instead. You can also run the probe below on that host and skip the port 8000 tunnel.
 
 ### 1. Make the gateway reachable on loopback
 
@@ -58,7 +60,7 @@ Next, [check permissions and preview your first task](../README.md#2-check-permi
    ```
 
 3. Append `--middleware skydive_gateway.Gateway` to your existing `vllm serve` command. Keep the model path, parallelism and other hardware settings from your working deployment. Bind the service to loopback or a trusted private interface.
-4. Check capacity using the table below. Restart the server with the new launcher when it is idle, then [test the connection from the Mac](#configure-the-mac).
+4. Check capacity using the table below. Restart the server with the new launcher when it is idle, then [test the connection](#3-test-without-sharing-your-desktop) and [start the agent server](webrtc.md).
 
 | Setting | What to allow |
 | --- | --- |

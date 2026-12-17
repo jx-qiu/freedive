@@ -80,7 +80,8 @@ class Assistance:
 
 
 class Agent:
-    def __init__(self, screen, model, memory, *, max_turns=DEFAULT_TURNS, first_turn=1, plan=False, log=print):
+    def __init__(self, screen, model, memory, *, max_turns=DEFAULT_TURNS, first_turn=1, plan=False, log=print,
+                 on_metrics=None):
         self.screen = screen
         self.model = model
         self.memory = memory
@@ -94,6 +95,7 @@ class Agent:
         self.log = log
         self.crop = None
         self.metrics = []
+        self.on_metrics = on_metrics
         self.proposal = ""
         self.keyframes = Keyframes()
         self.recalled = None
@@ -136,8 +138,7 @@ class Agent:
                     return Assistance(reason)
                 self.log(reason if self.idle else f"Paused · {reason}")
                 self.crop = self.recalled = self.queued_cursor = None
-                if self.model.trace:
-                    self.model.trace.flush_metrics(self.metrics)
+                self._flush_metrics()
                 await self.screen.resume()
                 if not self.idle:
                     self.memory.record("interrupted", f"{reason} Resumed. The last response may contain unsent "
@@ -179,6 +180,21 @@ class Agent:
                 await asyncio.gather(work, pause, return_exceptions=True)
             await self.screen.pause(message)
 
+    def _flush_metrics(self):
+        ready = self.metrics
+        if self.on_metrics:
+            # Dispatch may keep the FIFO nonempty for an entire task. Release
+            # completed turns in order while newer receipts are still in flight.
+            for i, entry in enumerate(ready):
+                if any(a.get("native", {}).get("status") == "queued" for a in entry["actions"]):
+                    ready = ready[:i]
+                    break
+            self.metrics = self.metrics[len(ready):]
+            for entry in ready:
+                self.on_metrics(entry)
+        if self.model.trace:
+            self.model.trace.flush_metrics(ready)
+
     async def _plan(self, resuming, *, interrupted):
         if resuming and not await self.session.resume(interrupted=interrupted):
             self.log("Inference window unavailable · rebuilding from task memory")
@@ -191,6 +207,8 @@ class Agent:
                 await self.session.boundary(self.metrics[-1]["summaries"], full=True)
                 self.log("  Context full · resampling after compaction")
                 continue
+            if self.on_metrics:
+                self._flush_metrics()
             if result:
                 return result
         raise RuntimeError(f"Turn limit ({self.max_turns}) reached without completion")
@@ -304,6 +322,7 @@ class Agent:
                     return None
                 self.memory.record("reported", result)
             elif count and self.screen.dry_run:
+                await self.screen.drain_inputs()
                 result = "Dry run finished without posting any input"
         usage = metric["usage"]
         first_action = metric["first_action_ms"]

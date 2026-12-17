@@ -45,7 +45,7 @@ def fit(width: int, height: int, budget: int) -> tuple[int, int]:
 class Frame:
     seq: int
     size: tuple[int, int]  # Native input grid, independent of the JPEG dimensions.
-    pixels: Image.Image | None  # Only local fixtures and masked benchmarks decode pixels.
+    pixels: Image.Image | None  # Decoded video, local fixtures and masked benchmarks.
     thumbnail: Image.Image
     captured: float | None  # Native session clock shared with command results.
     local_time: float  # Local receipt time minus native encoding time.
@@ -205,7 +205,7 @@ class View:
                 raise UnavailableTarget("Inspection unavailable")
             self.jpeg = frame.detail
             return
-        if self.size == frame.size:
+        if self.size == frame.size and frame.source:
             self.jpeg = frame.source
             return
         slot = "inspection" if self.is_detail else "full"

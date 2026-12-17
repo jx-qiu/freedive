@@ -17,9 +17,11 @@ struct ClientMain {
             exit(recording && posting && monitoring ? 0 : 1)
         }
 
-        guard let mode = args.first, ["--execute", "--preview", "--fixture", "--controller"].contains(mode),
-              args.count == 1 || (mode == "--execute" && Array(args.dropFirst()) == ["--overlay"]) else {
-            fputs("Usage: SkydiveClient doctor | --execute [--overlay] | --preview | --fixture | --controller\n", stderr)
+        let modes = ["--execute", "--preview", "--fixture", "--controller",
+                     "--stream", "--stream-preview", "--stream-fixture"]
+        guard let mode = args.first, modes.contains(mode),
+              args.count == 1 || (["--execute", "--stream"].contains(mode) && Array(args.dropFirst()) == ["--overlay"]) else {
+            fputs("Usage: SkydiveClient doctor | \(modes.joined(separator: " | "))\n", stderr)
             exit(2)
         }
         let app = NSApplication.shared
@@ -42,7 +44,8 @@ struct ClientMain {
             }, receive: panel.present, close: close)
             return
         }
-        let client = Client(live: mode == "--execute", fixture: mode == "--fixture", overlay: args.contains("--overlay"))
+        let client = Client(live: mode == "--execute" || mode == "--stream", fixture: mode.hasSuffix("fixture"),
+                            overlay: args.contains("--overlay"), streaming: mode.hasPrefix("--stream"))
         serve(start: client.start, receive: client.receive, close: client.close)
     }
 

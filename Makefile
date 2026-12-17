@@ -4,17 +4,30 @@ CLIENT = .build/native/debug/SkydiveClient
 
 -include local.mk
 export SKYDIVE_BASE_URL SKYDIVE_MODEL SKYDIVE_API_KEY_ENV SKYDIVE_TIMEOUT
+export FREEDIVE_URL FREEDIVE_TOKEN_FILE
 
-.PHONY: live preview setup test demo client doctor check pointer-test
+.PHONY: live preview setup test demo client doctor check pointer-test rtc-probe rtc-server rtc-tunnel
 .DEFAULT_GOAL := demo
 demo: .venv/.installed .build/fixture
 	$(PY) -m tests.demo
 
 live: setup
-	$(PY) -m agent --execute
+	$(PY) -m rtc.client --execute
 
 preview: setup
-	$(PY) -m agent
+	$(PY) -m rtc.client
+
+rtc-server: .venv/.installed
+	$(PY) -m server
+
+FREEDIVE_SSH_PORT ?= 22
+rtc-tunnel:
+	@test -n "$(FREEDIVE_SSH)" || { echo "Set FREEDIVE_SSH=user@host"; exit 1; }
+	ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -p "$(FREEDIVE_SSH_PORT)" \
+		-L 127.0.0.1:8100:127.0.0.1:8100 -L 127.0.0.1:3478:127.0.0.1:3478 "$(FREEDIVE_SSH)"
+
+rtc-probe: setup
+	$(PY) -m rtc.client --fixture --timeout 40 --turns 6 --task 'Click the center of the blue display exactly once. Then report both colors in display order. The cards stay the same color when clicked.'
 
 setup: .venv/.installed client
 
@@ -42,7 +55,7 @@ doctor: client
 	$(CLIENT) doctor
 
 # Command Line Tools installs swift-testing outside the default search path.
-CLT := $(shell xcode-select -p)/Library/Developer
+CLT := $(shell xcode-select -p 2>/dev/null)/Library/Developer
 ifneq ($(wildcard $(CLT)/Frameworks/Testing.framework),)
 TEST_FLAGS = -Xswiftc -F -Xswiftc "$(CLT)/Frameworks" -Xlinker -rpath -Xlinker "$(CLT)/Frameworks" -Xlinker -rpath -Xlinker "$(CLT)/usr/lib"
 endif

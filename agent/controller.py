@@ -3,7 +3,7 @@ import asyncio
 from contextlib import asynccontextmanager
 import json
 
-from .desktop import CLIENT, _launch, _reap
+from .native import CLIENT, _launch, _reap
 
 
 @asynccontextmanager
@@ -27,3 +27,22 @@ async def instruction(panel, task_id, message, *, initial, can_resume):
     # The panel orders itself out before writing this reply.
     line = await panel.stdout.readline()
     return json.loads(line) if line else "/quit"
+
+
+async def read_line(reader):
+    """A terminal paste can span several lines, including a final newline."""
+    buffer = bytearray()
+    pasting = False
+    while data := await reader.readline():
+        while data:
+            chunk, marker, data = data.partition(b"\x1b[201~" if pasting else b"\x1b[200~")
+            buffer.extend(chunk)
+            if marker:
+                pasting = not pasting
+        if pasting:
+            continue
+        text = buffer.decode().replace("\r\n", "\n").replace("\r", "\n").strip()
+        if text:
+            return text
+        buffer.clear()
+    return "/quit"

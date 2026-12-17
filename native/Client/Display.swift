@@ -1,6 +1,6 @@
 import CoreGraphics
 
-/// JPEG pixels use a local top-left origin. Quartz uses global points, including
+/// Capture pixels use a local top-left origin. Quartz uses global points, including
 /// negative origins for displays arranged above or to the left of the main one.
 struct Display: Codable, Equatable {
     let id: UInt32
@@ -27,6 +27,12 @@ struct Display: Codable, Equatable {
 
     static func active() -> [Display] {
         connected().filter { CGDisplayIsActive($0.id) != 0 }
+    }
+
+    /// 4:2:0 H.264 needs even dimensions. Map Quartz using the actual encoded grid.
+    var videoGrid: Display {
+        Display(id: id, x: x, y: y, width: width, height: height,
+                shotWidth: shotWidth & ~1, shotHeight: shotHeight & ~1)
     }
 
     func toGlobal(x: Int, y: Int) -> CGPoint {

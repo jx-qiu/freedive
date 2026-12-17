@@ -16,7 +16,7 @@ The model should wait for the next observation to check the results. Commands al
 
 - Each reply allows **up to six commands**, one per line. Use bare arguments. Each line can contain up to 4,096 printable characters.
 - The [agent loop](../agent/loop.py) ignores blank lines and lines containing only a period (`.`). A period between commands does not trigger a new observation.
-- An empty reply or a period alone requests the latest frame without waiting for a redraw. This counts as a turn and leaves held inputs in place.
+- An empty reply or a period alone requests the next observation. The server may briefly [wait for post-input video](architecture.md#4-act-while-the-reply-is-arriving). This counts as a turn and leaves held inputs in place.
 - A syntax error ends the batch. An unavailable target, such as an out-of-bounds point, rejects that action and allows later commands to run. The model gets feedback on a subsequent turn.
 - `done` and `stop` must each appear alone in a reply.
 
@@ -101,7 +101,7 @@ The agent returns up to 4,096 characters per `read` or `history` command in the 
 
 ## Interpret feedback and finish
 
-The model may see `cursor 1 220 90`, `held shift mouse1` or `pending 2` alongside the images. These report the sampled cursor, currently held inputs and number of unfinished commands. The agent omits `held` and `pending` when empty. An `input_failed` line names the action and the native error. A `skipped` message means the agent did not send that command.
+The model may see `cursor 1 220 90`, `held shift mouse1` or `pending 2` alongside the images. These report the sampled cursor, held inputs and number of commands awaiting a receipt. A receipt can arrive before the app redraws. The agent omits `held` and `pending` when empty. An `input_failed` line names the action and the native error. A `skipped` message means the agent did not send that command.
 
 After checking the result and waiting for pending inputs to finish, the model can end the instruction with a standalone reply.
 

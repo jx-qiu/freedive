@@ -4,7 +4,7 @@
 
 Tell freedive what you want to do in plain language. It looks at your screens, opens apps, clicks and types. You can interrupt it mid-task, correct an instruction or ask a follow-up.
 
-freedive can act on the first command while the model is still writing the next one. It skips uploading screenshots that haven’t changed.
+During a task, your Mac streams each display over WebRTC. The server turns the latest frames into observations and sends back commands as the model writes them. Your Mac can act on the first command while the model is still writing the next one.
 
 [Try the demo](#try-the-demo) · [Use your own desktop](#use-your-own-desktop) · [How it works](docs/architecture.md) · [Benchmarks](docs/benchmarks.md) · [All docs](docs/README.md)
 
@@ -42,24 +42,26 @@ Directory readback · 'Results for Jev'
 
 ## Use your own desktop
 
-| Command | Screens shared with a model | What happens on your Mac |
+| Command | Displays sent to the server | What happens on your Mac |
 | --- | --- | --- |
 | `make demo` | None | A local script searches the sample directory |
+| `make rtc-probe` | Two synthetic displays | Test the WebRTC connection and model without sharing your desktop |
 | `make preview` | All active displays | Terminal shows the first proposed actions |
 | `make live` | All active displays | The agent uses your real mouse and keyboard |
 
-**Before preview or live use**, hide private windows and notifications on every display. Both modes send screenshots, instructions and input state to your model server, which may be remote. They also save unencrypted screenshots and conversations in [`.state/`](docs/usage.md#privacy-and-saved-data).
+**Before preview or live use**, hide private windows and notifications on every display. Both modes send video, instructions and input state to the agent server, which may be remote. Check the server’s [data retention settings](docs/usage.md#privacy-and-saved-data).
 
-### 1. Connect a model
+### 1. Connect to the agent server
 
-You need a vLLM server running the [freedive gateway](docs/gateway.md). A standard API key or a stock vLLM server alone won’t work. If you already have the gateway running or forwarded to port 8000 on your Mac, set the following in the same Terminal window. Use your server’s model name.
+Follow the [WebRTC setup](docs/webrtc.md) to run `make rtc-server` alongside the [vLLM gateway](docs/gateway.md), or get the signaling URL and token file from your server operator. The Mac uses a loopback URL (default `ws://127.0.0.1:8100/rtc`) and requires a matching token in `.state/rtc.token`. [Override these settings](docs/usage.md#configuration) if needed.
+
+Test the connection from the Mac first.
 
 ```sh
-export SKYDIVE_BASE_URL=http://127.0.0.1:8000/v1
-export SKYDIVE_MODEL=DeepSeek-V4.1-Flash-1214
+make rtc-probe
 ```
 
-The `SKYDIVE_*` names remain for compatibility. See [authentication and saved settings](docs/usage.md#configuration) if your server requires a key.
+This sends two color cards through the video and inference path. If the peers cannot connect directly, configure a [TURN relay](docs/webrtc.md) in addition to the signaling tunnel.
 
 ### 2. Check permissions
 
@@ -72,7 +74,7 @@ In **System Settings → Privacy & Security**, enable permissions for the termin
 - **Preview** needs only **Screen Recording**. You can proceed if the other two checks fail.
 - **Live** also needs **Accessibility** and **Input Monitoring**. Run `make doctor` again and look for three `OK` results and at least one active display.
 
-If you restart Terminal, reopen the project folder and repeat the exports in step 1.
+If you restart Terminal, reopen the project folder and restore any custom connection settings.
 
 ### 3. Preview a task
 
@@ -80,7 +82,7 @@ If you restart Terminal, reopen the project folder and repeat the exports in ste
 make preview
 ```
 
-With Calculator closed, enter `Open Calculator.` at the prompt. Look for a `dry run` line. Calculator should stay closed. Type `/quit` to return to the shell.
+With Calculator closed, enter `Open Calculator.` at the prompt. Look for a `simulated` line. Calculator should stay closed. Type `/quit` to return to the shell.
 
 ### 4. Go live
 

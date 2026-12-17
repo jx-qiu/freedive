@@ -8,7 +8,7 @@ import secrets
 import sys
 import termios
 
-from .controller import controller, instruction
+from .controller import controller, instruction, read_line
 from .desktop import Desktop, ROOT
 from .loop import DEFAULT_TURNS, Agent, Assistance
 from .memory import Memory
@@ -43,25 +43,6 @@ def options(argv=None):
     if args.timeout is not None and not (0 < args.timeout < math.inf):
         parser.error("--timeout must be a finite positive number of seconds")
     return args
-
-
-async def read_line(reader):
-    """A terminal paste can span several lines, including a final newline."""
-    buffer = bytearray()
-    pasting = False
-    while data := await reader.readline():
-        while data:
-            chunk, marker, data = data.partition(b"\x1b[201~" if pasting else b"\x1b[200~")
-            buffer.extend(chunk)
-            if marker:
-                pasting = not pasting
-        if pasting:
-            continue
-        text = buffer.decode().replace("\r\n", "\n").replace("\r", "\n").strip()
-        if text:
-            return text
-        buffer.clear()
-    return "/quit"
 
 
 async def session(args, model, state, reader=None, log=print, *, panel=None):
