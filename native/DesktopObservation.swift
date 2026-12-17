@@ -32,102 +32,6 @@ struct WindowTarget {
     func matches(_ windows: [[String: Any]], focus: CGRect?) -> Bool {
         DesktopObservation.windowID(windows, pid: pid, focus: focus, expectedBounds: bounds) == id
     }
-
-    func center(of rect: CGRect) -> [Int]? {
-        let p = CGPoint(x: rect.midX, y: rect.midY)
-        guard !rect.isEmpty, bounds.contains(p) else { return nil }
-        return [Int((p.x - bounds.minX) * CGFloat(mapping.shotW) / bounds.width),
-                Int((p.y - bounds.minY) * CGFloat(mapping.shotH) / bounds.height)]
-    }
-}
-
-/// A bounded map of visible controls. Read names, not editable field values.
-struct Control: Encodable {
-    let center: [Int]
-    let role: String
-    let name: String
-    let checked: Bool?
-    let focused: Bool?
-    var scroll: String?
-
-    // Keep short, complete labels with their positions. A truncated value
-    // could be mistaken for a different name or number.
-    static func caption(_ value: String?) -> String? {
-        guard let value, value.utf8.count <= 128 else { return nil }
-        let text = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, text.count <= 64, text.rangeOfCharacter(from: .controlCharacters) == nil else { return nil }
-        return text
-    }
-
-    static func position(_ value: Double, low: Double, high: Double, vertical: Bool) -> String? {
-        // Some AX scrollbars use normalized values but report both limits as zero.
-        let upper = low == 0 && high == 0 ? 1 : high
-        guard low < upper, value >= low, value <= upper else { return nil }
-        if value == low { return vertical ? "top" : "left" }
-        if value == upper { return vertical ? "bottom" : "right" }
-        let fraction = (value - low) / (upper - low)
-        guard fraction.isFinite else { return nil }
-        return "\(vertical ? "vertical" : "horizontal") \(Int((fraction * 100).rounded()))%"
-    }
-
-    static func scrollPosition(_ node: AXNode, vertical: Bool) -> String? {
-        let key = vertical ? kAXVerticalScrollBarAttribute : kAXHorizontalScrollBarAttribute
-        guard let bar = node.node(key), bar.enabled, bar.role == kAXScrollBarRole,
-              let value = (bar.attr(kAXValueAttribute) as? NSNumber)?.doubleValue else { return nil }
-        return position(value, low: (bar.attr(kAXMinValueAttribute) as? NSNumber)?.doubleValue ?? 0,
-                        high: (bar.attr(kAXMaxValueAttribute) as? NSNumber)?.doubleValue ?? 1, vertical: vertical)
-    }
-
-    static func visible(in window: AXNode, target: WindowTarget, focus: AXNode?) -> [Self] {
-        let deadline = ProcessInfo.processInfo.systemUptime + 0.08
-        var result = [Self]()
-        var captions = [Self]()
-        var pending = [(window, target.bounds)]
-        var remaining = 800
-        while let (node, clip) = pending.popLast(), remaining > 0, result.count < 36 || captions.count < 64,
-              ProcessInfo.processInfo.systemUptime < deadline {
-            remaining -= 1
-            let role = node.role
-            if role == "AXStaticText" {
-                if captions.count < 64, let rect = node.frame, clip.contains(rect),
-                   let point = target.center(of: rect), !node.isSecure, let text = caption(node.value) {
-                    captions.append(Self(center: point, role: "StaticText", name: text, checked: nil, focused: nil))
-                }
-                continue
-            }
-            if ["AXImage", "AXMenu", "AXMenuBar"].contains(role) { continue }
-            if AXNode.textRoles.contains(role) || AXNode.pressRoles.contains(role) {
-                guard result.count < 36, !node.isSecure, node.enabled, let rect = node.frame,
-                      clip.contains(CGPoint(x: rect.midX, y: rect.midY)),
-                      let point = target.center(of: rect) else { continue }
-                var label = node.title
-                if label.isEmpty { label = node.label }
-                if label.isEmpty, AXNode.textRoles.contains(role) {
-                    label = node.string(kAXPlaceholderValueAttribute) ?? ""
-                }
-                let toggle = role == "AXCheckBox" || role == "AXRadioButton"
-                let checked = toggle ? (node.attr(kAXValueAttribute) as? NSNumber)?.boolValue : nil
-                let focused = focus.map { CFEqual($0.element, node.element) } == true
-                result.append(Self(center: point, role: String(role.dropFirst(2)),
-                                   name: String(label.prefix(64)), checked: checked, focused: focused ? true : nil))
-                continue
-            }
-            var viewport = clip
-            if role == "AXScrollArea", let frame = node.frame {
-                viewport = clip.intersection(frame)
-                if viewport.isEmpty { continue }
-                let positions = [true, false].compactMap { scrollPosition(node, vertical: $0) }
-                if result.count < 36, !positions.isEmpty, let point = target.center(of: viewport) {
-                    result.append(Self(center: point, role: "ScrollArea", name: "", checked: nil,
-                                       focused: nil, scroll: positions.joined(separator: ", ")))
-                }
-            }
-            let children = node.attr(kAXVisibleChildrenAttribute) as? [AXUIElement]
-            let nodes = children.map { $0.map(AXNode.init) } ?? node.children
-            pending += nodes.prefix(remaining).reversed().map { ($0, viewport) }
-        }
-        return result + captions
-    }
 }
 
 struct ObservationRequest: Decodable {
@@ -146,10 +50,6 @@ struct DesktopObservation: Encodable {
     var window_capture_ms: Double?
     var window_grid: [Int]?
     var window_id: CGWindowID?
-    var window_edited: Bool?
-    var keyboard_focus: String?
-    var text_selection: [String: Int]?
-    var controls: [Control]?
 
     static func windows() -> [[String: Any]]? {
         CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]
@@ -173,30 +73,6 @@ struct DesktopObservation: Encodable {
             state.window_capture_ms = duration
             state.window_grid = [target.mapping.shotW, target.mapping.shotH]
             state.window_id = id
-            let app = AXNode.application(pid: pid)
-            if let window = app.node(kAXFocusedWindowAttribute), let rect = window.frame,
-               rect.insetBy(dx: -2, dy: -2).contains(target.bounds),
-               target.bounds.insetBy(dx: -2, dy: -2).contains(rect) {
-                state.window_edited = window.attr(kAXEditedAttribute) as? Bool
-                let focused = app.focused
-                if let field = focused, !field.isSecure {
-                    state.keyboard_focus = field.role
-                    if field.isText, let range = Executor.AXTextField(field).readRange(),
-                       range.location != NSNotFound, range.location >= 0, range.length >= 0 {
-                        // Offsets are in the AX text coordinate system. Never
-                        // request the selected string or contents of the field.
-                        var info = ["start": range.location, "length": range.length]
-                        if let count = field.attr(kAXNumberOfCharactersAttribute) as? NSNumber {
-                            info["total"] = count.intValue
-                        }
-                        if let line = field.attr(kAXInsertionPointLineNumberAttribute) as? NSNumber {
-                            info["line_index"] = line.intValue
-                        }
-                        state.text_selection = info
-                    }
-                }
-                state.controls = Control.visible(in: window, target: target, focus: focused)
-            }
             return (state, target)
         }
         return (state, nil)
@@ -232,7 +108,7 @@ struct DesktopObservation: Encodable {
         let cfg = SCStreamConfiguration()
         let (width, height) = Mapping.frameSize(widthPt: window.frame.width, heightPt: window.frame.height,
                                                 scale: Double(filter.pointPixelScale), maxEdge: 1280)
-        // Keep the same command and accessibility grid at both resolutions.
+        // Both resolutions use the same input grid.
         (cfg.width, cfg.height) = detail ? Mapping.frameSize(widthPt: window.frame.width,
             heightPt: window.frame.height, scale: Double(filter.pointPixelScale), maxEdge: 2560) : (width, height)
         cfg.showsCursor = false

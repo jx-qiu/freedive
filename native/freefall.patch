@@ -8,7 +8,7 @@ index ee8b0be..45d2fd3 100644
 +        cfg.showsCursor = false
          cfg.queueDepth = 3
 diff --git a/app/Sources/FreefallClient/ClientSession.swift b/app/Sources/FreefallClient/ClientSession.swift
-index c7ebd87..fc0b3d6 100644
+index c7ebd87..8863dea 100644
 --- a/app/Sources/FreefallClient/ClientSession.swift
 +++ b/app/Sources/FreefallClient/ClientSession.swift
 @@ -112,2 +112,3 @@ public final class ClientSession {
@@ -19,7 +19,82 @@ index c7ebd87..fc0b3d6 100644
      var inFlight: WireCommand?
 +    private var cancelInput: DispatchSemaphore?
      let work = DispatchQueue(label: "freefall.exec")
-@@ -659,2 +661,16 @@ public final class ClientSession {
+@@ -154,10 +156,3 @@ public final class ClientSession {
+     lazy var voice = VoicePlayer()
+-    var lastState: ClientState?
+-    var lastFocus: (role: String, title: String, context: String)?
+-    var lastFocusAfter: String?  // the last command run when `lastFocus` was read
+-    var lastRanCmd: String?  // cmd_id of the last command this client finished
+     var seenCmds = SeenCommands()  // each cmd_id runs once per session
+-    var readingFocus = false
+-    var stateTimer: Timer?
+-
+     /// Speaks `say` lines; nil = silent. Replaceable (tests use a fake).
+@@ -291,3 +286,2 @@ public final class ClientSession {
+         tap?.stop()
+-        stateTimer?.invalidate()
+         blankTimer?.invalidate()
+@@ -312,3 +306,2 @@ public final class ClientSession {
+         }
+-        stateTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.publishState() }
+     }
+@@ -602,55 +595,2 @@ public final class ClientSession {
+
+-    /// The frontmost app name the brain may see (it goes into the planner's
+-    /// context): in Private mode only the target's own name, never another
+-    /// app's; on the whole screen, whichever app is in front.
+-    static func reportedFrontmost(name: String?, pid: pid_t?, hasTarget: Bool, targetPID: pid_t?) -> String? {
+-        guard hasTarget else { return name }
+-        guard let pid, let targetPID, pid == targetPID else { return nil }
+-        return name
+-    }
+-
+-    func publishState() {
+-        let front = Apps.frontmost
+-        let p = Displays.pointer
+-        guard !busy else { return }
+-        let targetPID = config.targetApp.flatMap { t in capturer?.bound?.pid ?? ScreenCapturer.targetProcess(t)?.processIdentifier }
+-        let frontName = Self.reportedFrontmost(name: front?.localizedName, pid: front?.processIdentifier,
+-                                               hasTarget: config.isPrivate, targetPID: targetPID)
+-        // What Space or Return would press, for the brain's safety gate: read
+-        // only from the app AX may read (the target, else the frontmost app),
+-        // off the main thread so an app that hangs cannot stall the client;
+-        // the next report carries it.
+-        // Each read carries the last command that had run when it started
+-        // (`after_cmd`): the brain discards a read that a later focus-moving
+-        // command may have made stale, however late the read arrives.
+-        if AXPermission.trusted, !readingFocus {
+-            readingFocus = true
+-            let app = AXSearch.app(target: config.targetApp, bound: capturer?.bound)
+-            let after = lastRanCmd
+-            DispatchQueue.global(qos: .utility).async { [weak self] in
+-                let f = AXSearch.focus(of: app)
+-                DispatchQueue.main.async {
+-                    self?.lastFocus = f
+-                    self?.lastFocusAfter = after
+-                    self?.readingFocus = false
+-                }
+-            }
+-        }
+-        let focus = lastFocus
+-        let s = ClientState(held: executor.held.names, frontmostApp: frontName, pointerX: p.x.rounded(), pointerY: p.y.rounded(),
+-                            axFocus: focus.map { ($0.role, $0.title) }, focusContext: focus?.context,
+-                            focusAfterCmd: lastFocusAfter)
+-        // Only on change, and the pointer only coarsely, to keep traffic low.
+-        var coarse = s
+-        coarse.pointer = .init(x: (p.x / 50).rounded() * 50, y: (p.y / 50).rounded() * 50)
+-        guard coarse != lastState else { return }
+-        lastState = coarse
+-        var data = (try? JSONValue.from(s)) ?? [:]
+-        if case .object(var o) = data {
+-            o["drive_consent"] = .bool(config.driveConsent)
+-            data = .object(o)
+-        }
+-        connection.send(Envelope(type: EventType.clientState, session: sessionID, ts: clock.now(), data: data))
+-    }
+-
+     // MARK: - Incoming
+@@ -659,2 +599,18 @@ public final class ClientSession {
          switch env.type {
 +        case "desktop.observe":
 +            windowTarget = nil
@@ -28,15 +103,17 @@ index c7ebd87..fc0b3d6 100644
 +                return
 +            }
 +            let pid = executor.targetPID(at: nil)
++            let detail = try? env.payload(ObservationRequest.self).detail_window
 +            Task { @MainActor in
 +                let focus = pid.flatMap { AXNode.application(pid: $0).node(kAXFocusedWindowAttribute) }
 +                self.executor.observedWindow = focus
-+                let (state, target) = await DesktopObservation.read(display: display, keyboardPID: pid, focus: focus?.frame)
++                let (state, target) = await DesktopObservation.read(display: display, keyboardPID: pid,
++                    focus: focus?.frame, clock: self.clock, detail: detail)
 +                self.windowTarget = target
 +                self.send("desktop.observation", state)
 +            }
          case EventType.sessionCreated:
-@@ -979,6 +995,8 @@ public final class ClientSession {
+@@ -979,6 +935,8 @@ public final class ClientSession {
          let ticket = generation
 -        let mapping = cmd.frame_seq.flatMap { frames[$0] } ?? latest
 -        let parsed = CommandParser.parse(cmd.line, width: mapping?.shotW, height: mapping?.shotH)
@@ -48,26 +125,44 @@ index c7ebd87..fc0b3d6 100644
 -            var reason = "unparsed"
 +            var reason = isWindow ? "invalid_window_target" : "unparsed"
              if case .rejected(let r)? = parsed?.result { reason = r }
-@@ -997,3 +1015,3 @@ public final class ClientSession {
+@@ -997,3 +955,3 @@ public final class ClientSession {
          }
 -        if let pt = command.point, history.isStale(seq: cmd.frame_seq, now: clock.now(), point: pt) {
 +        if window == nil, let pt = command.point, history.isStale(seq: cmd.frame_seq, now: clock.now(), point: pt) {
              finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
-@@ -1026,2 +1044,4 @@ public final class ClientSession {
+@@ -1026,2 +984,4 @@ public final class ClientSession {
          }
 +        let cancel = DispatchSemaphore(value: 0)
 +        cancelInput = cancel
          work.async { [weak self] in
-@@ -1029,3 +1049,3 @@ public final class ClientSession {
+@@ -1029,3 +989,3 @@ public final class ClientSession {
              guard let self, self.generation == ticket else { return }
 -            let out = backend.execute(command, mapping: mapping)
 +            let out = backend.execute(command, mapping: mapping, window: window, cancel: cancel)
              DispatchQueue.main.async {
-@@ -1080,2 +1100,3 @@ public final class ClientSession {
+@@ -1037,4 +997,2 @@ public final class ClientSession {
+
+-    /// What the brain gets for one command: `error` and `observed` only,
+-    /// never `localNote`.
+     /// `press #N` and friends: resolve N in the table the brain named, then
+@@ -1069,8 +1027,4 @@ public final class ClientSession {
+     func commandResult(_ cmd: WireCommand, _ out: ExecOutcome) -> CommandResult {
+-        var obs = out.observedJSON
+-        if case .object(var o) = obs, !out.planned.isEmpty, config.mode == .dryRun {
+-            o["planned"] = .array(out.planned.prefix(12).map { .string($0.describe) })
+-            obs = .object(o)
+-        }
+-        return CommandResult(cmdID: cmd.cmd_id, ok: out.ok, at: out.postedAt ?? clock.now(), error: out.error, observed: obs)
++        // Keep accessibility readback local to the executor.
++        CommandResult(cmdID: cmd.cmd_id, ok: out.ok, at: out.postedAt ?? clock.now(), error: out.error)
+     }
+@@ -1080,4 +1034,4 @@ public final class ClientSession {
          inFlight = nil
 +        cancelInput = nil
          busy = !queue.isEmpty
-@@ -1129,2 +1150,5 @@ public final class ClientSession {
+-        lastRanCmd = cmd.cmd_id
+         send(EventType.commandResults, CommandResults(results: [commandResult(cmd, out)]))
+@@ -1129,2 +1083,5 @@ public final class ClientSession {
          generation = UUID()
 +        // Wake a timed hold or drag before waiting for the input queue.
 +        cancelInput?.signal()
@@ -144,7 +239,7 @@ index 5cfa609..abb9c64 100644
 +            route(ev, to: target, at: point)
              tag(ev, flags: e.flags)
 diff --git a/app/Sources/FreefallClient/Executor.swift b/app/Sources/FreefallClient/Executor.swift
-index 97aafea..baa19ee 100644
+index 97aafea..c928662 100644
 --- a/app/Sources/FreefallClient/Executor.swift
 +++ b/app/Sources/FreefallClient/Executor.swift
 @@ -9,3 +9,3 @@ public struct ExecOutcome: Sendable {
@@ -307,12 +402,15 @@ index 97aafea..baa19ee 100644
 -            try postAll(planned, to: .process(pid))
 +            try postAll(planned, to: window.map { .window(pid, $0.id, origin: $0.bounds.origin) } ?? .process(pid), cancel: cancel)
          } catch {
-@@ -330,2 +403,3 @@ public final class Executor {
+@@ -330,5 +403,49 @@ public final class Executor {
          }
-+        let t = clock.now()
-         var observed: [String: String] = ["pid": String(pid)]
-@@ -335,2 +409,47 @@ public final class Executor {
-
+-        var observed: [String: String] = ["pid": String(pid)]
+-        if let f = app.focused { observed.merge(f.summary.mapValues { $0 }, uniquingKeysWith: { a, _ in a }) }
+-        return ExecOutcome(ok: true, via: planned.isEmpty ? "noop" : "pid-events", postedAt: t, observed: observed, planned: planned, cursor: cursor)
++        return ExecOutcome(ok: true, via: planned.isEmpty ? "noop" : "pid-events",
++                           postedAt: clock.now(), planned: planned, cursor: cursor)
++    }
++
 +    /// Convert a displacement in points to the range exposed by a scrollbar.
 +    static func scrollValue(delta: Int, value: Double, low: Double, high: Double,
 +                            viewport: Double, content: Double) -> Double? {
@@ -356,16 +454,14 @@ index 97aafea..baa19ee 100644
 +            return false
 +        }
 +        return false
-+    }
-+
-     /// Press a button-like element, or focus a text element.
-@@ -428,3 +547,4 @@ public final class Executor {
+     }
+@@ -428,3 +545,4 @@ public final class Executor {
      /// whole result, even when the original text already matched.
 -    func replaceSelection(_ selection: SelectedAll, text: String, pid: pid_t, requested: AXNode?, planned: [OSEvent]) -> ExecOutcome {
 +    func replaceSelection(_ selection: SelectedAll, text: String, pid: pid_t, requested: AXNode?,
 +                          planned: [OSEvent], cancel: DispatchSemaphore? = nil) -> ExecOutcome {
          let field = selection.field
-@@ -437,9 +557,31 @@ public final class Executor {
+@@ -437,9 +555,31 @@ public final class Executor {
          let expected = Self.normalizeAXText(text)
 -        guard let attribute = [kAXSelectedTextAttribute, kAXValueAttribute].first(where: field.isSettable),
 -              field.set(attribute, text), waitForAXValue(field, matching: { Self.normalizeAXText($0) == expected }) != nil else {
@@ -380,9 +476,7 @@ index 97aafea..baa19ee 100644
 +                return ExecOutcome(ok: true, via: attribute == kAXSelectedTextAttribute ? "ax-insert" : "ax-value",
 +                                   postedAt: t, observed: field.summary(), planned: planned)
 +            }
-         }
--        return ExecOutcome(ok: true, via: attribute == kAXSelectedTextAttribute ? "ax-insert" : "ax-value",
--                           postedAt: t, observed: field.summary(), planned: planned)
++        }
 +
 +        // Some controls accept the AX request but ignore the edit. A plain type
 +        // can still replace the selection if the same field is unchanged.
@@ -400,10 +494,12 @@ index 97aafea..baa19ee 100644
 +            // A retry must replace the still-selected text, never append it.
 +            if unchanged() { selectedAll = selection }
 +            return failed
-+        }
+         }
+-        return ExecOutcome(ok: true, via: attribute == kAXSelectedTextAttribute ? "ax-insert" : "ax-value",
+-                           postedAt: t, observed: field.summary(), planned: planned)
 +        return ExecOutcome(ok: true, via: "pid-events", postedAt: clock.now(), observed: field.summary(), planned: planned)
      }
-@@ -548,11 +690,6 @@ public final class Executor {
+@@ -548,11 +688,6 @@ public final class Executor {
 
 -    /// Name -> app or folder on this Mac (OpenTarget), else a running app by
 -    /// name or bundle id. Replaceable in tests.
@@ -417,7 +513,7 @@ index 97aafea..baa19ee 100644
 -        if let t = OpenTarget.resolve(name, home: fm.homeDirectoryForCurrentUser.path, isFolder: isFolder,
 +        if let t = OpenTarget.resolve(name, home: fm.homeDirectoryForCurrentUser.path, isFolder: { _ in false },
                                        list: { (try? fm.contentsOfDirectory(atPath: $0)) ?? [] }) {
-@@ -566,4 +703,9 @@ public final class Executor {
+@@ -566,4 +701,9 @@ public final class Executor {
      /// bring it forward (drive); background opens without taking focus.
 -    /// Returns an error string or nil. Replaceable in tests.
 -    public var performOpen: (OpenTarget, Bool) -> String? = { target, activate in
@@ -429,7 +525,7 @@ index 97aafea..baa19ee 100644
 +    }
 +    public var performOpen: (OpenTarget, Bool) -> Result<pid_t, OpenFailure> = { target, activate in
          let ws = NSWorkspace.shared
-@@ -572,3 +714,7 @@ public final class Executor {
+@@ -572,3 +712,7 @@ public final class Executor {
          let done = DispatchSemaphore(value: 0)
 -        var failed = false
 +        var result: Result<pid_t, OpenFailure> = .failure(.failed)
@@ -438,7 +534,7 @@ index 97aafea..baa19ee 100644
 +            done.signal()
 +        }
          switch target {
-@@ -576,27 +722,15 @@ public final class Executor {
+@@ -576,27 +720,15 @@ public final class Executor {
              if let browser {
 -                ws.open([url], withApplicationAt: browser, configuration: cfg) { _, e in
 -                    failed = e != nil
@@ -474,11 +570,11 @@ index 97aafea..baa19ee 100644
 +        if done.wait(timeout: .now() + 5) == .timedOut { return .failure(.timeout) }
 +        return result
      }
-@@ -605,3 +739,2 @@ public final class Executor {
+@@ -605,3 +737,2 @@ public final class Executor {
      public var targetBrowser: () -> URL? = { nil }
 -    public var defaultHandler: (URL) -> URL? = { NSWorkspace.shared.urlForApplication(toOpen: $0) }
 
-@@ -658,16 +791,21 @@ public final class Executor {
+@@ -658,16 +789,21 @@ public final class Executor {
          }
 -        let t = clock.now()
 -        if let err = performOpen(target, mode == .drive) { return fail(err) }
@@ -512,17 +608,17 @@ index 97aafea..baa19ee 100644
 +                lastPID = pid
 +                keyboardPID = pid
              case .folder: break
-@@ -676,3 +814,3 @@ public final class Executor {
+@@ -676,3 +812,3 @@ public final class Executor {
          var observed = ["open": kind]
 -        if mode == .drive, case .app(let path) = target, let pid = runningPID(path),
 +        if mode == .drive, case .app(let path) = target,
             let app = NSRunningApplication(processIdentifier: pid), app.bundleURL?.path == path {
-@@ -680,3 +818,3 @@ public final class Executor {
+@@ -680,3 +816,3 @@ public final class Executor {
          }
 -        return ExecOutcome(ok: true, via: "workspace", postedAt: t, observed: observed)
 +        return ExecOutcome(ok: true, via: "workspace", postedAt: clock.now(), observed: observed)
      }
-@@ -711,8 +849,2 @@ public final class Executor {
+@@ -711,8 +847,2 @@ public final class Executor {
 
 -    /// The running process for an app bundle path. Replaceable in tests.
 -    public var runningPID: (String) -> pid_t? = { path in
@@ -531,11 +627,11 @@ index 97aafea..baa19ee 100644
 -    }
 -
      // MARK: element commands (press #N, type #N "...", focus #N)
-@@ -867,2 +999,3 @@ public final class Executor {
+@@ -867,2 +997,3 @@ public final class Executor {
          pressedAt = nil
 +        defer { pressedTarget = nil }
          switch mode {
-@@ -871,3 +1004,3 @@ public final class Executor {
+@@ -871,3 +1002,3 @@ public final class Executor {
          case .background:
 -            if let pid = lastPID { for e in evs { try? poster.post(e, to: .process(pid)) } }
 +            if let pid = lastPID { for e in evs { try? poster.post(e, to: pressedTarget ?? .process(pid)) } }
@@ -642,6 +738,20 @@ index 1c276d6..4a92cd3 100644
 +            o.model.followPointer = false
 +            o.drawing.setVisibleToModel(false)
              o.show()
+diff --git a/app/Tests/FreefallClientTests/AXSearchTests.swift b/app/Tests/FreefallClientTests/AXSearchTests.swift
+index 7eb6d6c..67dee2c 100644
+--- a/app/Tests/FreefallClientTests/AXSearchTests.swift
++++ b/app/Tests/FreefallClientTests/AXSearchTests.swift
+@@ -42,9 +42,2 @@ import Testing
+
+-    @Test func stateReportsNoOtherFrontmostAppWhileATargetIsSet() {
+-        #expect(ClientSession.reportedFrontmost(name: "Mail", pid: 10, hasTarget: true, targetPID: 20) == nil)
+-        #expect(ClientSession.reportedFrontmost(name: "Mail", pid: 10, hasTarget: true, targetPID: nil) == nil)
+-        #expect(ClientSession.reportedFrontmost(name: "FixtureApp", pid: 20, hasTarget: true, targetPID: 20) == "FixtureApp")
+-        #expect(ClientSession.reportedFrontmost(name: "Mail", pid: 10, hasTarget: false, targetPID: nil) == "Mail")
+-    }
+-
+     @Test func secureFieldsAreNeverListed() {
 diff --git a/app/Tests/FreefallClientTests/ApplicationNamesTests.swift b/app/Tests/FreefallClientTests/ApplicationNamesTests.swift
 index 457426b..1cc3edc 100644
 --- a/app/Tests/FreefallClientTests/ApplicationNamesTests.swift

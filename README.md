@@ -85,9 +85,7 @@ The planner checks each command before dispatch and waits for its acknowledgment
 
 Pointer and inspection commands start with the number of a current image. Historical images are read-only. For example, `click 1 220 90` targets the desktop at (220, 90), and `click 2 220 90` uses the second image’s own pixel grid. The same rule applies to `double`, `move`, `scroll` and `inspect`. Each image has its origin at the top left. A missing image or an out-of-bounds point is rejected.
 
-For small labels, `click 2 "Save As"` checks accessible control names first, then static captions. With no match it asks Apple Vision to locate a unique text fragment on one line. Missing or ambiguous text produces no click. The model can still use coordinates for icons, stylized text or repeated labels.
-
-When an interaction leaves the window largely unchanged, the client can also use local text recognition to supply up to 32 short text lines and their centers. This gives the model coordinates on custom-drawn interfaces. Only the last matching image's results are reused. Recognized text can contain sensitive information or transcription errors. The model receives it as an observation, and the agent never redirects a click automatically.
+The model locates targets visually and clicks by pixel coordinates. For small targets it can request a higher-resolution crop with `inspect 2 120 80 320 240`, then click in the new image.
 
 The [action language](agent/actions.py) includes right clicks, dragging, relative movement and timed input. For example, `drag 2 310 400 to 2 310 200` drags within the keyboard window, `scroll 2 down` scrolls from its center and `hold shift+right 300` holds the chord for 300 ms. A key or button hold lasts at most five seconds. Cancellation releases held input. Both ends of a drag are checked before starting.
 
@@ -109,13 +107,11 @@ The client estimates visibility from window bounds and stacking order. Transpare
 
 Image 2 normally shows the keyboard window at up to 1,280 pixels on its long edge. The client matches the app's Accessibility focus to a window owned by that process. When focus bounds are unavailable it uses the app's frontmost normal window. Before sending pointer input it rechecks the window identity and the pixels around the target. The native client maps image pixels to global macOS points using the observed window’s bounds and addresses input to that process and window. Images from other displays can have negative global coordinates.
 
-When available, the model receives up to 36 accessible controls and 64 short static labels, with centers in image coordinates. Scrollbars report their positions. The client also reports the window's edited flag and focused text selection offsets, character count and line index when exposed by macOS. It skips secure fields and requests no selected string. The scan is limited to 800 nodes and a nominal 80 ms. Labels can contain private document or page information. Accessibility trees can be incomplete or include obscured controls.
-
-The full window map lists items by vertical and then horizontal position. Up to 16 labels missing since the preceding view of that window appear separately as historical data without coordinates. This comparison excludes OCR results and expires after one observation.
+The model reads controls, text and selection state from the images. The only app metadata it receives is `keyboard_target`, `target_visibility`, `frontmost_app` and `visible_apps`. The native client uses Accessibility locally for window validation and background input. It sends an acknowledgment with the command ID, status, timing and any error. Both the action model and the completion reviewer use the images to check the result.
 
 For direct mouse input the client also supplies a window number and window-relative position, following [winctl's hit-testing notes](https://github.com/NSExceptional/winctl#readme). These use an undocumented event field and an optional CoreGraphics symbol. Delivery can vary across apps and macOS releases. A successful dispatch alone does not establish that a control responded.
 
-A detail inspection temporarily replaces image 2 with a crop. The display stream already captures up to 2,560 pixels on its long edge. For an inspection of the keyboard window, the [observation request](native/observation.patch) asks ScreenCaptureKit for up to 2,560 pixels on the next capture of that window, subject to its actual size and scale. The crop uses those extra samples while clicks and controls keep the normal window coordinate mapping. A major visual change or a different target cancels the inspection.
+A detail inspection temporarily replaces image 2 with a crop. The display stream already captures up to 2,560 pixels on its long edge. For an inspection of the keyboard window, the [observation request](native/freefall.patch) asks ScreenCaptureKit for up to 2,560 pixels on the next capture of that window, subject to its actual size and scale. The crop uses those extra samples while pointer actions keep the normal window coordinate mapping. A major visual change or a different target cancels the inspection.
 
 After input, the planner compares the frame's capture time with the time macOS posted the action. If a newer frame is already buffered, it is eligible immediately, even if it arrived before the command acknowledgment. Otherwise the planner waits for the stream. When capture timestamps are unavailable, it uses the next frame after acknowledgment.
 
@@ -125,7 +121,7 @@ After input, if the keyboard window stays the same, the client samples it until 
 
 By default the agent acts on the first observation. Pass `--plan` to request a short advisory plan from the same model before the first observation. Only the action stream can send desktop input.
 
-The model can optionally start a visual turn with a short `seen` statement to carry facts across screen changes. These reports share the task memory budget with action acknowledgments and any matching control names. The agent skips identical successive reports. The agent groups repeated notes and acknowledgments when rebuilding a context window. The database retains each action and note.
+The model can optionally start a visual turn with a short `seen` statement to carry facts across screen changes. These reports share the task memory budget with action acknowledgments. Each acknowledgment records the command exactly as issued. The agent skips identical successive reports. The agent groups repeated notes and acknowledgments when rebuilding a context window. The database retains each action and note.
 
 The agent keeps up to four past views in memory for the current instruction. When a window changes substantially or the target switches, it saves the preceding normal window view, or the display if no window was available. The model sees the available turn numbers. `recall 5` adds the saved view from turn 5 to the next observation for comparison. Only current images accept commands. Historical JPEGs never enter SQLite.
 
@@ -146,7 +142,7 @@ The [independent research notes](https://github.com/leezhuuuuu/skydive-research/
 
 Each completed, empty or failed action turn in `.state/metrics.jsonl` records its status, text source, recognized event counts and available token usage. The `planning`, `summaries` and `review` entries cover extra calls. Diagnostics omit prompts, images, raw events and exception messages.
 
-- `capture` records display wait, window snapshot, settling and OCR times. Display capture and window capture completion use the same native session clock. `window_minus_display_ms` is positive when the window timestamp is later.
+- `capture` records display wait, window snapshot and settling times. Display capture and window capture completion use the same native session clock. `window_minus_display_ms` is positive when the window timestamp is later.
 - `prefix_bytes` measures the text history appended before images. `context_before` and `context_tokens` give the window occupancy before and after the turn. `images_sent` and `jpeg_bytes_sent` count the uploaded images.
 - `ttft_ms` includes network and queue time. `stream_span_ms` measures the first through last text deltas. A bounded reader continues during input acknowledgments. `render_ms` measures the gateway's input rendering time.
 - `actions` records each physical command's verb, start and elapsed time, including window validation, send and acknowledgment wait when applicable. These times can overlap model output.
@@ -155,4 +151,4 @@ Each completed, empty or failed action turn in `.state/metrics.jsonl` records it
 
 The [live benchmark](docs/benchmarks.md) has 28 independently graded tasks on a dashboard, canvas, scheduling app and native documents. It requires explicit execution and sends real screen images to your configured model.
 
-`.state/tasks.sqlite` stores unencrypted task text, including typed strings, model observations, matched labels, previous requests and virtual files. `.state/metrics.jsonl` records the frame wait (`frame_wait_ms`), estimated image age at request time (`frame_age_ms`), time to the first parsed physical command (`first_action_ms`), image dimensions, window index and provider token counts when available. Disk history can grow over time. Screenshots stay in memory locally. The state directory, dependencies and machine-specific settings are ignored by Git.
+`.state/tasks.sqlite` stores unencrypted task text, including typed strings, model observations, previous requests and virtual files. `.state/metrics.jsonl` records the frame wait (`frame_wait_ms`), estimated image age at request time (`frame_age_ms`), time to the first parsed physical command (`first_action_ms`), image dimensions, window index and provider token counts when available. Disk history can grow over time. Screenshots stay in memory locally. The state directory, dependencies and machine-specific settings are ignored by Git.

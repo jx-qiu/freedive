@@ -49,6 +49,31 @@ class HeadlessTests(IsolatedAsyncioTestCase):
 
 
 class LiveBoundaryTests(IsolatedAsyncioTestCase):
+    async def test_private_marker_and_focus_guard_never_appear_in_observations(self):
+        screen = Safari(execute=True)
+        screen.owned, screen.workspace, screen.markers = 37, Mock(), {"Work queue"}
+        window = Mock(window_id=37)
+        window.pixels.height = 600
+        state = {"keyboard_target": "Safari"}
+        with (patch.object(Desktop, "_snapshot", return_value=(window, state)),
+              patch("tests.live_workspace.subprocess.check_output", return_value=b"90 field\n") as guard):
+            self.assertEqual(await screen._snapshot(), (window, {"keyboard_target": "Safari"}))
+            self.assertEqual(guard.call_args.args[0][1:], ["37", "600", "Work queue"])
+            guard.return_value = b"-1 other\n"
+            with self.assertRaisesRegex(Boundary, "page_changed"):
+                await screen._snapshot()
+
+    async def test_setup_calibrates_the_content_boundary_from_the_fixture_header(self):
+        screen = Safari(execute=True)
+        screen.keyboard_window = Mock()
+        screen.keyboard_window.pixels.size = (960, 600)
+        screen.setup_action, screen.observe = AsyncMock(), AsyncMock()
+        workspace = Mock(url="http://localhost", state={"ready": True})
+        with patch("tests.live_workspace.fixture_guard", return_value=(106, "other")) as guard:
+            await screen.load(workspace, "Studio")
+            guard.assert_awaited_once_with(screen.keyboard_window, ["Studio"])
+        self.assertEqual((screen.size, screen.top), ((960, 600), 96))
+
     async def test_transfer_creates_a_separate_background_editor(self):
         screen = Safari(execute=True)
         screen.workspace = Mock()
@@ -78,11 +103,11 @@ class LiveBoundaryTests(IsolatedAsyncioTestCase):
         screen.keyboard_window = Mock(window_id=37)
         save = Command("press", ("cmd+s",), "press cmd+s")
         with patch.object(Desktop, "act", new_callable=AsyncMock) as send:
-            for window, role in [(38, "AXTextArea"), (37, "AXButton")]:
-                screen._snapshot = AsyncMock(return_value=(Mock(window_id=window), {"keyboard_focus": role}))
+            for window, focus in [(38, "editor"), (37, "other")]:
+                screen._guarded_snapshot = AsyncMock(return_value=(Mock(window_id=window), {}, focus))
                 with self.assertRaises(Boundary):
                     await screen.act(save, None)
-            screen._snapshot = AsyncMock(return_value=(screen.keyboard_window, {"keyboard_focus": "AXTextArea"}))
+            screen._guarded_snapshot = AsyncMock(return_value=(screen.keyboard_window, {}, "editor"))
             for cmd in (Command("open", ("Another App",), ""), Command("press", ("cmd+n",), ""),
                         Command("click", (80, 100), ""), Command("click", (80, 20), "", 37)):
                 with self.assertRaises(Boundary):
@@ -105,13 +130,15 @@ class LiveBoundaryTests(IsolatedAsyncioTestCase):
 
     async def test_page_must_still_have_keyboard_focus_before_typing_in_active_safari(self):
         screen = Safari(execute=True)
-        screen._snapshot = AsyncMock(return_value=(None, {"frontmost_app": "Safari"}))
+        screen._guarded_snapshot = AsyncMock(return_value=(None, {"frontmost_app": "Safari"}, "field"))
         screen.workspace = Mock()
         screen.workspace.checkpoint.return_value = dict(textFocus=True, pageFocus=False)
         cmd = Command("type", ("text",), "")
         with patch.object(Desktop, "act", new_callable=AsyncMock) as send:
             with self.assertRaisesRegex(Boundary, "outside_field"):
                 await screen.act(cmd, None)
+            with self.assertRaisesRegex(Boundary, "outside_field"):
+                await screen.act(Command("press", ("enter",), ""), None)
             send.assert_not_awaited()
             screen.workspace.checkpoint.return_value = dict(textFocus=True, pageFocus=True)
             await screen.act(cmd, None)

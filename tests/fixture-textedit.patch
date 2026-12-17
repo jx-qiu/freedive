@@ -1,6 +1,6 @@
 --- a/.build/freefall/app/Sources/FreefallClient/Executor.swift
 +++ b/.build/freefall/app/Sources/FreefallClient/Executor.swift
-@@ -757,2 +757,14 @@
+@@ -755,2 +755,14 @@
          if mode == .guide { return fail(Self.guideRefusal) }
 +        // Fixture only. LaunchServices can select an unrelated TextEdit instance.
 +        if name.hasPrefix("TextEdit#") {
@@ -20,9 +20,11 @@
 @@ -17 +17 @@
 -from agent.actions import parse
 +from agent.actions import Command, parse
-@@ -83,0 +84,5 @@
-+
+@@ -85 +85,6 @@
+-    async def _snapshot(self):
 +    async def dispatch(self, cmd, frame):
 +        if self.document and cmd.verb == "open" and cmd.args == ("TextEdit",):
 +            cmd = Command("open", (f"TextEdit#{self.document}",), cmd.line)
 +        return await super().dispatch(cmd, frame)
++
++    async def _snapshot(self):

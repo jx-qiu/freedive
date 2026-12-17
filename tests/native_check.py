@@ -2,34 +2,11 @@
 
 import argparse
 import asyncio
-from io import BytesIO
 from unittest.mock import patch
 
-from PIL import Image, ImageDraw, ImageFont
-
 from agent.actions import parse
-from agent.desktop import Desktop, _launch, locate_text
-from agent.vision import Frame, View
-
-
-async def check_text_click(display):
-    image = Image.new("RGB", (640, 320), "white")
-    draw = ImageDraw.Draw(image)
-    font = ImageFont.load_default(size=36)
-    for x, y, text in [(390, 50, "Accept"), (70, 130, "Cancel"), (70, 220, "Cancel")]:
-        draw.text((x, y), text, fill="black", font=font)
-    jpeg = BytesIO()
-    image.save(jpeg, "JPEG", quality=95)
-    window = View(Frame.decode(1, jpeg.getvalue(), window_id=77), 768)
-    click = await locate_text(parse('click 2 "Ac cept"', display, window))
-    x, y = click.point
-    if click.window_id != 77 or not (390 <= x <= 530 and 50 <= y <= 95):
-        raise AssertionError(f"Text resolved outside the label or target window: {click}")
-    try:
-        await locate_text(parse('click 2 "Cancel"', display, window))
-    except ValueError:
-        return
-    raise AssertionError("Duplicate labels must not resolve to a click")
+from agent.desktop import Desktop, _launch
+from agent.vision import View
 
 
 async def main():
@@ -75,8 +52,6 @@ async def main():
                 if demo:
                     await asyncio.sleep(1.7)
 
-    if not demo:
-        await check_text_click(view)
     print(f"Native check passed · synthetic frame and {len(lines)} dry-run acknowledgments")
 
 

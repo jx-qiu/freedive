@@ -14,7 +14,7 @@ from PIL import Image
 from websockets.asyncio.client import connect
 
 from agent.actions import Command, OUTPUT_RULES, parse
-from agent.desktop import Desktop, locate_text
+from agent.desktop import Desktop
 from agent.vision import Frame, View
 from agent.loop import Agent, PLAN
 from agent.memory import Memory
@@ -241,13 +241,13 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
                 run = asyncio.create_task(agent.run())
                 initial = dict(frontmost_app="Finder", visible_apps=["Finder"])
                 covered = dict(frontmost_app="Browser", visible_apps=["Browser"],
-                               keyboard_target="TextEdit", target_visibility="covered",
-                               keyboard_focus="AXTextArea", window_edited=False,
-                               text_selection=dict(start=5, length=0, total=10, line_index=1))
+                               keyboard_target="TextEdit", target_visibility="covered")
+                private = dict(window_title="Private title", keyboard_focus="AXTextArea",
+                               window_edited=False, text_selection={"start": 12})
                 visible = covered | dict(visible_apps=["Browser", "TextEdit"], target_visibility="visible")
                 for seq, state in enumerate((initial, covered), start=7):
                     window = base64.b64encode(jpeg()).decode() if state is covered else None
-                    await observe(ws, **state, window_title="Private title", keyboard_window=window, window_id=12)
+                    await observe(ws, **state, **private, keyboard_window=window, window_id=12)
                     cmd, = (await receive(ws, "computer.commands"))["cmds"]
                     self.assertEqual((cmd["line"], cmd["frame_seq"]), (OPEN.line, seq))
                     # Identical pixels. The first eligible frame beats the ACK.
@@ -257,7 +257,8 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
                     ])
                 await observe(ws, **visible)
                 for _ in range(2):  # action and final review
-                    await observe(ws, **covered, window_id=13, keyboard_window=base64.b64encode(jpeg("blue")).decode())
+                    await observe(ws, **covered, **private, window_id=13,
+                                  keyboard_window=base64.b64encode(jpeg("blue")).decode())
                 self.assertEqual(await asyncio.wait_for(run, 2), "checked")
                 self.assertEqual([len(images) for _, _, images in model.requests], [1, 2, 1, 2])
                 self.assertEqual(model.requests[1][2], (model.requests[0][2][0], jpeg()))
@@ -269,7 +270,8 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotEqual(model.requests[3][2][1], jpeg("blue"))
                 self.assertNotIn("keyboard_window", memory.history(10))
                 initial.update(keyboard_target=None, target_visibility=None)
-                for (_, prompt, _), expected in zip(model.requests, [initial, covered, visible, covered]):
+                states = [initial, covered, visible, covered, covered]
+                for (_, prompt, _), expected in zip(model.requests + model.checks, states, strict=True):
                     line, = [line for line in prompt.splitlines() if line.startswith("Desktop state ")]
                     self.assertEqual(json.loads(line.removeprefix("Desktop state ")), expected)
                     self.assertNotIn("Private title", prompt)
@@ -279,8 +281,10 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
     async def test_window_crop_uses_same_window_even_when_display_changes(self):
         async with connected(execute=True) as (screen, ws, _):
             model = Model(["inspect 2 40 50 80 60"], ["click 2 6 8"], ['done "Selected"'])
+            # Even a native hint at the exact click point must stay out of the session.
             state = dict(keyboard_target="Editor", target_visibility="on another display",
-                         window_id=27, keyboard_window=base64.b64encode(jpeg()).decode())
+                         window_id=27, keyboard_window=base64.b64encode(jpeg()).decode(),
+                         controls=[dict(center=[43, 54], role="Button", name="Private label")])
             with closing(Memory(":memory:", "test", "Choose a color")) as memory:
                 agent = Agent(screen, model, memory, log=lambda _: None)
                 run = asyncio.create_task(agent.run())
@@ -309,8 +313,11 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
                 detail = "Image 2: detail of keyboard window (Editor), 160x120 pixels.\n"
                 self.assertTrue(model.requests[1][1].endswith(detail + OUTPUT_RULES))
                 self.assertEqual(model.requests[2][2][1], jpeg("blue"))
-                self.assertIn("acked: click 2 6 8", memory.history(10))
+                self.assertIn("acked: click 2 6 8\n", memory.history(10))
                 self.assertNotIn("window 27", memory.history(10))
+                self.assertNotIn("Private label", memory.history(10))
+                for _, prompt, _ in model.requests + model.checks:
+                    self.assertNotIn("Private label", prompt)
                 self.assertEqual(agent.metrics[1]["target_visibility"], "on another display")
                 capture = agent.metrics[1]["capture"]
                 self.assertEqual(capture["window_seq"], 2)
@@ -323,89 +330,26 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
                     self.assertGreaterEqual(action[name], 0)
                 self.assertNotIn("click 2 6 8", json.dumps(action))
 
-    async def test_keyboard_input_waits_for_a_stable_window_and_reuses_ocr_until_pixels_change(self):
+    async def test_keyboard_input_waits_for_a_stable_window(self):
         screen = Desktop(execute=False)
         original = jpeg()
         update = jpeg(patch=(12, 12, 24, 24))
         screen.push(1, original)
         screen._snapshot = AsyncMock(side_effect=[
             (Frame.decode(1, image, window_id=27), None)
-            for image in (original, original, update, update, update, jpeg("blue"))
+            for image in (original, original, update, update)
         ])
 
         async def ack(kind, cmds):
             screen.pending[cmds[0]["cmd_id"]].set_result(None)
 
         screen._send = ack
-        text = b'[{"x":0.25,"y":0.75,"text":"Options"}]'
-        with patch("agent.desktop._recognize", return_value=text) as recognize:
-            frame, _ = await screen.observe()
-            recognize.assert_not_awaited()
-            await screen.act(parse("press pagedown", View(frame, 768)), frame)
-            screen.push(2, original)
-            await screen.observe()
-            self.assertEqual(screen.keyboard_window.source, update)
-            expected = (dict(center=[80, 150], role="OCR", name="Options"),)
-            self.assertEqual(screen.keyboard_window.controls, expected)
-            await screen.observe()
-            self.assertEqual(screen.keyboard_window.controls, expected)
-            await screen.observe()
-            self.assertEqual(screen.keyboard_window.controls, ())
-            recognize.assert_awaited_once_with(update)
-
-    async def test_accessible_labels_are_exact_and_unique_within_the_current_crop(self):
-        async with connected(execute=True) as (screen, ws, _):
-            state = dict(keyboard_target="Editor", window_id=27, keyboard_window=base64.b64encode(jpeg()).decode(),
-                         controls=[dict(center=[50, 65], role="CheckBox", name="Grid", checked=True),
-                                   dict(center=[70, 80], role="CheckBox", name="Grid lines", checked=False),
-                                   dict(center=[85, 65], role="StaticText", name="Grid"),
-                                   dict(center=[90, 65], role="OCR", name="Grid"),
-                                   dict(center=[200, 90], role="Button", name="Grid")])
-            model = Model(['click 2 "grid"'], ["inspect 2 40 50 80 60"], ['click 2 "grid"'], ['done "Selected"'])
-            with (closing(Memory(":memory:", "test", "Choose a control")) as memory,
-                  patch("agent.desktop._launch") as ocr, patch.object(screen, "act", return_value=None) as act):
-                run = asyncio.create_task(Agent(screen, model, memory, log=lambda _: None).run())
-                for _ in range(5):  # four actions and a fresh completion check
-                    await observe(ws, **state)
-                self.assertEqual(await asyncio.wait_for(run, 2), "Selected")
-                ocr.assert_not_awaited()
-                act.assert_awaited_once()
-                self.assertEqual(act.await_args.args[0], Command("click", (50, 65), 'click 2 "grid"', 27))
-                self.assertIn('at "Grid"', memory.history(10))
-                self.assertIn("Multiple controls", model.requests[1][1])
-                crop = model.requests[2][1]
-                self.assertIn('10 15 CheckBox checked "Grid"', crop)
-                self.assertIn('30 30 CheckBox unchecked "Grid lines"', crop)
-                self.assertIn('45 15 StaticText "Grid"', crop)
-                self.assertIn('50 15 OCR "Grid"', crop)
-                self.assertNotIn('Button "Grid"', crop)
-
-    async def test_unique_caption_is_usable_when_no_control_matches(self):
-        view = View(Frame.decode(1, jpeg(), window_id=12), 768)
-        caption = dict(center=[90, 65], role="StaticText", name="Topic")
-        view.frame.controls = (caption,)
-        click = parse('click 2 "topic"', view, view)
-        self.assertEqual((await locate_text(click)).point, (90, 65))
-        view.frame.controls += (caption | dict(center=[90, 100]),)
-        with self.assertRaisesRegex(ValueError, "Multiple controls"):
-            await locate_text(click)
-
-    async def test_visible_text_resolves_on_the_selected_image_and_rejects_ambiguity(self):
-        view = View(Frame.decode(1, jpeg()), 768)
-        detail = View(Frame.decode(1, jpeg("blue"), window_id=81), 768, (40, 50, 100, 90))
-        detail.frame.controls = (dict(center=[42, 55], role="OCR", name="Options"),)
-        click = parse('click 2 "Options"', view, detail)
-        proc = SimpleNamespace(communicate=AsyncMock(return_value=(b"0.5 0.25", None)),
-                               wait=AsyncMock(), returncode=0)
-        with patch("agent.desktop._launch", return_value=proc):
-            cmd = await locate_text(click)
-            proc.communicate.assert_awaited_once_with(b"Options\n" + detail.jpeg)
-            self.assertEqual(cmd.point, (70, 60))
-            self.assertEqual(cmd.window_id, 81)
-            for code in (2, 3):
-                proc.returncode = code
-                with self.assertRaisesRegex(ValueError, "unique visible text"):
-                    await locate_text(click)
+        frame, _ = await screen.observe()
+        await screen.act(parse("press pagedown", View(frame, 768)), frame)
+        screen.push(2, original)
+        await screen.observe()
+        self.assertEqual(screen.keyboard_window.source, update)
+        self.assertEqual(screen._snapshot.await_count, 4)
 
     async def test_window_pointer_revalidates_identity_and_pixels_before_posting(self):
         async with connected(execute=True) as (screen, ws, _):

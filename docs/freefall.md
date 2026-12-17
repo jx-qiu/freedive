@@ -58,7 +58,7 @@ The [native adapter](../tests/freefall_native.py) uses Freefall's stock Python p
 
 * **Freefall** used [upstream 4ddb9ab](https://github.com/walidboulanouar/freefall/tree/4ddb9ab5ba59b7576f63ae4d8a7423344bd25bee). All 103 files under `src/freefall` matched the Git objects. The [WebKit adapter](../tests/freefall_bench.py) provides pixels and posts the stock executor's OS events into Playwright. It uses the original planner, prompts, parser, capture loop, safety gate and completion logic. Capture uses 4 fps, a 2 s heartbeat and one recent frame per turn plus requested crops. The [vLLM provider](https://github.com/walidboulanouar/freefall/blob/4ddb9ab5ba59b7576f63ae4d8a7423344bd25bee/src/freefall/providers/openai_compatible.py) uses Chat Completions, temperature 0.2 and a 600-token cap.
 * **Freefall's checker** used `local`, the [CLI fallback without a separate checker key](https://github.com/walidboulanouar/freefall/blob/4ddb9ab5ba59b7576f63ae4d8a7423344bd25bee/src/freefall/cli.py#L753-L754). It returns 0.50 for `step_done`, equal to the final acceptance threshold and below the 0.80 early threshold. It does no visual verification. Safety confirmations remained enabled and unattended requests went unapproved. A human accepting prompts, an Accessibility element table or a separate decision model could change these results.
-* **Skydive** used `f26d05c` with unchanged production agent code since `46bb38d`. It uses Responses, temperature 0, constrained action generation, two image resolutions, local OCR on request, and separate planning and review calls. Both agents requested reasoning off. The server listed the requested model, and a separate Chat Completions probe using Freefall's payload reported zero reasoning tokens.
+* **Skydive** used `f26d05c` with unchanged production agent code since `46bb38d`. That version used Responses, temperature 0, constrained action generation, two image resolutions, local OCR on request, and separate planning and review calls. Both agents requested reasoning off. The server listed the requested model, and a separate Chat Completions probe using Freefall's payload reported zero reasoning tokens.
 * **Limits.** This measures the agents with their own inference and context policies. A decision turn can contain multiple actions and excludes separate planner or reviewer calls. The headless runs overlapped on the same server, so elapsed times in the CSV should not be treated as a speed comparison. The benchmark uses the upstream Python agent with test adapters. It does not measure the standalone Freefall desktop app, interactive confirmations or unrestricted computer use.
 
 ## Reproduce
@@ -89,7 +89,7 @@ The runners print one JSON object per case and a final count. They exit nonzero 
 For the optional native run, use a clean Mac desktop with screen recording and Accessibility permissions. This takes focus, opens a disposable Safari window and creates scratch documents in TextEdit. The loopback endpoint may forward window images to another machine. Keep personal work away from the test windows.
 
 ```sh
-make setup
+make setup .build/fixture-guard
 export SKYDIVE_FOREGROUND=1
 .venv/bin/python -m tests.freefall_native --execute --trace --seed 17 \
   focus complete filter sort reorder create details handoff triage copy compare adjust rollup \
@@ -102,13 +102,12 @@ For the four file tasks, build a separate test client from the same Swift revisi
 ```sh
 rig=$(mktemp -d "$PWD/.build/file-rig.XXXXXXXX")
 mkdir -p "$rig/.build/freefall"
-git archive 94d0aca agent native tests | tar -x -C "$rig"
-cp tests/freefall_bench.py "$rig/tests/"
+git archive HEAD agent native tests | tar -x -C "$rig"
 git -C .build/freefall archive e369e3ecf6733df6e6de389d2050f487c8f361cf app | tar -x -C "$rig/.build/freefall"
 patch -s -p1 -d "$rig/.build/freefall" < "$rig/native/freefall.patch"
 cp "$rig"/native/{DesktopObservation,ControlHost}.swift "$rig/.build/freefall/app/Sources/FreefallClient/"
-cp .build/text-point "$rig/.build/"
-patch -s -p1 -d "$rig" < tests/fixture-textedit.patch
+cp .build/fixture-guard "$rig/.build/"
+patch -s -p1 -d "$rig" < "$rig/tests/fixture-textedit.patch"
 swift build --package-path "$rig/.build/freefall/app" --product freefall-client -c debug
 PYTHONPATH="$rig:$PYTHONPATH" .venv/bin/python -P -m tests.freefall_native \
   --execute --trace --seed 17 file-read file-replace file-edit file-transfer

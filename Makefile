@@ -9,7 +9,7 @@ export SKYDIVE_BASE_URL SKYDIVE_MODEL SKYDIVE_API_KEY_ENV SKYDIVE_FOREGROUND
 
 .PHONY: live preview setup test demo cursor-demo client doctor check pointer-test
 .DEFAULT_GOAL := demo
-demo: .venv/.installed .build/fixture .build/text-point
+demo: .venv/.installed .build/fixture
 	$(PY) -m tests.demo
 
 live: setup
@@ -21,7 +21,7 @@ preview: setup
 cursor-demo: setup
 	$(PY) -m tests.native_check --cursor
 
-setup: .venv/.installed client .build/text-point
+setup: .venv/.installed client
 
 .venv/.installed: requirements.txt
 	test -x $(PY) || uv venv --python 3.13 .venv
@@ -32,9 +32,9 @@ setup: .venv/.installed client .build/text-point
 	mkdir -p .build
 	swiftc -module-cache-path .build/fixture-cache $< -o $@
 
-.build/text-point: native/TextPoint.swift
+.build/fixture-guard: tests/FixtureGuard.swift
 	mkdir -p .build
-	swiftc -module-cache-path .build/text-cache $< -o $@
+	swiftc -module-cache-path .build/fixture-cache $< -o $@
 
 test: .venv/.installed
 	$(PY) -m unittest discover -s tests -v
@@ -43,19 +43,16 @@ client: $(CLIENT)
 
 NATIVE_SOURCES = native/DesktopObservation.swift native/ControlHost.swift
 
-$(CLIENT): native/freefall.patch native/observation.patch $(NATIVE_SOURCES) Makefile
+$(FREEFALL)/.patched: native/freefall.patch Makefile
 	mkdir -p .build
 	@if ! test -d $(FREEFALL)/.git; then \
-		git clone --filter=blob:none --no-checkout https://github.com/walidboulanouar/freefall.git $(FREEFALL) && \
-		git -C $(FREEFALL) sparse-checkout set app && \
-		git -C $(FREEFALL) checkout --detach $(REV); \
+		git clone --filter=blob:none --no-checkout https://github.com/walidboulanouar/freefall.git $(FREEFALL); \
 	fi
-	test "$$(git -C $(FREEFALL) rev-parse HEAD)" = "$(REV)"
-	@if ! git -C $(FREEFALL) apply --reverse --check --quiet "$(CURDIR)/native/observation.patch"; then \
-		git -C $(FREEFALL) apply --reverse --check --quiet "$(CURDIR)/native/freefall.patch" || \
-			git -C $(FREEFALL) apply "$(CURDIR)/native/freefall.patch" || exit 1; \
-		git -C $(FREEFALL) apply "$(CURDIR)/native/observation.patch"; \
-	fi
+	git -C $(FREEFALL) archive $(REV) app | tar -x -C $(FREEFALL)
+	git -C $(FREEFALL) apply "$(CURDIR)/native/freefall.patch"
+	touch $@
+
+$(CLIENT): $(FREEFALL)/.patched $(NATIVE_SOURCES)
 	cp $(NATIVE_SOURCES) $(FREEFALL)/app/Sources/FreefallClient/
 	swift build --package-path $(FREEFALL)/app --product freefall-client -c debug
 

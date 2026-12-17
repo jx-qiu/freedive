@@ -27,7 +27,7 @@ The design borrows separate dimensions from broader evaluations. [ScreenSpot-Pro
 Start the [vLLM gateway](sessions.md) first. Use a clean macOS desktop or a dedicated account. The [runner](../tests/live_workspace.py) opens real Safari and TextEdit windows and sends display and window images to the chosen model. A loopback URL can be a forward to another machine. Hide sensitive information first. Foreground mode may take keyboard focus. Leave the desktop alone during a run.
 
 ```sh
-make setup
+make setup .build/fixture-guard
 env -u SKYDIVE_API_KEY -u SKYDIVE_API_KEY_ENV \
   SKYDIVE_BASE_URL=http://localhost:8000/v1 \
   SKYDIVE_MODEL=DeepSeek-V4.1-Flash-1214 \
@@ -43,14 +43,14 @@ desk-pin desk-note desk-inbox desk-sync desk-book desk-match \
 file-read file-replace file-edit file-transfer
 ```
 
-Each case has fresh in-memory task history. The runner loads a new local page or opens a randomly named scratch document under `.build/sample-*`. For transfer the source page starts selected. Window setup is excluded from elapsed time. The harness restricts the model's pointer targets, shortcuts and app selection, and checks window identity. A legitimate strategy can hit one of these limits. Use a dedicated account for isolation. The runner leaves the test windows and files available for inspection.
+Each case has fresh in-memory task history. The runner loads a new local page or opens a randomly named scratch document under `.build/sample-*`. For transfer the source page starts selected. Window setup is excluded from elapsed time. The harness restricts the model's pointer targets, shortcuts and app selection, and checks window identity. The [test-only helper](../tests/FixtureGuard.swift) uses Accessibility to verify the fixture page and focused field. Only the runner sees these checks. A legitimate strategy can hit one of these limits. Use a dedicated account for isolation. The runner leaves the test windows and files available for inspection.
 
 ### Optional WebKit control
 
 The [headless runner](../tests/headless.py) uses the production agent and the same page definitions, goals, budgets and independent checks. It requires Playwright only for this mode. The commands below keep the optional dependency and its browser in the ignored build directory.
 
 ```sh
-make .venv/.installed .build/text-point
+make .venv/.installed
 uv pip install --target .build/suite/pw playwright==1.66.0
 export PYTHONPATH="$PWD/.build/suite/pw:$PWD"
 export PLAYWRIGHT_BROWSERS_PATH="$PWD/.build/suite/browsers"
@@ -61,7 +61,7 @@ env -u SKYDIVE_API_KEY -u SKYDIVE_API_KEY_ENV \
   .venv/bin/python -m tests.headless --seed 17 --turns 24 --timeout 120
 ```
 
-Only the 24 web cases run. Each gets a fresh WebKit context restricted to its fixture on loopback. There is no desktop capture. Both images show the same 1280 × 800 page at the agent's usual two resolutions. There are no Accessibility labels or HTML hints. A model-requested text click can still use local OCR. Either image can receive pointer commands. Keyboard input goes to WebKit, with text inserted directly. The adapter waits 80 ms before sampling. These differences rule out directly comparing headless scores with native scores or isolating the effect of Accessibility alone.
+Only the 24 web cases run. Each gets a fresh WebKit context restricted to its fixture on loopback. There is no desktop capture. Both images show the same 1280 × 800 page at the agent's usual two resolutions. The model locates targets in the images, as it does on the Mac. Either image can receive pointer commands. Keyboard input goes to WebKit, with text inserted directly. The adapter waits 80 ms before sampling. These differences rule out directly comparing headless scores with native scores or isolating the effect of native input delivery.
 
 For the historical comparison below, the earlier agent was `bb19f05`. The last runner that accepts the Responses backend is in `6b6528e`. Use a matching historical runner and dependencies to reproduce earlier measurements.
 
@@ -78,7 +78,7 @@ The last JSON row reports requested, attempted, skipped and ungraded counts. A c
 
 ## Measurements on December 16–17, 2026
 
-All runs used the local agent on Apple silicon with the forwarded `DeepSeek-V4.1-Flash-1214` Responses endpoint, reasoning off, vLLM grammar, a 24-turn cap and a 120-second agent deadline. The [case results](benchmark-results.csv) contain statuses, checks, durations and decision counts. No screenshots or raw model transcripts are included. Each entry is one trial, so small differences and timings are descriptive. The headless runs shared model capacity.
+These historical measurements predate the switch to visual targeting without label clicks or control maps. All runs used the local agent on Apple silicon with the forwarded `DeepSeek-V4.1-Flash-1214` Responses endpoint, reasoning off, vLLM grammar, a 24-turn cap and a 120-second agent deadline. The [case results](benchmark-results.csv) contain statuses, checks, durations and decision counts. No screenshots or raw model transcripts are included. Each entry is one trial, so small differences and timings are descriptive. The headless runs shared model capacity.
 
 ### Native desktop
 
@@ -105,7 +105,7 @@ The last native retest stopped during case 11 when the desktop locked and the ru
 
 ### Matched WebKit runs
 
-Both versions used Playwright 1.66.0 with WebKit 27.2. The 13 dashboard tasks are fixed. Seed 42 was reserved for a second run of the 11 generated browser tasks after the policy was fixed. The WebKit control does not exercise the new native Accessibility metadata.
+Both versions used Playwright 1.66.0 with WebKit 27.2. The 13 dashboard tasks are fixed. Seed 42 was reserved for a second run of the 11 generated browser tasks after the policy was fixed. Those WebKit runs omitted the native Accessibility metadata used at the time.
 
 | Cases | Agent | Completed | External | False approvals | Decision turns |
 | --- | --- | ---: | ---: | ---: | ---: |

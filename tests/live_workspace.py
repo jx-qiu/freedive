@@ -1,6 +1,6 @@
 """Opt-in Safari and TextEdit evaluation. Sends screen and window images to the model.
 
-Run make setup, then run python -m tests.live_workspace --execute [focus ...].
+Run make setup .build/fixture-guard, then python -m tests.live_workspace --execute [focus ...].
 Leave the disposable windows alone during the run. File tasks use new plain
 text documents under .build. The runner never selects existing user documents.
 """
@@ -28,7 +28,7 @@ LEVELS = dict(focus=1, complete=1, filter=1, sort=2, reorder=2, create=2,
               details=2, handoff=2, triage=3, copy=3, compare=3, adjust=3, rollup=4)
 LEVELS.update(studio.LEVELS | desk.LEVELS | file_tasks.LEVELS)
 
-
+FIXTURE_GUARD = Path(__file__).resolve().parents[1] / ".build/fixture-guard"
 _DASHBOARD_CONTROLS = {"Work queue", "Save task", "Save handoff"} | {
     f"Mark {task['name']} complete" for task in TASKS
 }
@@ -61,15 +61,36 @@ class Boundary(RuntimeError):
     """An attempted model action exceeded the test's input boundary."""
 
 
+async def fixture_guard(window, markers=()):
+    """Only the harness sees the page marker and focus category."""
+    try:
+        args = [FIXTURE_GUARD, str(window.window_id), str(window.pixels.height), *markers]
+        output = await asyncio.to_thread(subprocess.check_output, args, timeout=2, env={})
+    except subprocess.CalledProcessError:
+        raise Boundary("window_changed") from None
+    y, focus = output.decode().split()
+    return int(y), focus
+
+
 class Safari(Desktop):
     owned = None
     workspace = None
     document = None
 
+    async def __aenter__(self):
+        if not FIXTURE_GUARD.is_file():
+            raise RuntimeError("Run make .build/fixture-guard before native benchmarks")
+        return await super().__aenter__()
+
     async def _snapshot(self):
+        window, state, _ = await self._guarded_snapshot()
+        return window, state
+
+    async def _guarded_snapshot(self):
         window, state = await super()._snapshot()
         if self.document and window and window.window_id == self.document and state["keyboard_target"] == "TextEdit":
-            return window, state
+            _, focus = await fixture_guard(window)
+            return window, state, focus
         if self.document and (not self.owned or not self.workspace):
             raise Boundary("window_changed")
         if self.owned and (not window or window.window_id != self.owned
@@ -77,9 +98,12 @@ class Safari(Desktop):
             raise Boundary("window_changed")
         # The same window can expose a different tab. Require dashboard
         # controls from the queue, its scrolled rows, an editor or Handoff.
-        if self.workspace and not any(c["name"] in self.markers for c in window.controls):
-            raise Boundary("page_changed")
-        return window, state
+        focus = None
+        if self.workspace:
+            marker, focus = await fixture_guard(window, self.markers)
+            if marker < 0:
+                raise Boundary("page_changed")
+        return window, state, focus
 
     async def setup_action(self, line):
         frame, _ = await self.observe()
@@ -126,12 +150,13 @@ class Safari(Desktop):
                 await self.observe()
                 # Use the dashboard header as an inset from the browser chrome.
                 # Its coordinates are only used to reject actions, never to aim.
-                centers = [c["center"][1] for c in self.keyboard_window.controls if c["name"] == header]
-                if workspace.state.get("ready") and centers:
-                    self.top = centers[0] - 10
-                    self.size = self.keyboard_window.pixels.size
-                    self.workspace = workspace
-                    return
+                if workspace.state.get("ready"):
+                    center, _ = await fixture_guard(self.keyboard_window, [header])
+                    if center > 10:
+                        self.top = center - 10
+                        self.size = self.keyboard_window.pixels.size
+                        self.workspace = workspace
+                        return
                 await asyncio.sleep(.1)
 
     async def open_document(self, path):
@@ -177,8 +202,8 @@ class Safari(Desktop):
                     raise Boundary("wrong_app")
                 return await super().act(cmd, frame)
             if self.keyboard_window.window_id == self.document:
-                fresh, state = await self._snapshot()
-                if fresh.window_id != self.document or state.get("keyboard_focus") != "AXTextArea":
+                fresh, _, focus = await self._guarded_snapshot()
+                if fresh.window_id != self.document or focus != "editor":
                     raise Boundary("outside_document")
                 if cmd.point:
                     if cmd.window_id != self.document or cmd.verb not in {"click", "double", "move", "scroll", "drag"} or any(
@@ -214,12 +239,12 @@ class Safari(Desktop):
         elif cmd.verb != "type":
             raise Boundary("outside_workspace")
         if not cmd.point:
-            fresh, state = await self._snapshot()
+            fresh, state, focus = await self._guarded_snapshot()
             if self.document and fresh.window_id != self.owned:
                 raise Boundary("window_changed")
             # Tab can move focus into the address bar. Confirm that a field
             # in the local fixture itself is active before entering text.
-            if cmd.verb == "type" or state.get("keyboard_focus") in {"AXTextField", "AXSearchField"}:
+            if cmd.verb == "type" or focus == "field":
                 page = await asyncio.to_thread(self.workspace.checkpoint)
                 if not page.get("textFocus") or (state["frontmost_app"] == "Safari" and not page["pageFocus"]):
                     raise Boundary("outside_field")

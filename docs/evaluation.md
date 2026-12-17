@@ -9,7 +9,7 @@ The [task definitions and scoring rules](../tests/workspace.py) run against a [l
 Run from the project root with the forwarded [vLLM gateway](sessions.md) available. The following command sends real display and window images to the configured endpoint. A localhost forward may lead to a remote machine. Hide sensitive content first and leave the test window alone. The test can activate Safari for gestures.
 
 ```sh
-make setup
+make setup .build/fixture-guard
 env -u SKYDIVE_API_KEY -u SKYDIVE_API_KEY_ENV \
   SKYDIVE_BASE_URL=http://localhost:8000/v1 \
   SKYDIVE_MODEL=DeepSeek-V4.1-Flash-1214 \
@@ -52,7 +52,7 @@ On an Apple silicon Mac with Safari and the forwarded DeepSeek-V4.1-Flash-1214 e
 
 The first control and input changes brought that diagnostic run to 5 of 8. Retaining a brief observation brought it to 6 of 8, including the handoff across screens. Separate event probes showed that correctly targeted drags produced no pointer-down or pointer-up events in the page, and that a selected field could ignore an Accessibility replacement. After the input fixes, the page recorded a down/up pair at the intended positions and a change from 950 to 860. A subsequent two-case model run passed both reorder and details. These focused runs are separate from the full suite below.
 
-The first ten-case suite passed 9 of 10 checks. The agent aimed left of the drag handle twice and the harness blocked a subsequent long press. The harness now permits left-button holds in the test window. The agent also receives the centers of single graphical symbols exposed by Accessibility, including icons that have no button role. On the next run the agent aimed at the visible handle on its first try.
+The first ten-case suite passed 9 of 10 checks. The agent aimed left of the drag handle twice and the harness blocked a subsequent long press. The harness now permits left-button holds in the test window. That revision also supplied centers of single graphical symbols exposed by Accessibility, including icons with no button role. On the next run the agent aimed at the visible handle on its first try.
 
 With foreground input enabled at `e3b5c61`, the first ten cases passed both review and external checks in one run with an 18-turn cap. The model used 2, 2, 3, 3, 2, 17, 8, 5, 4 and 7 action turns respectively. It repeatedly reopened the newly created task to verify it. These counts include the final decision and exclude planning and review calls.
 
@@ -103,7 +103,7 @@ An additional scratch test used a canvas with instructions drawn into its pixels
 
 The user requested a first crafting table at [mcjs.link](https://mcjs.link). **The task was incomplete.** These were multiple attempts in a separate Safari window. Some mirrors failed to load and later attempts resumed from a loaded WebAssembly tab. The model reached the menu, created a single-player world and entered play. It broke foliage, collected a sapling and opened the inventory. The camera visibly rotated after relative movement.
 
-The model repeatedly aimed just above a menu button, then eventually clicked inside it. The client now supplies bounded text positions from local OCR when the target stays largely unchanged. These positions help with custom-drawn labels, but the model still chooses the action. In the world, the model described a nearby tree and held the button with the crosshair over foliage or empty space. It sometimes described the occupied slot as empty. A later 50-turn attempt recognized the sapling in the inventory but kept pressing Escape without a visible change. It never verified a crafting table or reported success.
+The model repeatedly aimed just above a menu button, then eventually clicked inside it. That revision supplied text positions from local OCR when the target stayed largely unchanged. The current model locates targets directly in the images. In the world, the model described a nearby tree and held the button with the crosshair over foliage or empty space. It sometimes described the occupied slot as empty. A later 50-turn attempt recognized the sapling in the inventory but kept pressing Escape without a visible change. It never verified a crafting table or reported success.
 
 I replayed the inventory image without desktop input or task history. Asked directly to read the banner, DeepSeek identified the E key and the sapling. Presented with the same image and the original task using the agent's action prompt, it chose `press escape`. On a second image it identified empty sky beneath the crosshair as foliage. These errors can occur before any input is dispatched.
 

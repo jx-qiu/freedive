@@ -49,7 +49,6 @@ class Frame:
     detail: Image.Image | None = field(default=None, repr=False)
     capture_ms: float | None = None
     encoding_ms: float = 0
-    controls: tuple = field(default=(), repr=False)
     # Keep only the normal view and the most recent inspection for this image.
     views: dict[str, tuple[tuple[int, ...], bytes]] = field(default_factory=dict, repr=False)
 
@@ -213,15 +212,6 @@ class View:
             raise ValueError("Point outside current image")
         l, t, r, b = self.box
         return l + int((x + .5) * (r - l) / w), t + int((y + .5) * (b - t) / h)
-
-    def controls(self):
-        """Express accessible control centers in this image's pixel grid."""
-        l, t, r, b = self.box
-        width, height = self.size
-        for control in self.frame.controls:
-            x, y = control["center"]
-            if l <= x < r and t <= y < b:
-                yield (x - l) * width // (r - l), (y - t) * height // (b - t), control
 
     def crop(self, x: int, y: int, w: int, h: int):
         if w <= 0 or h <= 0:

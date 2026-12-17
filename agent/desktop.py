@@ -11,7 +11,7 @@ from time import monotonic
 
 from websockets.asyncio.server import serve
 
-from .actions import Command, TextClick, native_line
+from .actions import Command, native_line
 from .vision import Frame, Screen
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -38,40 +38,6 @@ async def _reap(proc):
         await proc.wait()
 
 
-async def _recognize(jpeg, label=""):
-    proc = await _launch(ROOT / ".build/text-point", stdin=asyncio.subprocess.PIPE,
-                         stdout=asyncio.subprocess.PIPE)
-    try:
-        output, _ = await asyncio.wait_for(proc.communicate(label.encode() + b"\n" + jpeg), 5 if label else 1.5)
-    except TimeoutError:
-        return None
-    finally:
-        await _reap(proc)
-    return output if not proc.returncode else None
-
-
-async def locate_text(click: TextClick) -> Command:
-    # Accessible names can describe controls whose labels are drawn beside them.
-    controls, captions = [], []
-    label = click.label.casefold()
-    for x, y, item in click.view.controls():
-        if item["role"] != "OCR" and item["name"].casefold() == label:
-            target = captions if item["role"] == "StaticText" else controls
-            target.append((x, y))
-    matches = controls or captions
-    if len(matches) == 1:
-        return Command("click", click.view.point(*matches[0]), click.line, click.view.frame.window_id)
-    if matches:
-        raise ValueError("Multiple controls have this label. Use pixel coordinates.")
-    output = await _recognize(click.view.jpeg, click.label)
-    if not output:
-        raise ValueError("No unique visible text match. Use a distinct fragment or pixel coordinates.")
-    x, y = map(float, output.split())
-    width, height = click.view.size
-    point = click.view.point(int(x * width), int(y * height))
-    return Command("click", point, click.line, click.view.frame.window_id)
-
-
 class Desktop(Screen):
     """Single local client with process-directed input and a separate cursor."""
     def __init__(self, execute: bool):
@@ -86,7 +52,6 @@ class Desktop(Screen):
         self.window_seq = 0
         self.settle = False
         self.start = monotonic()
-        self.text_map = None
 
     async def __aenter__(self):
         self.server = await serve(self._handle, "127.0.0.1", 0, max_size=16 << 20, close_timeout=1)
@@ -189,12 +154,8 @@ class Desktop(Screen):
                                   encoding_s=state.get("window_age", 0), grid=state.get("window_grid"))
             if "window_capture_ms" in state:
                 window.capture_ms = round(state["window_capture_ms"], 2)
-            window.controls = tuple(state.get("controls", ()))
         fields = ("keyboard_target", "target_visibility", "frontmost_app", "visible_apps")
         desktop = {key: state.get(key) for key in fields} if state else None
-        for key in ("window_edited", "keyboard_focus", "text_selection"):
-            if state.get(key) is not None:
-                desktop[key] = state[key]
         return window, desktop
 
     async def observe(self, *, after_seq: int = -1):
@@ -216,22 +177,7 @@ class Desktop(Screen):
                 window = newer
                 if stable:
                     break
-        settled = monotonic()
-        self.observation_metrics["settle_ms"] = round((settled - sampled) * 1000)
-        # If the UI stayed put, supply pixel landmarks even for custom-drawn
-        # views. The model still decides where to act. Keep at most one map.
-        if self.text_map and (not window or self.text_map[0] != window.source):
-            self.text_map = None
-        if (window and self.settle and self.keyboard_window and not self.text_map
-                and not self.keyboard_window.changed(window)):
-            if data := await _recognize(window.source):
-                width, height = window.pixels.size
-                self.text_map = window.source, tuple(
-                    dict(center=[int(line["x"] * width), int(line["y"] * height)], role="OCR", name=line["text"])
-                    for line in json.loads(data))
-        if self.text_map:
-            window.controls += self.text_map[1]
-        self.observation_metrics["ocr_ms"] = round((monotonic() - settled) * 1000)
+        self.observation_metrics["settle_ms"] = round((monotonic() - sampled) * 1000)
         self.settle = False
         self.keyboard_window = window
         return self.current, desktop

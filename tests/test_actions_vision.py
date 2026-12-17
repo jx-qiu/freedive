@@ -50,7 +50,8 @@ class CommandTests(unittest.TestCase):
                 self.assertEqual(native_line(target), f"window 123 {verb} 85 105{delta}")
                 self.assertEqual(target.ends_turn, display.ends_turn)
         self.assertEqual(parse("click 2 511 255", self.view, window).point, (511, 255))
-        for line in ("click 1 511 255", "click 2 512 255", "inspect 2 511 255 1 2"):
+        for line in ('click 1 "Save"', 'click 2 "Save"', "click 1 511 255", "click 2 512 255",
+                     "inspect 2 511 255 1 2"):
             with self.subTest(line=line), self.assertRaises(ValueError):
                 parse(line, self.view, window)
 
@@ -62,9 +63,6 @@ class CommandTests(unittest.TestCase):
         detail = View(window.frame, 8, region.args)
         click = parse("click 2 127 63", self.view, detail)
         self.assertEqual(native_line(click), "window 42 click 383 191")
-        control = dict(center=[383, 191], name="Save", role="Button")
-        window.frame.controls = (control,)
-        self.assertEqual(list(detail.controls()), [(127, 63, control)])
 
     def test_pointer_gestures_use_the_selected_image_for_all_points(self):
         window = View(Frame.decode(1, jpeg(), window_id=27), 8, (128, 64, 384, 192))
@@ -235,7 +233,6 @@ class VisionTests(unittest.TestCase):
     def test_adaptive_budgets_keep_both_live_views_actionable(self):
         screen = Frame.decode(1, jpeg((2560, 1600)))
         window = Frame.decode(2, jpeg((1280, 960)), window_id=42)
-        window.controls = [dict(center=[640, 480], name="Center", role="Button")]
         full, missing = action_views(screen, None, None)
         self.assertIsNone(missing)
         display, visible = action_views(screen, window, {"target_visibility": "visible"})
@@ -244,7 +241,7 @@ class VisionTests(unittest.TestCase):
             _, target = action_views(screen, window, {"target_visibility": visibility})
             self.assertGreater(target.size[0], visible.size[0])
             self.assertEqual(parse("click 2 0 0", display, target).window_id, 42)
-        (x, y, _), = visible.controls()
+        x, y = (dimension // 2 for dimension in visible.size)
         self.assertEqual(visible.project((640, 480, 1280, 960)), (x, y, *visible.size))
         self.assertEqual(parse(f"click 2 {x} {y}", display, visible).point, (640, 480))
         self.assertIsNone(parse("click 1 1 1", display, visible).window_id)

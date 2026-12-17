@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, patch
 
 from PIL import Image
 
-from agent.loop import Agent, PLAN, REVIEW, SUMMARY, SYSTEM, past_labels
+from agent.loop import Agent, PLAN, REVIEW, SUMMARY, SYSTEM
 from agent.memory import Memory
 from agent.persistent import SessionModel
 from agent.vision import Frame, Screen
@@ -225,24 +225,6 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Missing confirmation.", model.requests[2][1])
         self.assertEqual(self.memory.history(10).count("reported:"), 1)
 
-    def test_previous_labels_are_bounded_historical_and_scoped_to_one_window(self):
-        first = Frame.decode(1, jpeg(), window_id=12)
-        last = Frame.decode(2, jpeg(), window_id=12)
-        still = dict(role="Button", name="Next", center=[10, 10])
-        old = dict(role="CheckBox", name="Archive", checked=False, center=[25, 88])
-        first.controls = [still, old, old, dict(role="OCR", name="Approximate")] + [
-            dict(role="StaticText", name=f"Item {i}") for i in range(20)]
-        last.controls = [still]
-        text = past_labels(first, last)
-        self.assertEqual(text.count('CheckBox unchecked "Archive"'), 1)
-        self.assertEqual(text.count("StaticText"), 15)
-        for obsolete in ("Next", "25 88", "Approximate"):
-            self.assertNotIn(obsolete, text)
-        last.window_id = 13
-        self.assertEqual(past_labels(first, last), "")
-        self.assertEqual(past_labels(None, last), "")
-        self.assertEqual(past_labels(first, first), "")
-
     async def test_screen_change_mid_batch_skips_remaining_actions(self):
         model = Model(['type "Maya"\n', lambda: self.screen.push(2, jpeg("black")),
                        'press enter\n'], ['done "Rechecked"'])
@@ -388,8 +370,6 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
     async def test_review_refreshes_covered_target_despite_unrelated_display_change(self):
         old = Frame.decode(1, jpeg(), window_id=33)
         new = Frame.decode(2, jpeg("black"), window_id=33)
-        new.controls = (dict(center=[65, 20], role="TextField", name="Title", focused=True),
-                        dict(center=[160, 100], role="ScrollArea", name="", scroll="bottom"))
         windows = iter([old, new])
 
         async def observe(**_):
@@ -397,12 +377,11 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
             return self.screen.current, {"keyboard_target": "Editor"}
 
         self.screen.observe = observe
-        model = Model(['done "Saved"\n', lambda: self.screen.push(2, jpeg("black"))])
+        model = Model(['done "Saved"\n', lambda: self.screen.push(2, jpeg("blue"))])
         self.assertEqual(await self.agent(model).run(), "Saved")
         _, prompt, images = model.checks[-1]
-        self.assertEqual(images[1], new.source)
-        self.assertIn('TextField focused "Title"', prompt)
-        self.assertIn("160 100 ScrollArea at bottom", prompt)
+        self.assertEqual(images, (jpeg("blue"), new.source))
+        self.assertIn("Image 2: keyboard window (Editor)", prompt)
         self.assertIn("Image 2 changed", prompt)
 
     async def test_replaced_window_is_not_evidence_for_completion(self):

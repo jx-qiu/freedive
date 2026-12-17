@@ -18,15 +18,6 @@ import Testing
         }
     }
 
-    @Test func captionsAreBoundedAndNeverTruncated() {
-        for text in ["☰", "✎", "15.25", "场地 A", "↔", "Monday"] {
-            #expect(Control.caption(" " + text + " ") == text)
-        }
-        for text in [nil, " ", "two\nlines", String(repeating: "a", count: 65), String(repeating: "字", count: 50)] {
-            #expect(Control.caption(text) == nil)
-        }
-    }
-
     @Test func windowEventsCarryBothGlobalAndLocalCoordinates() throws {
         let poster = CGEventPoster()
         let point = CGPoint(x: -602, y: -91)
@@ -215,11 +206,6 @@ import Testing
     }
 
     @Test func scrollbarsUseContentTravelAndClampAtBothEnds() {
-        #expect(Control.position(0, low: 0, high: 0, vertical: true) == "top")
-        #expect(Control.position(1, low: 0, high: 0, vertical: true) == "bottom")
-        #expect(Control.position(7, low: 3, high: 11, vertical: false) == "horizontal 50%")
-        #expect(Control.position(11, low: 3, high: 11, vertical: false) == "right")
-        #expect(Control.position(15, low: 3, high: 11, vertical: true) == nil)
         let next = FreefallClient.Executor.scrollValue
         #expect(next(100, 0, 0, 0, 500, 900) == 0.25)
         #expect(next(600, 0, 0, 0, 897, 1151) == 1)
@@ -342,6 +328,15 @@ import Testing
         let fields = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
         #expect(Set(fields.keys) == ["keyboard_target", "frontmost_app", "target_visibility", "visible_apps"])
         #expect(!String(decoding: data, as: UTF8.self).contains("Private title"))
+    }
+
+    @MainActor @Test func acknowledgmentsKeepAccessibilityReadbackInTheClient() {
+        let session = ClientSession(config: SessionConfig())
+        let command = WireCommand(cmdID: "c1", line: "click 20 30", frameSeq: 1, mode: "background")
+        let outcome = ExecOutcome(ok: true, via: "ax-focus", postedAt: 2, observed: ["title": "Private"])
+        let result = session.commandResult(command, outcome)
+        #expect(result.ok && result.cmd_id == "c1" && result.at == 2)
+        #expect(result.observed == nil)
     }
 
     @MainActor @Test func overlayStaysAtItsOwnTarget() {
