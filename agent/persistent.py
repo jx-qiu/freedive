@@ -101,7 +101,7 @@ class InferenceWindow:
                                 additional_headers=self.model.headers, open_timeout=6, close_timeout=1)
         info = json.loads(await self.ws.recv())
         if info.get("type") != "ready" or info.get("version") != 1:
-            raise GatewayError("Unsupported Skydive gateway")
+            raise GatewayError("Unsupported freedive gateway")
         self.limit, self.slots = info["limit"], info["slots"]
 
     async def stream(self, system, prompt, images, *, prefix, identities=()):

@@ -159,7 +159,7 @@ async def endpoint(socket):
         pass
     except Exception as error:
         where = traceback.extract_tb(error.__traceback__)[-1]
-        logging.getLogger(__name__).warning("Skydive session ended (%s in %s:%s)",
+        logging.getLogger(__name__).warning("freedive session ended (%s in %s:%s)",
                                            type(error).__name__, where.name, where.lineno)
         await socket.close(code=1011)
     finally:

@@ -144,7 +144,7 @@ private final class Delegate: NSObject, NSApplicationDelegate {
                             backing: .buffered, defer: false)
         window = host
         host.isReleasedWhenClosed = false
-        host.title = "Directory • Skydive Local"
+        host.title = "Directory • freedive"
         host.contentView = directory
         host.center()
         host.makeKeyAndOrderFront(nil)

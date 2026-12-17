@@ -73,7 +73,7 @@ final class Client {
                 stop("Enable Accessibility to control the Mac")
                 return
             }
-            panel?.show("Skydive  ·  Move mouse to pause")
+            panel?.show("freedive  ·  Move mouse to pause")
             tap = Takeover { [weak self] in
                 guard self?.active == true, self?.access?.check() != false else { return }
                 self?.pause("Physical input detected.")

@@ -26,7 +26,7 @@ class InstructionPanel: NSPanel, NSTextFieldDelegate {
         super.init(contentRect: NSRect(x: 0, y: 0, width: 560, height: 170),
                    styleMask: [.titled, .closable, .nonactivatingPanel],
                    backing: .buffered, defer: true)
-        title = "Skydive"
+        title = "freedive"
         level = .floating
         hidesOnDeactivate = false
         isReleasedWhenClosed = false

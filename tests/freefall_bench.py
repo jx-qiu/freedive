@@ -1,7 +1,7 @@
 """Run the unmodified upstream Freefall planner against the local benchmark.
 
 Set PYTHONPATH to the upstream src directory and install the optional
-Playwright dependency. See docs/freefall.md for the tested configuration.
+Playwright dependency. See docs/reports/freefall.md for the tested configuration.
 """
 import asyncio
 from contextlib import closing
