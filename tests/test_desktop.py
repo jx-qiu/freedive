@@ -159,7 +159,7 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(b["capture"]["pending"], 2)
                 self.assertEqual(b["actions"][0]["native"], dict(id=3, status="interrupted"))
                 self.assertEqual(c["capture"]["pending"], 1)
-                self.assertIn('"input_failed":[["type","keyHeld"]]', model.requests[2][1])
+                self.assertIn("input_failed type keyHeld", model.requests[2][1])
                 self.assertNotIn("private", json.dumps(agent.metrics))
 
     async def test_missing_receipt_is_unconfirmed_on_disconnect(self):

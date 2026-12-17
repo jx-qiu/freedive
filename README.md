@@ -142,7 +142,7 @@ Live commands run with the permissions of that shell. Terminal output is visible
 
 [ScreenCaptureKit](native/Client/Capture.swift) streams each active display independently at up to 30 fps, with a long edge of up to 2,560 pixels. The [Swift renderer](native/Client/ImageRenderer.swift) uses Core Image on Metal to resize each new frame, encode the model JPEG and produce a 128 × 80 grayscale thumbnail for change detection. It retains the latest source frame for high-resolution inspections. At turn boundaries, Python forwards the JPEG bytes without decoding them, even while earlier inputs are queued.
 
-The [observation builder](agent/loop.py) labels each display with its image size and estimated age. The model sees held keys and buttons, queue depth, any input failure, the pointer location when available, and the time since the last input. It reads app names and controls from the images.
+The [observation builder](agent/loop.py) sends display sizes at the start of each context window and when the sizes or display count change. Each turn includes the measured cursor when available. Held inputs, pending commands and input failures appear only when present. Frame ages stay in the local logs and metrics. The model reads app names and controls from the images.
 
 The model specifies coordinates in local image pixels. [Display mapping](native/Client/Display.swift) converts those points to global Quartz coordinates using the display’s origin and scale. An `inspect` request appends a detailed, actionable view of the region on the next turn. All displays keep their usual numbers. To drag between displays, use `move`, `down mouse1`, a `move` on the destination display and `up mouse1`.
 

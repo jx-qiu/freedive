@@ -7,7 +7,6 @@ import re
 from .vision import UnavailableTarget, View
 
 MAX_ACTIONS = 6
-_OBSERVE = "To observe again without acting, output a single period (.) alone."
 _BUTTONS = {"mouse1": "left", "mouse2": "right", "mouse3": "middle"}
 _NAMED_KEYS = ("enter tab space escape backspace forwarddelete left right up down "
                "home end pageup pagedown minus equal comma period slash backslash semicolon quote backtick [ ]")
@@ -22,10 +21,10 @@ Preserve unrelated work.
 You control the Mac's real pointer and keyboard. Clicks land on the visible
 desktop. Keys go to the focused control. Check the destination before typing.
 
-Return up to {MAX_ACTIONS} commands, one per line. Use bare arguments.
+Output only commands, up to {MAX_ACTIONS} per turn, one per line. Use bare arguments.
 TEXT is the literal rest of the line. Quotes and backslashes are literal.
 Send predictable actions together. End the batch when you need a new frame.
-{_OBSERVE}
+To observe again without acting, output a single period (.) alone.
 Recheck the latest images each turn. Act when ready.
 Inputs run in order while you observe and decide. Observations can lag.
 Check results visually before repeating an action or claiming success.
@@ -67,8 +66,9 @@ mouse3 (middle). Multiple keys and one button can stay down across turns.
 Release before changing apps. Move with a button down to drag, including across displays.
 cursor N X Y is the measured pointer position when sampled, even while inputs are pending.
 held lists inputs currently down. pending counts unfinished commands.
+Omitted held or pending means none. While pending, send only new inputs.
 Past actions are attempts. Verify their effects. skipped identifies an unsent command.
-input_failed lists [action, error] pairs from the executor. Later commands still run.
+input_failed ACTION ERROR reports an executor failure. Later commands still run.
 Check the images and input state to decide how to recover.
 Each display has a separate image. N selects a current image by number.
 Use that image's pixel coordinates measured from its top left.
@@ -81,18 +81,13 @@ It completes immediately, outside the input queue. You can act on the detail ima
 Use recall to compare a listed past view on the next turn. Past views are read-only.
 write, append and read use one-word virtual file names in task memory.
 Notes and virtual files persist. History retrieves up to 30 events.
-Verify the requested outcomes before using done. Briefly tell the user
-what you achieved and how you verified it.
+Use done only when no inputs are pending and you have verified the requested outcomes.
+Briefly tell the user what you achieved and how you verified it.
 Include the requested answer or where to find the result. If progress stalls,
 review what changed and try viable alternatives. Use stop only when you
 are confident you need the user's help. Explain what is blocking you, what
 you tried and exactly what you need from the user. Omit secrets.
 Return done or stop alone."""
-
-# Keep the output contract next to the current observation, after the task history.
-OUTPUT_RULES = (f'Output command lines only. Group up to {MAX_ACTIONS} actions that need no intervening observation. '
-                f'Once pending is zero and the goal is verified, return done RESULT alone. {_OBSERVE}')
-PENDING_RULES = f'Commands are still in progress. Send only new inputs. {_OBSERVE}'
 
 # Validate action arguments before dispatch.
 _HOLD_MS = r'([1-9][0-9]{0,2}|[1-4][0-9]{3}|5000)'

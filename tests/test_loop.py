@@ -93,7 +93,8 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("Here is my plan", str(agent.metrics))
         self.screen.dispatch.assert_not_awaited()
         first, retry, detail = (req[1] for req in model.requests)
-        self.assertIn("Output command lines only", first)
+        self.assertIn("Output only commands", model.requests[0][0])
+        self.assertNotIn("Output only commands", first)
         self.assertIn("Expected a command line", retry)
         self.assertNotIn("Here is my plan", retry)
         self.assertIn("Image 2: detail of display", detail)
@@ -212,9 +213,11 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         model = Model(["click 1 40 20\npress a"], ["."], [], ["done Done"])
         agent = self.agent(model, turns=4)
         self.assertEqual(await agent.run(), "Done")
-        for system, prompt, _ in model.requests[1:]:
-            self.assertIn("Last input sent", prompt)
-            self.assertIn("single period (.)", prompt)
+        for (system, prompt, _), pending in zip(model.requests, (0, 2, 1, 0), strict=True):
+            self.assertEqual([s for s in prompt.splitlines() if s.startswith("pending ")],
+                             [f"pending {pending}"] if pending else [])
+            self.assertNotIn("Last input sent", prompt)
+            self.assertIn("single period (.)", system)
             self.assertNotIn("wait", system + prompt)
             self.assertNotIn("seen", system + prompt)
             self.assertNotIn("cursor ", prompt)
@@ -223,6 +226,22 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.memory.history(10).splitlines(), [
             "[1] click 1 40 20", "[2] press a", "[3] reported: Done",
         ])
+
+    async def test_active_inputs_clear_and_display_sizes_refresh_on_layout_change(self):
+        first = self.screen.current
+        self.screen.push(1, jpeg("blue"), display_id=42)
+        both = tuple(self.screen.frames.values())
+        self.screen.observe = AsyncMock(side_effect=[
+            ((first,), {"held": ["shift", "mouse1"], "pending": 1}),
+            (both, {"held": [], "pending": 0, "input_failed": [["type", "keyHeld"]]}),
+            (both, {"held": [], "pending": 0}),
+        ])
+        model = Model([".", lambda: setattr(model, "used", 20)], ["."], ["stop Check"])
+        await self.agent(model).run()
+        first_prompt, changed, idle = (request[1] for request in model.requests)
+        self.assertTrue(first_prompt.endswith("Displays 1=320x200\nheld shift mouse1\npending 1\nCommands only."))
+        self.assertEqual(changed, "Displays 1=320x200 2=320x200\ninput_failed type keyHeld\nCommands only.")
+        self.assertEqual(idle, "Commands only.")
 
     async def test_identical_sent_actions_are_grouped_in_context_only(self):
         batch = "note Queued\nclick 1 40 20"
@@ -346,7 +365,6 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await asyncio.wait_for(agent.run(), 1), "OK")
         self.screen.dispatch.assert_not_awaited()
         self.assertEqual(agent.metrics[0]["status"], "rejected")
-        self.assertNotIn("Last input sent", model.requests[1][1])
         self.assertIsNone(agent.metrics[0]["first_action_ms"])
 
     async def test_period_is_standalone_and_stops_streamed_dispatch(self):
@@ -471,8 +489,7 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(model.requests[0][2], (jpeg(), jpeg("blue"), jpeg("green")))
         _, prompt, images = model.checks[-1]
         self.assertEqual(images, (jpeg("black"), jpeg("blue"), jpeg("red")))
-        self.assertIn("Image 2: display 2", prompt)
-        self.assertIn("Image 3: display 3", prompt)
+        self.assertIn("Displays 1=320x200 2=320x200 3=320x200", prompt)
 
     async def test_drag_between_displays_keeps_one_pressed_button(self):
         self.screen.push(7, jpeg("blue"), display_id=42)
@@ -634,7 +651,8 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([m["frame"] for m in agent.metrics], [1, 3])
         system, prompt, images = model.requests[1]
         self.assertIn("Observations can lag", system)
-        self.assertIn(f"Image 1: display 1, ~{agent.metrics[1]['frame_age_ms']} ms old", prompt)
+        self.assertNotIn("ms old", prompt)
+        self.assertEqual(agent.metrics[1]["frame_age_ms"], agent.metrics[1]["displays"][0]["age_ms"])
         self.assertLess(agent.metrics[1]["frame_wait_ms"], 100)
         with Image.open(BytesIO(images[0])) as image:
             self.assertEqual(image.getpixel((0, 0)), (0, 0, 0))

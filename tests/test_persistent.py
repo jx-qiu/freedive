@@ -122,6 +122,9 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([len(r["images"]) for r in records], [0, 2, 3, 3, 2, 3, 0])
         self.assertEqual(records[2]["image_labels"], ["\nImage 1 unchanged since last turn.\n",
                                                      "\nImage 2:\n", "\nImage 3:\n"])
+        self.assertIn("Displays 1=320x200 2=320x200\n", records[1]["prompt"])
+        self.assertNotIn("Displays ", records[2]["prompt"])
+        self.assertEqual(records[4]["prompt"], "cursor 2 15 27\nCommands only.")
         requests = [request for engine in self.connections for request in engine.updates]
         for record, message in zip(records, requests, strict=True):
             files = [directory / name for name in record["images"]]
@@ -191,15 +194,18 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(actions), 1)
         self.assertEqual(actions[0].display_id, 73)
         self.assertIn("Inspect the mark", first["prefix"])
+        self.assertEqual(first["prompt"], "Displays 1=320x200 2=320x200\nCommands only.")
         self.assertIsNone(second["system"])
         self.assertEqual(second["prefix"], "")
         self.assertIn("Past views available", second["prompt"])
-        self.assertNotIn("Past views available", third["prompt"])
+        self.assertNotIn("Displays ", second["prompt"])
+        self.assertEqual(third["prompt"], "Commands only.")
+        self.assertIn("Displays 1=320x200 2=320x200\n", check["prompt"])
         self.assertIn("note Compare colors", check["prefix"])
         self.assertIn("click 2 10 10", check["prefix"])
         for update in (first, second, third, check):
             text = (update["system"] or "") + update["prefix"] + update["prompt"]
-            self.assertIn('{"held":[],"pending":0}', text)
+            self.assertNotIn("Desktop state", text)
             for hidden in ("Private detail", "keyboard_target", "target_visibility", "frontmost_app",
                            "changed in box", "No visible change", "Turn ", "Memory segment"):
                 self.assertNotIn(hidden, text)
@@ -493,6 +499,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await agent.run(), "ok")
         screen.dispatch.assert_awaited_once()
         self.assertIn("Queued a spacebar hold.", fresh.updates[0]["prefix"])
+        self.assertEqual(fresh.updates[0]["prompt"], "Displays 1=320x200\nCommands only.")
         self.assertEqual(self.memory.history(10).count("hold space 5000"), 1)
         self.assertEqual([m["status"] for m in agent.metrics], ["ok", "rotate", "ok"])
         self.assertTrue(engine.pending.empty())
