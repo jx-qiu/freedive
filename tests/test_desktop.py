@@ -26,7 +26,7 @@ from tests.test_loop import Model, jpeg
 
 
 CLICK = Command("click", (12, 20), "click 1 12 20")
-OPEN = Command("open", ("TextEdit",), 'open "TextEdit"')
+OPEN = Command("open", ("TextEdit",), "open TextEdit")
 
 
 async def send(ws, kind, **data):
@@ -111,7 +111,7 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
     async def test_lock_during_an_unconfirmed_click_restarts_on_a_new_capture(self):
         async with connected(execute=True) as (screen, ws, old):
             args = SimpleNamespace(timeout=5, turns=2, plan=False)
-            model = Model([CLICK.line + "\n"], ['done "Checked"'])
+            model = Model([CLICK.line + "\n"], ["done Checked"])
             with (closing(Memory(":memory:", "test", "Check the window")) as memory,
                   TemporaryDirectory() as state):
                 work = asyncio.create_task(operate(screen, args, model, memory, Path(state), lambda _: None))
@@ -327,14 +327,14 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
             await frame(ws, 8, "black")
             await asyncio.wait_for(screen.updated.wait(), 2)
             with patch.object(screen, "_send", wraps=screen._send) as output:
-                for command in (CLICK, Command("type", ("Test",), 'type "Test"')):
+                for command in (CLICK, Command("type", ("Test",), "type Test")):
                     self.assertIn("Stale", await screen.act(command, old))
                 output.assert_not_awaited()
                 self.assertFalse(screen.pending)
 
     async def test_fresh_app_state_on_full_and_detail_turns_without_filtering_repeated_opens(self):
         async with connected(execute=True) as (screen, ws, _):
-            model = Model([OPEN.line], [OPEN.line], ["inspect 1 5 5 60 40"], ['done "checked"'])
+            model = Model([OPEN.line], [OPEN.line], ["inspect 1 5 5 60 40"], ["done checked"])
             with closing(Memory(":memory:", "test", "Check the editor")) as memory:
                 agent = Agent(screen, model, memory, log=lambda _: None)
                 run = asyncio.create_task(agent.run())
@@ -379,7 +379,7 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_window_crop_uses_same_window_even_when_display_changes(self):
         async with connected(execute=True) as (screen, ws, _):
-            model = Model(["inspect 2 40 50 80 60"], ["click 2 6 8"], ['done "Selected"'])
+            model = Model(["inspect 2 40 50 80 60"], ["click 2 6 8"], ["done Selected"])
             # Even a native hint at the exact click point must stay out of the session.
             state = dict(keyboard_target="Editor", target_visibility="on another display",
                          window_id=27, keyboard_window=base64.b64encode(jpeg()).decode(),

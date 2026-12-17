@@ -103,7 +103,7 @@ class CommandTests(unittest.TestCase):
 
     def test_cross_app_commands_require_a_new_observation(self):
         for line in (
-            'open "TextEdit"', 'open "Google Chrome"', 'open "微信"',
+            "open TextEdit", "open Google Chrome", "open 微信",
             "press cmd+l", "press cmd+s", "press cmd+shift+t",
             "press cmd+f", "press cmd+n", "press cmd+t", "press enter", "press escape",
             "press tab", "press shift+tab", "press ctrl+o", "press ctrl+x", "press ctrl+c", "press cmd+shift+g",
@@ -118,12 +118,33 @@ class CommandTests(unittest.TestCase):
 
     def test_editing_preserves_focus(self):
         for line in ("press cmd+a", "press cmd+c", "press cmd+v", "press up",
-                     "press down", "press cmd+z", 'type "hello"'):
+                     "press down", "press cmd+z", "type hello"):
             with self.subTest(line=line):
                 cmd = parse(line, self.view)
                 self.assertFalse(cmd.ends_turn)
                 self.assertEqual(native_line(cmd), line)
         self.assertFalse(parse("move 1 5 6", self.view).ends_turn)
+
+    def test_bare_key_aliases_keep_batch_boundaries_and_wire_format(self):
+        for source, canonical in (
+            ("press Cmd+L", "press cmd+l"),
+            ("press Return", "press enter"),
+            ("press Command+A", "press cmd+a"),
+            ("press ESC", "press escape"),
+            ("hold Control+Alt+Shift+K 350", "hold ctrl+option+shift+k 350"),
+        ):
+            with self.subTest(source=source):
+                command = parse(source, self.view)
+                self.assertEqual(command, parse(canonical, self.view))
+                self.assertEqual(native_line(command), canonical)
+
+    def test_keys_are_bare_and_aliases_preserve_restrictions(self):
+        for line in (
+            "press Command+Q", "press CMD+Shift+Q", "hold command+option+esc 100",
+            "hold return+enter 25", 'press "cmd+l"', 'press "enter"', 'hold "x" 300',
+        ):
+            with self.subTest(line=line), self.assertRaises(ValueError):
+                parse(line, self.view)
 
     def test_keys_shortcuts_and_timed_chords_end_the_batch(self):
         for key in (*"abcdefghijklmnopqrstuvwxyz0123456789", "f1", "f12", "space", "pageup",
@@ -146,9 +167,9 @@ class CommandTests(unittest.TestCase):
                 parse(line, self.view)
 
     def test_open_accepts_a_single_app_name_only(self):
-        for line in ('open Safari', 'open "  "', 'open "Safari" "other"', 'open "https://example.com"',
-                     'open "mailto:test@example.org"', 'open "~/Desktop"', 'open "/Applications"',
-                     'open "System\\nSettings"', 'open "' + "x" * 201 + '"'):
+        for line in ("open", "open   ", 'open "Safari"', "open https://example.com",
+                     "open mailto:test@example.org", "open ~/Desktop", "open /Applications",
+                     "open System\nSettings", "open " + "x" * 201):
             with self.subTest(line=line), self.assertRaises(ValueError):
                 parse(line, self.view)
 
@@ -165,15 +186,17 @@ class CommandTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse("click 2 128 64", self.view, detail)
 
-    def test_quoted_text_and_nonphysical_commands(self):
-        typed = parse(r'type "Search \"Jev\" 中文 🚀"', self.view)
+    def test_literal_text_and_nonphysical_commands(self):
+        typed = parse('type Search "Jev" 中文 🚀', self.view)
         self.assertEqual(typed.args, ('Search "Jev" 中文 🚀',))
         self.assertEqual(native_line(typed), typed.line)
         self.assertEqual(native_line(parse("press cmd+a", self.view)), "press cmd+a")
         for line, args in [
-            ('write "notes" "a\\nb"', ("notes", "a\nb")),
-            ('append "notes" "c"', ("notes", "c")),
-            ('done "Finished"', ("Finished",)),
+            (r"write notes a\nb", ("notes", r"a\nb")),
+            ("append notes  c ", ("notes", " c ")),
+            ("read notes", ("notes",)),
+            ("seen A fact", ("A fact",)),
+            ("done Finished", ("Finished",)),
             ("history 30", (30,)),
             ("history 20 341", (20, 341)),
             ("wait 2000", (2000,)),
@@ -185,13 +208,12 @@ class CommandTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     native_line(action)
 
-    def test_action_parser_enforces_json_escapes(self):
-        valid = r'"\"\\\/\b\f\n\r\t\u00Af 中文"'
-        self.assertTrue(parse(f"note {valid}", self.view).args[0])
-        for invalid in (r'"\q"', r'"\x20"', r'"\u123"', r'"\uZZZZ"', '"raw\ttab"'):
-            with self.subTest(value=invalid):
-                with self.assertRaises(ValueError):
-                    parse(f"note {invalid}", self.view)
+    def test_type_preserves_everything_after_one_separator(self):
+        for text in ('"hello"', 'print("hi")', r"\n\t\u0041", "  indented  ", " ", "#1", ":a", "x press enter"):
+            with self.subTest(text=text):
+                cmd = parse("type " + text, self.view)
+                self.assertEqual(cmd.args, (text,))
+                self.assertEqual(native_line(cmd), "type " + text)
 
     def test_history_bounds(self):
         for args in ("1", "10 1", "29", "30 999999999999999999"):
@@ -203,7 +225,7 @@ class CommandTests(unittest.TestCase):
     def test_rejection_explains_the_format_without_copying_free_text(self):
         for line, error in [
             ("press cmd+q", "Unsupported key cmd+q"),
-            ('press "private text"', "Unsupported key"),
+            ('press "private text"', "Remove quotes around key names"),
             ('launch "private text"', "Unknown action launch"),
             ("drag 4 5 6 7", "Select an image number"),
             ("```private text", "Markdown"),
@@ -221,9 +243,9 @@ class CommandTests(unittest.TestCase):
             "inspect 1 255 127 2 1", "inspect 1 0 -1 1 1", "history 0", "history 31",
             "history 1 0", "history 1 1 1", "history -1 10",
             "press cmd+space", "press cmd+tab", "press cmd+backtick", 'search "Maya"', "follow 1",
-            "wait -1", "wait 2001", "press cmd+q", "shell whoami", 'write "missing"',
-            'type ""', 'type "unclosed', 'type "x" press enter', r'type "a\nb"',
-            r'note "\u0000"', 'type "' + "x" * 2001 + '"', "click 1 0 0\npress enter",
+            "wait -1", "wait 2001", "press cmd+q", "shell whoami", "write missing",
+            "type", "type ", "append  data", "read two words", "type a\nb", "note ", "done", "stop",
+            "note \x00", "type " + "x" * 2001, "click 1 0 0\npress enter",
         ]:
             with self.subTest(line=line), self.assertRaises(ValueError):
                 parse(line, self.view)

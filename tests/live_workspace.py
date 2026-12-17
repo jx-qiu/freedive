@@ -113,7 +113,7 @@ class Safari(Desktop):
         await asyncio.sleep(.2)
 
     async def new_window(self):
-        await self.setup_action('open "Safari"')
+        await self.setup_action("open Safari")
         _, state = await self.observe()
         if not state or state["keyboard_target"] != "Safari":
             raise RuntimeError("Safari not targeted")
@@ -143,7 +143,7 @@ class Safari(Desktop):
             await self.observe()
         self.workspace = None
         self.markers = _DASHBOARD_CONTROLS if header == "Work queue" else {header}
-        for line in ("press cmd+l", "type " + json.dumps(workspace.url), "press enter"):
+        for line in ("press cmd+l", f"type {workspace.url}", "press enter"):
             await self.setup_action(line)
         async with asyncio.timeout(10):
             while True:
@@ -191,7 +191,7 @@ class Safari(Desktop):
                             ["swift", "-e", code, path.name], timeout=20))
         if not self.workspace:
             frame = await self.latest()
-            if await super().act(parse('open "TextEdit"', View(frame, 768)), frame):
+            if await super().act(parse("open TextEdit", View(frame, 768)), frame):
                 raise RuntimeError("Cannot select the test document")
             await self.observe()
 
@@ -290,7 +290,7 @@ async def trial(screen, model, name, args, runner=run_skydive):
     with surface as workspace:
         if workspace:
             if screen.document:
-                await screen.setup_action('open "Safari"')
+                await screen.setup_action("open Safari")
                 screen.document = None
                 await screen.observe()
             await screen.load(workspace, header)

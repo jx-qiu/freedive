@@ -62,13 +62,13 @@ async def lines(stream):
     async with aclosing(stream):
         async for delta in stream:
             *complete, buf = (buf + delta).split("\n")
-            for line in complete:
-                if stripped := line.strip():
-                    yield stripped
+            for raw in complete:
+                if line := raw.removesuffix("\r").lstrip():
+                    yield line
             if len(buf) > 4096:
                 raise RuntimeError("Model sent an excessively long command")
-    if stripped := buf.strip():
-        yield stripped
+    if line := buf.removesuffix("\r").lstrip():
+        yield line
 
 
 class EmptyResponse(RuntimeError):
@@ -311,27 +311,24 @@ class Agent:
         async for line in commands:
             if self.screen.stopped.is_set():
                 raise RuntimeError(self.screen.reason)
-            if not count and observation is None and line.startswith('seen "'):
-                try:
-                    observation = json.loads(line[5:])
-                except ValueError:
-                    self._replan("Expected a quoted observation.")
-                    break
-                # The memory budget already bounds this text.
-                if observation and observation.isprintable() and observation != self.last_seen:
-                    self.last_seen = observation
-                    self.memory.record("seen", self.last_seen)
-                continue
-            count += 1
-            if count > MAX_ACTIONS:
-                self._replan("Command limit reached. Observe again.")
-                break
             try:
+                count += 1
+                if count > MAX_ACTIONS:
+                    raise ValueError("Command limit reached. Observe again.")
                 cmd = parse(line, view, second)
                 verb, args = cmd.verb, cmd.args
+                if verb == "seen":
+                    if count != 1 or observation is not None:
+                        raise ValueError("Use seen only once at the start of the batch")
+                    observation = args[0]
+                    if observation != self.last_seen:
+                        self.last_seen = observation
+                        self.memory.record("seen", observation)
+                    count = 0
+                    continue
                 if verb in PHYSICAL:
                     if self.screen.dry_run:
-                        self.log(f"  → dry run {line!r}")
+                        self.log(f"  → dry run {cmd.line!r}")
                     else:
                         self.log(f"  → {verb}" + (f" {args[:2]}" if cmd.point else ""))
                     if metric["first_action_ms"] is None:
@@ -340,7 +337,7 @@ class Agent:
                     try:
                         error = await self.screen.act(cmd, view.frame)
                     except asyncio.CancelledError:
-                        self.memory.record("unconfirmed input", line)
+                        self.memory.record("unconfirmed input", cmd.line)
                         raise
                     finally:
                         metric["actions"].append(dict(self.screen.dispatch_metrics, verb=verb,
@@ -349,7 +346,7 @@ class Agent:
                     if error:
                         raise ValueError(error)
                     self.last_input = monotonic()
-                    self.memory.record("dry-run" if self.screen.dry_run else "acked", line)
+                    self.memory.record("dry-run" if self.screen.dry_run else "acked", cmd.line)
                 elif verb == "done":
                     done = args[0]
                 elif verb == "stop":
@@ -373,7 +370,7 @@ class Agent:
                 elif verb in {"write", "append"}:
                     self.log(f"  → {verb} virtual file")
                     self.memory.write(*args, append=verb == "append")
-                    self.memory.record("virtual file", f"{verb} {args[0]!r}")
+                    self.memory.record("virtual file", f"{verb} {args[0]}")
                 elif verb in {"read", "history"}:
                     self.log(f"  → {verb}")
                     data = self.memory.read(args[0]) if verb == "read" else self.memory.history(*args)

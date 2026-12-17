@@ -40,8 +40,8 @@ class _Search:
         if self.step == 0:
             self.step = 1
             return [
-                'note "Check the result heading after using the Search button. The text field alone cannot confirm a successful search."',
-                'write "query" "Jev"',
+                "note Check the result heading after using the Search button. The text field alone cannot confirm a successful search.",
+                "write query Jev",
                 f"inspect 1 0 0 {w} {h}",
             ]
         if self.step == 1:
@@ -49,7 +49,7 @@ class _Search:
             return [f"click 1 {round(298*w/720)} {round(150*h/440)}"]
         if self.step == 2:
             self.step = 3
-            return ['read "query"']
+            return ["read query"]
 
         # Compare only the heading and records, never the caret or button.
         results = frame.crop((0, round(h * 190 / 440), w, h)).resize((240, 84))
@@ -58,10 +58,10 @@ class _Search:
                 raise ValueError("Expected the query from task memory")
             self.before = results
             self.step = 4
-            return ['type "Jev"', f"click 1 {round(623*w/720)} {round(150*h/440)}"]
+            return ["type Jev", f"click 1 {round(623*w/720)} {round(150*h/440)}"]
         if ImageChops.difference(results, self.before).getextrema()[1] < 24:
             return ["wait 250"]
-        return ['done "Results for Jev"']
+        return ["done Results for Jev"]
 
 
 @asynccontextmanager

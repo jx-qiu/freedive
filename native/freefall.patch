@@ -8,7 +8,7 @@ index ee8b0be..45d2fd3 100644
 +        cfg.showsCursor = false
          cfg.queueDepth = 3
 diff --git a/app/Sources/FreefallClient/ClientSession.swift b/app/Sources/FreefallClient/ClientSession.swift
-index c7ebd87..de7b51d 100644
+index c7ebd87..575b51b 100644
 --- a/app/Sources/FreefallClient/ClientSession.swift
 +++ b/app/Sources/FreefallClient/ClientSession.swift
 @@ -112,2 +112,6 @@ public final class ClientSession {
@@ -180,6 +180,11 @@ index c7ebd87..de7b51d 100644
 -            guard !takeoverPending else { return }  // old commands may still be in flight
 +            guard desktopAccess?.check() != false, !takeoverPending else { return }  // old commands may still be in flight
              if let c = try? env.payload(CommandsEvent.self) {
+@@ -966,3 +964,3 @@ public final class ClientSession {
+         // An Insert's `type` line, checked before any backend is picked.
+-        if insertPending, case .type? = CommandParser.parse(cmd.line)?.command {
++        if insertPending, case .type? = CommandParser.parseInput(cmd.line)?.command {
+             insertPending = false
 @@ -979,6 +977,8 @@ public final class ClientSession {
          let ticket = generation
 -        let mapping = cmd.frame_seq.flatMap { frames[$0] } ?? latest
@@ -187,7 +192,7 @@ index c7ebd87..de7b51d 100644
 +        let isWindow = cmd.line.hasPrefix("window ")
 +        let window = isWindow ? windowTarget : nil
 +        let mapping = window?.mapping ?? cmd.frame_seq.flatMap { frames[$0] } ?? latest
-+        let parsed = isWindow ? window?.parse(cmd.line) : CommandParser.parse(cmd.line, width: mapping?.shotW, height: mapping?.shotH)
++        let parsed = isWindow ? window?.parse(cmd.line) : CommandParser.parseInput(cmd.line, width: mapping?.shotW, height: mapping?.shotH)
          guard let p = parsed, let command = p.command else {
 -            var reason = "unparsed"
 +            var reason = isWindow ? "invalid_window_target" : "unparsed"
@@ -720,7 +725,7 @@ index 97aafea..3403a20 100644
 +            if let pid = lastPID { for e in evs { try? poster.post(e, to: pressedTarget ?? .process(pid)) } }
          }
 diff --git a/app/Sources/FreefallCore/Commands.swift b/app/Sources/FreefallCore/Commands.swift
-index 9689392..b9888ea 100644
+index 9689392..1dbe4db 100644
 --- a/app/Sources/FreefallCore/Commands.swift
 +++ b/app/Sources/FreefallCore/Commands.swift
 @@ -27,2 +27,5 @@ public enum Command: Equatable, Sendable {
@@ -745,7 +750,24 @@ index 9689392..b9888ea 100644
 -        "move", "click", "double", "drag", "scroll", "type", "press", "hold", "release",
 +        "move", "delta", "click", "double", "drag", "scroll", "type", "press", "hold", "release",
          "wait", "inspect", "say", "done", "task", "note", "focus", "open", "point", "ink", "copy",
-@@ -312,2 +318,7 @@ public enum CommandParser {
+@@ -228,2 +234,16 @@ public enum CommandParser {
+
++    /// The desktop agent sends literal text. Never interpret it as markup,
++    /// an element reference, or a quoted string with escape sequences.
++    public static func parseInput(_ line: String, width: Int? = nil, height: Int? = nil) -> ParsedLine? {
++        let typing = line.hasPrefix("type ")
++        guard typing || line.hasPrefix("open ") else {
++            return parse(line, width: width, height: height)
++        }
++        let text = String(line.dropFirst(5))
++        guard !text.isEmpty, text.count <= (typing ? maxTypeChars : maxOpenChars),
++              !text.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else { return nil }
++        let command: Command = typing ? .type(text: text) : .open(target: text)
++        return ParsedLine(raw: line, index: 0, result: .command(command))
++    }
++
+     /// Parse one line. nil for blank lines, comments and prose.
+@@ -312,2 +332,7 @@ public enum CommandParser {
          switch verb {
 +        case "delta":
 +            guard tokens.count == 4, let v = nums(tokens, 4), inBounds(v[0], v[1]),
@@ -753,7 +775,7 @@ index 9689392..b9888ea 100644
 +            else { return bad("delta needs X Y DX DY within range") }
 +            return ok(.delta(x: v[0], y: v[1], dx: v[2], dy: v[3]))
          case "move", "double":
-@@ -357,2 +368,14 @@ public enum CommandParser {
+@@ -357,2 +382,14 @@ public enum CommandParser {
              guard let first = tokens.first else { return bad("\(verb) needs KEY") }
 +            if verb == "hold", tokens.count > (first == "mouse" ? 2 : 1) {
 +                guard let ms = Int(tokens.last!), (1...5000).contains(ms) else { return bad("hold must be 1-5000 ms") }

@@ -5,6 +5,15 @@ import Testing
 @testable import FreefallCore
 
 @Suite struct PointerTests {
+    @Test func literalTextArrivesUnchanged() {
+        for text in ["  a  ", "#1", "‘text’", ":hi", "`code`", "\"quoted\"", "a\\nb", "你好"] {
+            #expect(CommandParser.parseInput("type " + text)?.command == .type(text: text))
+        }
+        #expect(CommandParser.parseInput("open Example App")?.command == .open(target: "Example App"))
+        #expect(CommandParser.parseInput("type a\npress enter") == nil)
+        #expect(CommandParser.parseInput("press enter")?.command == .press(keys: ["return"]))
+    }
+
     @Test func windowSlotUsesFreshestPixelsAndIgnoresLateCallbacks() {
         let frames = WindowSamples()
         func push(_ time: Double, _ value: UInt8) {

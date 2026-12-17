@@ -84,6 +84,16 @@ The client connects to `/v1/skydive` over WebSocket on loopback. You can also pr
 
 The model can return **one to six actions per observation**, one per line. It can group predictable steps on the same target, such as selecting a field's contents, typing a query and pressing Return. Opening an app, clicking, scrolling, pressing a focus-changing key, waiting, inspecting or retrieving memory ends the batch so the next decision uses a fresh observation. The model reports completion or a blocker on a separate turn with `done` or `stop`.
 
+Arguments are bare. For example, a batch can replace the contents of a focused text field and submit it.
+
+```text
+press cmd+a
+type North "A" team
+press enter
+```
+
+`type` inserts everything after the first space, including both quotes in this example. Backslashes and extra spaces are literal. Use `press enter` for a line break. `open` takes the entire application name, including spaces. Virtual file commands use a single-word name followed by literal text, as in `write notes First observation`.
+
 The planner checks each command before dispatch and waits for its acknowledgment. If the target becomes stale, a command is invalid or an action fails, the planner discards the remainder of that response. Actions that already ran stay in history. You can interrupt at any time.
 
 Pointer and inspection commands start with the number of a current image. Historical images are read-only. For example, `click 1 220 90` targets the desktop at (220, 90), and `click 2 220 90` uses the second image’s own pixel grid. The same rule applies to `double`, `move`, `scroll` and `inspect`. Each image has its origin at the top left. A missing image or an out-of-bounds point is rejected.

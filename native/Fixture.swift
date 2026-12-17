@@ -112,9 +112,8 @@ private final class Directory: NSView {
             field.sendAction(field.action, to: field.target)
             return nil
         }
-        guard line.hasPrefix("type "),
-              let text = try? JSONDecoder().decode(String.self, from: Data(line.dropFirst(5).utf8))
-        else { return "Unsupported fixture action" }
+        guard line.hasPrefix("type ") else { return "Unsupported fixture action" }
+        let text = String(line.dropFirst(5))
         guard let editor = field.currentEditor() as? NSTextView else { return "Click the search field first" }
         editor.insertText(text, replacementRange: editor.selectedRange())
         return nil

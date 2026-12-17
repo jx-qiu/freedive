@@ -1,7 +1,6 @@
 """Parse newline-delimited desktop actions and encode them for the native client."""
 
 from dataclasses import dataclass
-import json
 import re
 
 from .vision import View
@@ -10,6 +9,7 @@ MAX_ACTIONS = 6
 _EDIT_KEYS = ("cmd+a", "cmd+c", "cmd+v", "cmd+z", "backspace", "left", "right", "up", "down")
 _NAMED_KEYS = ("enter tab space escape backspace forwarddelete left right up down "
                "home end pageup pagedown minus equal comma period slash backslash semicolon quote backtick [ ]")
+_NO_CMD = ("q", "tab", "space", "escape", "backtick")
 
 SYSTEM = f"""Operate this Mac autonomously to complete the user's current Goal.
 Choose the apps and approach yourself. Continue from your previous actions.
@@ -20,14 +20,14 @@ Only send messages, spend money or delete data when clearly authorized.
 Preserve unrelated work. Keep your work separate from the agent's
 instruction prompt. Check the destination before typing.
 
-Return 1 to {MAX_ACTIONS} commands, one per line, with JSON strings and no prose.
-Optionally prefix the batch with seen "fact" to retain new evidence after
-the screen changes. Omit secrets.
+Return 1 to {MAX_ACTIONS} commands, one per line. Use bare arguments.
+TEXT is the literal rest of the line. Quotes and backslashes are literal.
+Optionally start with seen FACT to retain evidence. Omit secrets.
 Batch predictable actions on the same target. End the batch whenever you
 need to see the result. You get a fresh observation after each batch.
 
 Actions
-open "Application Name"
+open APP NAME
 click N X Y
 double N X Y
 right N X Y
@@ -36,27 +36,30 @@ hold N X Y left|right MS
 move N X Y
 delta N X Y DX DY
 scroll N DIRECTION [X Y DISTANCE]
-type "text"
+type TEXT
 press KEY
 hold KEY MS
 wait MS
 inspect N X Y WIDTH HEIGHT
 recall TURN
-note "fact to retain"
-write "name" "file contents"
-append "name" "more text"
-read "name"
+note FACT
+write NAME TEXT
+append NAME TEXT
+read NAME
 history COUNT [BEFORE_ID]
-done "result observed"
-stop "blocker and required help"
+done RESULT
+stop BLOCKER
 
 Actions labeled acked have already been dispatched. open launches or selects
 an app for background input. Clicks also set keyboard_target. This app
 receives type and press even if covered or different from frontmost_app.
-type inserts one printable line. Keys: a-z 0-9 f1-f12 {_NAMED_KEYS}.
-press taps a key or shortcut. Join modifiers and key with + in order:
-cmd ctrl option shift KEY. hold sustains keys or a mouse button for 1 to
-5000 ms then releases. Without cmd, hold can combine up to three keys.
+type inserts one printable line after the first space. Use press enter for Return.
+Write keys without quotes, e.g. press shift+left or hold space 300.
+Keys include a-z 0-9 f1-f12 {_NAMED_KEYS}.
+Join modifiers and key with + in order cmd ctrl option shift KEY.
+Do not combine cmd with any of {" ".join(_NO_CMD)}.
+hold sustains keys or a mouse button for 1 to 5000 ms then releases.
+Without cmd, hold can combine up to three keys.
 Only move, type, note, write, append and these presses can precede another command:
 {" ".join(_EDIT_KEYS)}
 N is a bare integer selecting a current image, either 1 or 2. Each image has its own pixel
@@ -66,7 +69,7 @@ Scroll up, down, left or right at image center, or supply X Y and a positive dis
 Positive DX is right and positive DY is down.
 Observations can lag. Use wait for a pending change (1 to 2000 ms). Use inspect for detail.
 Use recall to compare a listed past view on the next turn. Past views are read-only.
-write, append and read operate only on virtual files in task memory.
+write, append and read use one-word virtual file names in task memory.
 Notes and virtual files persist. History retrieves up to 30 events.
 Verify the user's requested outcomes before reporting completion.
 Try viable alternatives before requesting user-only help. Return done
@@ -74,7 +77,7 @@ or stop alone."""
 
 # Keep the output contract next to the current observation, after the task history.
 OUTPUT_RULES = ('Output command lines only. '
-                'If the goal is verified, return done "observed result". '
+                'If the goal is verified, return done RESULT. '
                 f'Otherwise group up to {MAX_ACTIONS} actions that need no intervening observation.')
 
 # Validate action arguments before dispatch.
@@ -98,13 +101,23 @@ _END_TURN = (_POINTER - {"move"}) | {"open", "done", "stop", "wait", "inspect", 
 _MODS = r'(ctrl\+)?(option\+)?(shift\+)?'
 _NAMES = '|'.join(map(re.escape, _NAMED_KEYS.split()))
 _KEY = rf'([a-z0-9]|f([1-9]|1[0-2])|{_NAMES})'
-# Exclude quitting, app/window switching and system shortcuts from Command chords.
-_CMD_NAMES = '|'.join(re.escape(k) for k in _NAMED_KEYS.split() if k not in {"tab", "space", "escape", "backtick"})
-_CMD_KEY = rf'([a-pr-z0-9]|f([1-9]|1[0-2])|{_CMD_NAMES})'
-_PRESS = rf'(cmd|ctrl|option|shift|{_MODS}{_KEY}|cmd\+{_MODS}{_CMD_KEY})'
-_HELD_KEYS = rf'({_PRESS}|{_MODS}{_KEY}(\+{_KEY}){{1,2}}) {_HOLD_MS}'
+_PRESS = rf'(cmd|ctrl|option|shift|(cmd\+)?{_MODS}{_KEY})'
+_HELD_KEYS = rf'({_PRESS}|{_MODS}{_KEY}(\+{_KEY}){{1,2}})'
+_ALIASES = {"return": "enter", "esc": "escape", "command": "cmd", "control": "ctrl", "alt": "option"}
 
-_SHORTCUT = re.compile(r"(?:(?:cmd|command|ctrl|shift|alt|option)\+){1,3}[a-z0-9]{1,12}", re.I)
+
+def _chord(raw: str, *, held: bool) -> str:
+    if '"' in raw or "'" in raw:
+        raise ValueError("Remove quotes around key names. Keep any + signs between keys.")
+    keys = [_ALIASES.get(k, k) for k in raw.lower().split("+")]
+    chord = "+".join(keys)
+    if not re.fullmatch(_HELD_KEYS if held else _PRESS, chord):
+        raise ValueError("Unsupported key. Use a listed key or shortcut with + between keys.")
+    if keys[0] == "cmd" and keys[-1] in _NO_CMD:
+        raise ValueError(f"Unsupported key {chord}. Choose a different shortcut or use the pointer.")
+    if len(set(keys)) != len(keys):
+        raise ValueError("Use each key once per chord")
+    return chord
 
 
 @dataclass(frozen=True)
@@ -133,17 +146,27 @@ def parse(line: str, view: View, second: View | None = None) -> Command:
     if not line or len(line) > 4096 or not line.isprintable():
         raise ValueError("Invalid command line")
     verb, _, rest = line.partition(" ")
+    if verb == "type":
+        if not 1 <= len(rest) <= 2000:
+            raise ValueError("Use type TEXT with 1 to 2000 printable characters")
+        return Command(verb, (rest,), line)
+    if verb in {"write", "append"}:
+        name, _, text = rest.partition(" ")
+        if not name or not text:
+            raise ValueError(f"Use {verb} NAME TEXT with a single-word name")
+        return Command(verb, (name, text), line)
     rest = rest.strip()
     window_id = None
+    if verb == "press":
+        key = _chord(rest, held=False)
+        return Command("press", (key,), f"press {key}")
     if verb == "hold" and len(rest.split()) == 2:
-        if not re.fullmatch(_HELD_KEYS, rest):
+        raw, ms = rest.split()
+        if not re.fullmatch(_HOLD_MS, ms):
             raise ValueError("Use hold KEY MS with 1 to 5000 ms")
-        key, ms = rest.split()
-        keys = key.split("+")
-        if len(set(keys)) != len(keys):
-            raise ValueError("Use each key once per chord")
-        verb, args = "press", (key, int(ms))
-    elif verb in _IMAGE_ARGS:
+        key = _chord(raw, held=True)
+        return Command("press", (key, int(ms)), f"hold {key} {ms}")
+    if verb in _IMAGE_ARGS:
         image, _, rest = rest.partition(" ")
         if image == "2" and second:
             view = second
@@ -187,31 +210,14 @@ def parse(line: str, view: View, second: View | None = None) -> Command:
         if not re.fullmatch(_HISTORY, rest):
             raise ValueError("Expected history count from 1 to 30 and optional positive event id")
         args = tuple(map(int, rest.split()))
-    elif verb == "press":
-        if not re.fullmatch(_PRESS, rest):
-            shortcut = f" {rest}" if _SHORTCUT.fullmatch(rest) else ""
-            raise ValueError(f"Unsupported key{shortcut}. Use press KEY for a tap or hold KEY MS.")
+    elif verb in {"open", "note", "done", "stop", "read", "seen"}:
+        if not rest:
+            raise ValueError(f"Missing argument for {verb}")
+        if verb == "open" and not re.fullmatch(r'[^":/\\~]{1,200}', rest):
+            raise ValueError("Use open followed by the bare application name")
+        if verb == "read" and " " in rest:
+            raise ValueError("Use read NAME with a single-word name")
         args = (rest,)
-    elif verb in {"open", "note", "type", "done", "stop", "read", "write", "append"}:
-        strings = []
-        for _ in range(2 if verb in {"write", "append"} else 1):
-            if not rest.startswith('"'):
-                raise ValueError("Expected quoted string")
-            value, end = json.JSONDecoder().raw_decode(rest)
-            if not value or "\x00" in value or len(value.encode()) > 4096:
-                raise ValueError("Invalid string")
-            strings.append(value)
-            rest = rest[end:].strip()
-        if rest:
-            raise ValueError("Unexpected extra arguments")
-        if verb == "open":
-            name = strings[0].strip()
-            if not name.isprintable() or not re.fullmatch(r"[^:/\\~]{1,200}", name):
-                raise ValueError("Expected an application name")
-            strings[0] = name
-        if verb == "type" and (not strings[0].isprintable() or len(strings[0]) > 2000):
-            raise ValueError("Use a printable line of at most 2000 characters")
-        args = tuple(strings)
     else:
         if line.startswith("`"):
             raise ValueError("Markdown in response. Emit bare command lines without backticks.")
@@ -236,7 +242,7 @@ def native_line(action: Command, sx: float = 1, sy: float = 1) -> str:
         prefix = f"window {action.window_id} " if action.window_id is not None else ""
         return prefix + " ".join(map(str, (verb, int(x * sx), int(y * sy), *tail)))
     if action.verb in {"open", "type"}:
-        return action.verb + " " + json.dumps(action.args[0], ensure_ascii=False)
+        return action.verb + " " + action.args[0]
     if action.verb == "press":
         if len(action.args) == 2:
             return f"hold {action.args[0]} {action.args[1]}"

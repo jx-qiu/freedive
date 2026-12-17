@@ -77,7 +77,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         return "".join([p async for p in self.session.stream("rules", "observation", images, identities)])
 
     async def test_streaming_actions_reuse_live_slots_only_and_review_is_independent(self):
-        engine = FakeEngine(["click 2 10 10", "wait 1", 'done "Ready"'])
+        engine = FakeEngine(["click 2 10 10", "wait 1", "done Ready"])
         verification = FakeEngine(["Current evidence is visible.\nOK"])
         self.script = iter([engine, verification])
         screen = Screen()
@@ -119,9 +119,9 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_plan_and_rejected_review_each_get_a_fresh_stream(self):
         plan = FakeEngine(["Check the marker."])
-        first = FakeEngine(['done "First"'])
+        first = FakeEngine(["done First"])
         reject = FakeEngine(["Needs more evidence."])
-        second = FakeEngine(['done "Second"'])
+        second = FakeEngine(["done Second"])
         approve = FakeEngine(["The marker is visible.\nOK"])
         self.script = iter([plan, first, reject, second, approve])
         screen = Screen()
@@ -221,7 +221,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         engine = FakeEngine(["wait 1"])
         engine.limit = 50
         self.model.watermark = .99
-        fresh = FakeEngine(['done "ok"'])
+        fresh = FakeEngine(["done ok"])
         self.script = iter([engine, fresh])
         screen = Screen()
         screen.push(1, jpeg())
