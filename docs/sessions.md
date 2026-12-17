@@ -43,3 +43,31 @@ The native client captures the display continuously during the instruction. Afte
 The native stream uses greedy decoding with reasoning disabled. Both backends validate action lines locally. The native stream lacks the optional server-side regex constraint used by the vLLM Responses path.
 
 In `.state/metrics.jsonl`, look for `backend=session`, `context_before`, `context_tokens`, `context_limit`, `images_sent`, `jpeg_bytes_sent` and `render_ms`. Session input usage counts the incremental update. A reset to zero in `context_before` marks a new window.
+
+## Paired WebKit results
+
+The [per-trial CSV](session-results.csv) covers six offscreen tasks, twice per backend on the same server. Each trial allowed 24 turns and 60 seconds. The second pass reversed the backend and task order. Seed 17 applies to the generated cases. Timing includes failures.
+
+| Metric | Responses | Session |
+| --- | ---: | ---: |
+| Verified successes | 10/12 | 10/12 |
+| External goal reached | 12/12 | 12/12 |
+| False positives | 0 | 0 |
+| Median task duration | 4.94 s | 2.30 s |
+| Median duration for successes | 3.97 s | 2.08 s |
+| Mean reported input tokens per action turn | 1,671 | 1,022 |
+| Median time to first text, all action turns | 214 ms | 203.5 ms |
+| Median time to first text, first turn only | 241.5 ms | 361.5 ms |
+| JPEGs sent / available | 166/166 | 150/172 |
+
+Both backends reached the correct state on `studio-drag` twice and failed to confirm completion. These four runs account for 48 action turns per backend and heavily influence pooled timing. Session startup was slower. Responses usage includes cached input tokens, while the session reports newly submitted tokens. Neither number measures GPU work. The sample is small, and decoding constraints and action sequences differ. Treat the timing as a comparison of these runs only.
+
+To reproduce one pass, install the [headless benchmark dependencies](benchmarks.md) and run the following from the repository root with the endpoint and model exported.
+
+```sh
+PYTHONPATH="$PWD/.build/suite/pw:$PWD" PLAYWRIGHT_BROWSERS_PATH="$PWD/.build/suite/browsers" \
+  .venv/bin/python -m tests.headless --backend session --seed 17 --turns 24 --timeout 60 --trace \
+  focus filter sort studio-pick studio-drag desk-pin
+```
+
+Repeat with `--backend responses`. These trials exercise a model and offscreen WebKit. They do not measure real macOS application latency or behavior near full context capacity.

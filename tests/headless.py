@@ -7,11 +7,9 @@ Only synthetic page pixels are sent to the configured vision model.
 import asyncio
 from contextlib import aclosing
 from dataclasses import replace
-import os
 
-from agent.responses import Responses
 from agent.vision import Screen
-from .live_workspace import Boundary, options, run_cases, run_skydive
+from .live_workspace import Boundary, inference_client, options, run_cases, run_skydive
 
 
 KEYS = dict(tab="Tab", enter="Enter", space="Space", escape="Escape", backspace="Backspace",
@@ -109,8 +107,7 @@ async def run_webkit(model, args, runner=run_skydive):
 
 
 async def main(args):
-    client = Responses(args.base_url, args.model, os.getenv(args.api_key_env), reasoning=args.reasoning)
-    async with aclosing(client) as model:
+    async with aclosing(inference_client(args)) as model:
         await model.detect_vllm()
         print("Headless WebKit fixture images to", model.url.hostname, flush=True)
         return await run_webkit(model, args)

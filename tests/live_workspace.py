@@ -18,6 +18,7 @@ from agent.actions import parse
 from agent.desktop import Desktop
 from agent.loop import Agent
 from agent.memory import Memory
+from agent.persistent import SessionModel
 from agent.responses import Responses
 from agent.vision import View
 from . import desk, file_tasks, studio, workspace
@@ -41,6 +42,7 @@ def options(argv=None, *, headless=False):
         parser.add_argument("--execute", action="store_true", required=True, help="authorize live Safari and TextEdit input")
     parser.add_argument("--base-url", default=os.getenv("SKYDIVE_BASE_URL"))
     parser.add_argument("--model", default=os.getenv("SKYDIVE_MODEL"))
+    parser.add_argument("--backend", choices=("responses", "session"), default="responses")
     parser.add_argument("--api-key-env", default=os.getenv("SKYDIVE_API_KEY_ENV") or "SKYDIVE_API_KEY")
     parser.add_argument("--reasoning", choices=("none", "adaptive"), default=os.getenv("SKYDIVE_REASONING") or "none")
     parser.add_argument("--turns", type=int, default=24)
@@ -241,6 +243,9 @@ async def run_skydive(screen, model, name, prompt, args):
         except RuntimeError as error:
             status = ("turn_limit" if str(error).startswith("Turn limit") else
                       "model_stop" if str(error).startswith("Model requested") else type(error).__name__)
+        if args.trace:
+            for row in agent.metrics:
+                print(json.dumps({"backend": args.backend, "case": name, "metrics": row}), flush=True)
         return status, len(agent.metrics), bool(answer), answer
 
 
@@ -321,9 +326,13 @@ async def run_cases(screen, model, args, *, browser_errors=(), runner=run_skydiv
     return 0 if totals["success"] == len(requested) else 1
 
 
+def inference_client(args):
+    client = SessionModel if args.backend == "session" else Responses
+    return client(args.base_url, args.model, os.getenv(args.api_key_env), reasoning=args.reasoning)
+
+
 async def main(args):
-    client = Responses(args.base_url, args.model, os.getenv(args.api_key_env), reasoning=args.reasoning)
-    async with aclosing(client) as model:
+    async with aclosing(inference_client(args)) as model:
         await model.detect_vllm()
         print("Live desktop evaluation. Sending desktop images to", model.url.hostname, flush=True)
         async with Safari(execute=args.execute) as screen:
