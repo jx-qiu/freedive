@@ -83,7 +83,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         return "".join([p async for p in self.session.stream("rules", "observation", images, identities)])
 
     async def test_streaming_actions_reuse_live_slots_only_and_review_is_independent(self):
-        engine = FakeEngine(["seen Red\nnote Compare colors\nclick 2 10 10", "", "done Ready"])
+        engine = FakeEngine(["note Compare colors\nclick 2 10 10", "", "done Ready"])
         verification = FakeEngine(["Current evidence is visible.\nOK"])
         self.script = iter([engine, verification])
         screen = Screen()
@@ -216,7 +216,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("interrupted: Desktop locked", resumed["prefix"])
         self.assertNotIn("partial", self.memory.context())
         self.assertNotIn("press enter", self.memory.context())
-        self.assertIn("cursor 1 20 30", resumed["prompt"])
+        self.assertNotIn("cursor ", resumed["prompt"])  # No measurement after unlock.
         self.assertEqual([item["turn"] for item in agent.metrics], [1, 2])
         self.assertEqual(agent.metrics[-1]["context_before"], 23)
 
@@ -297,12 +297,12 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             return await render(message, first)
 
         summary.render = pause
-        self.memory.record("seen", "earlier")
+        self.memory.note("earlier")
         await self.ask([jpeg()], [1])
         summaries = []
         self.assertFalse(await self.session.boundary(summaries))
         await asyncio.wait_for(started.wait(), 1)
-        self.memory.record("sent", "later")
+        self.memory.record("sent", "type later")
         self.assertEqual(await self.ask([jpeg()], [1]), "wait 2")
         self.assertEqual(self.memory.window_index, 0)
         release.set()
@@ -329,7 +329,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         engine = FakeEngine(["wait 1"])
         engine.slots = 1
         self.script = iter([engine])
-        self.memory.record("seen", "progress")
+        self.memory.note("progress")
         await self.ask([jpeg()], [1])
 
         async def summary(*args, **kwargs):
@@ -430,7 +430,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 cancelled.set()
 
-        self.memory.record("seen", "old")
+        self.memory.note("old")
         await self.ask([jpeg()], [1])
         with patch.object(self.model, "complete", slow):
             await self.session.boundary([])
@@ -445,7 +445,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             self.memory.instruct("Revised")
             return "out of date"
 
-        self.memory.record("seen", "first")
+        self.memory.note("first")
         checkpoint = await self.memory.prepare_rollover(changed_goal)
         self.assertFalse(self.memory.publish(*checkpoint))
         self.assertNotIn("out of date", self.memory.context())

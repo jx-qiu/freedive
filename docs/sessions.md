@@ -33,7 +33,7 @@ The probe sends synthetic color cards. It checks visual continuity, reuse of an 
 
 ## What persists
 
-The native client captures each active display continuously during the instruction. Each completed generation can start another observation while the native queue is executing earlier commands. The agent uses the latest available images and reports held inputs, queue depth and the real pointer when idle or its requested destination when busy. Earlier inputs may still be pending or invisible in the images. It never feeds video into an ongoing decode.
+The native client captures each active display continuously during the instruction. Each completed generation can start another observation while the native queue is executing earlier commands. The agent uses the latest available images and reports held inputs, queue depth and the measured pointer position whenever available. The pointer sample may be newer than the image. Queued destinations stay internal to gesture execution. Earlier inputs may still be pending or invisible in the images. It never feeds video into an ongoing decode.
 
 - One WebSocket owns one resumable vLLM generation request per context window. The first turn includes the instructions, goal, working memory and current images. Later turns append new events and observation metadata through `StreamingInput`.
 - For each current image slot, the client compares the display identity, crop, dimensions and exact JPEG bytes with the previous turn. An unchanged slot becomes a short text marker. A recalled historical image always travels in full. A new window starts with full current images.

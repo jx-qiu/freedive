@@ -23,7 +23,6 @@ desktop. Keys go to the focused control. Check the destination before typing.
 
 Return 0 to {MAX_ACTIONS} commands, one per line. Use bare arguments.
 TEXT is the literal rest of the line. Quotes and backslashes are literal.
-Optionally start with seen FACT to retain evidence. Omit secrets.
 Send predictable actions together. End the batch when you need a new frame.
 If waiting for a visual change, end the response immediately with no text (EOS).
 Inputs run in order while you observe and decide. Observations can lag.
@@ -65,7 +64,7 @@ Without cmd, hold can combine up to three keys.
 down and up press and release a single key or mouse1 (left), mouse2 (right),
 mouse3 (middle). Multiple keys and one button can stay down across turns.
 Release before changing apps. Move with a button down to drag, including across displays.
-cursor N X Y gives the pointer position, or its requested destination while inputs are pending.
+cursor N X Y is the measured pointer position when sampled, even while inputs are pending.
 held lists inputs currently down. pending counts unfinished commands.
 Past actions are attempts. Verify their effects. skipped identifies an unsent command.
 input_failed lists [action, error] pairs from the executor. Later commands still run.
@@ -74,6 +73,7 @@ Each display has a separate image. N selects a current image by number.
 Use that image's pixel coordinates measured from its top left.
 Repeat the same image number at both ends of a drag.
 delta moves relative to the cursor. scroll turns the wheel there.
+Both follow earlier pointer movements in queue order.
 Positive DX is right and positive DY is down. Use zero for the other axis.
 wait MS inserts a pause of 1 to 10000 milliseconds between queued inputs.
 It starts after earlier commands finish and delays later inputs across turns.
@@ -96,9 +96,8 @@ OUTPUT_RULES = (f'Output command lines only. Group up to {MAX_ACTIONS} actions t
                 'Once pending is zero and the goal is verified, return done RESULT alone. '
                 'Return no text to observe again. Place wait only between two inputs in this response. '
                 'End after the last input.')
-PENDING_RULES = ('Commands are still in progress. If you are waiting for them, respond with only seen and a '
-                 'brief visual observation, or return no text. Otherwise send only new inputs. '
-                 'Never send wait by itself.')
+PENDING_RULES = ('Commands are still in progress. Return no text to observe again. '
+                 'Otherwise send only new inputs. Never send wait by itself.')
 
 # Validate action arguments before dispatch.
 _HOLD_MS = r'([1-9][0-9]{0,2}|[1-4][0-9]{3}|5000)'
@@ -159,7 +158,7 @@ class Command:
 
 @dataclass(frozen=True)
 class Cursor:
-    """Requested pointer in the native grid, independent of view scaling and crops."""
+    """Pointer coordinates in the native grid, independent of view scaling and crops."""
     display_id: int
     size: tuple[int, int]
     point: tuple[int, int]
@@ -254,7 +253,7 @@ def parse(line: str, views: Sequence[View], cursor: Cursor | None = None) -> Com
         if not re.fullmatch(_HISTORY, rest):
             raise ValueError("Expected history count from 1 to 30 and optional positive event id")
         args = tuple(map(int, rest.split()))
-    elif verb in {"open", "note", "done", "stop", "read", "seen"}:
+    elif verb in {"open", "note", "done", "stop", "read"}:
         if not rest:
             raise ValueError(f"Missing argument for {verb}")
         if verb == "open" and not re.fullmatch(r'[^":/\\~]{1,200}', rest):

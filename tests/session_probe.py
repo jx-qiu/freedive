@@ -40,12 +40,12 @@ async def probe(args):
                 raise RuntimeError("Need two model slots to test concurrent summarization")
             # Exercise actual context accounting without filling hundreds of thousands of tokens.
             client.watermark = session.window.used / session.window.limit / 2
-            memory.record("seen", "The first card was blue. The current card is yellow.")
+            memory.note("The first card was blue. The current card is yellow.")
             summaries = []
             start = monotonic()
             if await session.boundary(summaries):
                 raise RuntimeError("Expected an asynchronous summary")
-            memory.record("note", "The marker color is purple.")
+            memory.note("The marker color is purple.")
             await ask("yellow", current, "yellow", 0)
             await asyncio.wait_for(asyncio.shield(session.rollover), 30)
             if not await session.boundary(summaries) or memory.window_index != 1:

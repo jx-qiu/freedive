@@ -9,7 +9,7 @@ from itertools import islice
 from pathlib import Path
 import sqlite3
 
-_COMMANDS = {"sent", "seen", "note", "inspect", "recall"}
+_COMMANDS = {"sent", "note", "inspect", "recall"}
 _IN_STREAM = _COMMANDS | {"virtual file", "dry-run"}
 _HISTORY = "Past actions are attempts. Verify their effects.\n"
 
@@ -126,15 +126,16 @@ class Memory:
         # Limit the amount SQLite materializes even for very long tool results.
         cap = self._limit // 4 - 1
         rows = self._db.execute(
-            "SELECT id, kind, substr(body, 1, ?) FROM events WHERE task=? AND id>? AND id<=? ORDER BY id DESC",
+            "SELECT id, kind, substr(body, 1, ?) FROM events "
+            "WHERE task=? AND id>? AND id<=? AND kind <> 'seen' ORDER BY id DESC",
             (cap + 1, self.task_id, after, through),
         )
         for event_id, kind, text in rows:
             if live and kind in _IN_STREAM:
                 continue  # These commands are already in the active model context.
             # Rebuild the same DSL the model generated, including literal type spacing.
-            if kind in {"seen", "note"}:
-                text = f"{kind} {text}"
+            if kind == "note":
+                text = f"note {text}"
             elif kind not in _COMMANDS:
                 text = f"{kind}: {text}"
             if _size(text) > cap:

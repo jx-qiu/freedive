@@ -150,28 +150,47 @@ class MemoryTests(unittest.IsolatedAsyncioTestCase):
         goal = f"Goal: {m.goal}\n"
         self.assertEqual(m.context(), goal)
         m.record("sent", "click 1 2 3")
-        m.record("seen", "[Done] badge")
-        self.assertEqual(m.context(), goal + "Past actions are attempts. Verify their effects.\nclick 1 2 3\nseen [Done] badge\n")
+        m.record("sent", "press enter")
+        self.assertEqual(m.context(), goal + "Past actions are attempts. Verify their effects.\nclick 1 2 3\npress enter\n")
         summarize = AsyncMock(return_value="Done.")
         self.assertTrue(await rotate(m, summarize))
-        self.assertIn("\nclick 1 2 3\nseen [Done] badge\n", summarize.await_args.args[0])
+        self.assertIn("\nclick 1 2 3\npress enter\n", summarize.await_args.args[0])
         self.assertEqual(m.context(), goal + "Summary: Done.\n")
-        self.assertEqual(m.history(2), "[1] click 1 2 3\n[2] seen [Done] badge\n")
+        self.assertEqual(m.history(2), "[1] click 1 2 3\n[2] press enter\n")
+
+    async def test_saved_seen_events_stay_in_sqlite_only(self):
+        m = self.memory()
+        m.record("sent", "click 1 2 3")
+        m.record("seen", "Unverified claim.")
+        m.note("Keep this.")
+        m.close()
+
+        resumed = self.memory(recent=0)
+        summarize = AsyncMock(return_value="Done.")
+        for text in (resumed.context(), resumed.since(0), resumed.since(0, interrupted=True)):
+            self.assertNotIn("Unverified claim.", text)
+        self.assertTrue(await rotate(resumed, summarize))
+        self.assertNotIn("Unverified claim.", summarize.await_args.args[0])
+        self.assertEqual(resumed.history(2), "[1] click 1 2 3\n[3] note Keep this.\n")
+        db = sqlite3.connect(self.path)
+        self.addCleanup(db.close)
+        self.assertEqual(db.execute("SELECT kind, body FROM events WHERE id=2").fetchone(),
+                         ("seen", "Unverified claim."))
 
     async def test_rebuilt_commands_use_the_original_dsl_after_resume_and_rollover(self):
         m = self.memory(recent=2)
         events = [
-            ("seen", "First page."),
+            ("sent", "press home"),
             ("sent", "type   text: with spaces  "),
             ("note", "Page 1"),
             ("inspect", "inspect 1 0 0 20 10"),
             ("recall", "recall 2"),
-            ("seen", "Second page."),
+            ("sent", "press pagedown"),
         ]
         for kind, body in events:
             m.record(kind, body)
-        first = "seen First page.\ntype   text: with spaces  \nnote Page 1\ninspect 1 0 0 20 10\n"
-        last = "recall 2\nseen Second page.\n"
+        first = "press home\ntype   text: with spaces  \nnote Page 1\ninspect 1 0 0 20 10\n"
+        last = "recall 2\npress pagedown\n"
         self.assertIn(first + last, m.since(0, interrupted=True))
         self.assertEqual(m.since(0), "")
         m.close()
@@ -188,16 +207,16 @@ class MemoryTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_fold_loops_and_feedback_before_trimming_or_summarizing(self):
         m = self.memory(budget=160, recent=0)
-        m.record("seen", "An earlier result.")
+        m.note("An earlier result.")
         cycle = [("sent", "click 1 2 3"), ("sent", "wait 100"), ("inspect", "inspect 1 2 3 4 5"),
-                 ("seen", "No change.")]
+                 ("sent", "press escape")]
         for i in range(17):
             for kind, action in cycle:
                 m.record(kind, action)
             for _ in range(1 + i % 3):
                 m.record("feedback", "Invalid command")
         m.record("retrieved", "Exact answer.")
-        m.record("seen", "Different result.")
+        m.note("Different result.")
         page = m.history(16)
         self.assertGreater(page.count("click 1 2 3"), 1)
         self.assertGreater(page.count("feedback: Invalid command"), 1)
@@ -207,10 +226,10 @@ class MemoryTests(unittest.IsolatedAsyncioTestCase):
         summarize.assert_awaited_once()
         for prompt in (context, summarize.await_args.args[0]):
             self.assertLessEqual(len(prompt.encode()), 480)
-            self.assertIn("seen An earlier result.", prompt)
-            self.assertIn("[4 lines ×17]\nclick 1 2 3\nwait 100\ninspect 1 2 3 4 5\nseen No change.", prompt)
+            self.assertIn("note An earlier result.", prompt)
+            self.assertIn("[4 lines ×17]\nclick 1 2 3\nwait 100\ninspect 1 2 3 4 5\npress escape", prompt)
             self.assertEqual(prompt.count("feedback: Invalid command"), 1)
-            self.assertIn("retrieved: Exact answer.\nseen Different result.", prompt)
+            self.assertIn("retrieved: Exact answer.\nnote Different result.", prompt)
         self.assertEqual(m.history(16), page)
         self.assertNotIn("click", m.context())
 
@@ -229,15 +248,17 @@ class MemoryTests(unittest.IsolatedAsyncioTestCase):
         m = self.memory()
         m.record("feedback", "old")
         cursor = m.cursor()
-        for kind in ("sent", "seen", "note", "inspect", "recall", "virtual file", "dry-run"):
-            m.record(kind, "already in stream")
+        for kind, body in (("sent", "press enter"), ("note", "already in stream"),
+                           ("inspect", "inspect 1 0 0 20 10"), ("recall", "recall 2"),
+                           ("virtual file", "write log"), ("dry-run", "click 1 2 3")):
+            m.record(kind, body)
         self.assertEqual(m.since(cursor), "")
         m.record("retrieved", "stored answer")
         m.record("feedback", "invalid command")
         m.record("interrupted", "locked")
         self.assertEqual(m.since(cursor),
                          "retrieved: stored answer\nfeedback: invalid command\ninterrupted: locked\n")
-        self.assertIn("seen already in stream", m.context())
+        self.assertIn("note already in stream", m.context())
 
     def test_goal_must_fit_without_truncation(self):
         self.assertIn("字" * 25, self.memory(goal="字" * 25, budget=128).context())

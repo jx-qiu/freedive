@@ -41,6 +41,8 @@ def observation(views, desktop):
     """Use the same display order and geometry for decisions and verification."""
     state = {key: desktop[key] for key in ("held", "pending", "input_failed") if desktop and key in desktop}
     context = "Desktop state " + json.dumps(state, separators=(",", ":")) + "\n" if state else ""
+    sample = desktop and desktop.get("cursor")
+    measured = None
     labels = []
     displays = []
     for index, view in enumerate(views, 1):
@@ -50,12 +52,17 @@ def observation(views, desktop):
             number = next(i for i, full in enumerate(views, 1) if full.frame is frame)
             label = f"detail of display {number}"
         else:
+            if sample and sample[0] == frame.display_id:
+                measured = Cursor(frame.display_id, frame.pixels.size, (sample[1], sample[2]))
             age_ms = frame.age_ms
             displays.append(dict(display_id=frame.display_id, frame=frame.seq, width=width, height=height,
                                  age_ms=age_ms, captured=frame.captured, encode_ms=frame.encoding_ms))
             label = f"display {index}, ~{age_ms} ms old"
         labels.append(f"Image {index}: {label}, {width}x{height} pixels.\n")
-    return context, "".join(labels), tuple(view.jpeg for view in views), displays
+    if measured and (location := measured.locate(views)):
+        index, _, x, y = location
+        context += f"cursor {index} {x} {y}\n"
+    return context, "".join(labels), tuple(view.jpeg for view in views), displays, measured
 
 
 async def lines(stream):
@@ -93,9 +100,8 @@ class Agent:
         self.guidance = ""
         self.keyframes = Keyframes()
         self.recalled = None
-        self.cursor = None
+        self.queued_cursor = None
         self.last_input = None
-        self.last_seen = None
 
     async def run(self, *, timeout=None) -> str | Assistance:
         """Takeover cancels the active instruction and its model stream."""
@@ -218,7 +224,7 @@ class Agent:
                 inspection = None
                 self._feedback("Inspection reset after display or dimensions changed")
 
-        context, labels, images, displays = observation(views, desktop)
+        context, labels, images, displays, measured = observation(views, desktop)
         recalled, self.recalled = self.recalled, None
         past = self.keyframes.describe() if saved or not self.session.window.used else ""
         if recalled:
@@ -227,15 +233,9 @@ class Agent:
                        f"(display {recalled.number}). Never target this image.\n")
 
         pending = desktop and desktop.get("pending")
-        # Queued relative gestures start at the last requested position. Once the
-        # queue drains, resync with the actual pointer, e.g. after pointer capture.
-        if desktop and desktop.get("cursor") and not (pending and self.cursor):
-            display_id, x, y = desktop["cursor"]
-            source = next((frame for frame in frames if frame.display_id == display_id), None)
-            self.cursor = Cursor(display_id, source.pixels.size, (x, y)) if source else None
-        if self.cursor and (location := self.cursor.locate(views)):
-            index, _, x, y = location
-            context += f"cursor {index} {x} {y}\n"
+        # Only queued gestures need the destination of an earlier command.
+        if not pending:
+            self.queued_cursor = None
         if self.last_input is not None:
             context += f"Last input sent {monotonic() - self.last_input:.1f} seconds ago.\n"
         rules = PENDING_RULES if pending else OUTPUT_RULES
@@ -256,7 +256,7 @@ class Agent:
             stream = self.session.stream(SYSTEM, prompt, images, identities)
             async with aclosing(lines(stream)) as commands:
                 try:
-                    result, count = await self._dispatch(commands, views, start, metric)
+                    result, count = await self._dispatch(commands, views, measured, start, metric)
                 except WindowFull:
                     self.crop, self.recalled = inspection, recalled
                     raise
@@ -286,7 +286,7 @@ class Agent:
                     return None
                 # Recheck the full desktop even if the last action used a crop.
                 current = await asyncio.to_thread(action_views, latest)
-                context, extra, images, _ = observation(current, desktop)
+                context, extra, images, _, _ = observation(current, desktop)
                 if earlier := self.keyframes.evidence(latest):
                     index, image = earlier
                     images += (image,)
@@ -309,16 +309,14 @@ class Agent:
             return "Dry run finished without posting any input"
         return result
 
-    async def _dispatch(self, commands, views, start, metric):
+    async def _dispatch(self, commands, views, measured, start, metric):
         frames = {v.frame.display_id: v.frame for v in views}
         done = None
         count = 0
-        line_number = 0
-        observation = None
 
         def reject(reason, feedback):
             # The rejected line and exception can contain private text.
-            metric.setdefault("rejections", []).append({"line": line_number, "reason": reason})
+            metric.setdefault("rejections", []).append({"line": count, "reason": reason})
             self._feedback(feedback)
 
         async for line in commands:
@@ -327,33 +325,19 @@ class Agent:
                 return None, count
             if self.screen.stopped.is_set():
                 raise RuntimeError(self.screen.reason)
-            line_number += 1
             count += 1
             if count > MAX_ACTIONS:
                 reject("batch_limit", "Command limit reached. Observe again.")
                 break
             try:
-                cmd = parse(line, views, self.cursor)
+                cmd = parse(line, views, self.queued_cursor or measured)
                 frame = views[0].frame if cmd.display_id is None else frames[cmd.display_id]
                 verb, args = cmd.verb, cmd.args
-                if verb == "seen":
-                    if count != 1 or observation is not None:
-                        reject("seen_order", "Use seen only once at the start of the batch")
-                        break
-                    observation = args[0]
-                    if observation != self.last_seen:
-                        self.last_seen = observation
-                        self.memory.record("seen", observation)
-                    count = 0
-                    continue
             except UnavailableTarget as exc:
                 reject("target", f"Command {count} · {exc}")
                 continue
             except ValueError as exc:
-                if line.startswith("seen:"):
-                    reject("seen_colon", "Use seen FACT without a colon.")
-                else:
-                    reject("syntax", ascii(str(exc)[:180]))
+                reject("syntax", ascii(str(exc)[:180]))
                 break
             try:
                 if verb in QUEUED:
@@ -389,7 +373,7 @@ class Agent:
                     if verb != "wait":
                         self.last_input = monotonic()
                     if cmd.point:
-                        self.cursor = Cursor(frame.display_id, frame.pixels.size, cmd.destination or cmd.point)
+                        self.queued_cursor = Cursor(frame.display_id, frame.pixels.size, cmd.destination or cmd.point)
                     self.memory.record("dry-run" if self.screen.dry_run else "sent", cmd.line)
                 elif verb == "done":
                     done = args[0]
@@ -423,11 +407,12 @@ class Agent:
                 break
 
         # Drain the response for usage and transport errors without dispatching more actions.
+        trailing = False
         async for _ in commands:
-            count += 1
-        if done and count != 1:
+            trailing = True
+        if done and (count != 1 or trailing):
             reject("done_mixed", "Use done alone on its own turn")
             done = None
-        if line_number and len(metric.get("rejections", ())) == line_number:
+        if count and len(metric.get("rejections", ())) == count:
             metric["status"] = "rejected"
         return done, count

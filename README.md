@@ -104,7 +104,7 @@ The planner sends each complete input command as it arrives. The native client e
 
 Screen content can change while a batch is in progress. A failed click can leave the next keystroke aimed at the previous control. End a batch when later actions depend on verifying an earlier result. The next observation lists failed actions and error codes in `input_failed`. Malformed DSL ends the batch.
 
-The client acknowledges completed commands. When 12 commands are outstanding the producer waits for capacity. The native FIFO continues executing while the model observes and streams. The cursor follows the real pointer when idle and reflects the requested destination during queued gestures.
+The client acknowledges completed commands. When 12 commands are outstanding the producer waits for capacity. The native FIFO continues executing while the model observes and streams. Each observation reports the pointer position measured by macOS, even while commands are pending. If the position is unavailable, the observation omits it. Relative gestures use the preceding queued destination internally until the queue drains.
 
 Absolute pointer and inspection commands start with the number of a current image. Historical images are read-only. For example, `click 1 220 90` targets the desktop at (220, 90), and `click 2 220 90` uses the second image’s own pixel grid. The same rule applies to `double`, `move` and `inspect`. Each image has its origin at the top left. A missing image or an out-of-bounds point is rejected.
 
@@ -166,7 +166,9 @@ See the [historical Safari benchmark](docs/phase2b.md) for earlier measurements 
 
 By default the agent acts on the first observation. Pass `--plan` to request a short advisory plan from the same model before the first observation. Only the action stream can send desktop input.
 
-The model can optionally start a visual turn with a short `seen` statement to carry facts across screen changes. The agent skips identical successive reports. SQLite records commands as `sent` on dispatch. A sent command does not prove that the app acted on it. The live model already has its own output, so incremental updates skip echoes of commands, observations and notes. They still include retrieval results and feedback. Rebuilt context windows and completion reviews keep the same action syntax, including `seen FACT`. They group repeated command sequences and keep one copy of repeated errors. Explicit history retains the original events. Only explicit `history` pages need event IDs for pagination.
+To observe again without acting, the model ends its response immediately (EOS). This adds no entry to task memory. The model can explicitly save a fact with `note FACT`. SQLite records commands as `sent` on dispatch. A sent command does not prove that the app acted on it.
+
+The live model already has its own output, so incremental updates skip echoes of commands and notes. They still include retrieval results and feedback. Rebuilt context windows and completion reviews preserve the action syntax, group repeated command sequences and keep one copy of repeated errors. Explicit `history` pages include event IDs for pagination.
 
 The agent keeps up to four past images in memory. When the scene changes substantially, it saves the prior view of the display with the largest change. `recall 5` adds the saved view from turn 5 for comparison. Historical images are read-only and stay out of SQLite.
 
@@ -197,4 +199,4 @@ Each turn in `.state/metrics.jsonl` records its status, text source, recognized 
 
 The [live benchmark](docs/benchmarks.md) has 28 independently graded tasks on a dashboard, canvas, scheduling app and native documents. It requires explicit execution and sends real screen images to your configured model.
 
-`.state/tasks.sqlite` stores unencrypted task text, including typed strings, model observations, previous requests and virtual files. `.state/metrics.jsonl` records the frame wait (`frame_wait_ms`), estimated image age at request time (`frame_age_ms`), time to the first parsed physical command (`first_action_ms`), image dimensions, window index and provider token counts when available. Disk history can grow over time. Screenshots stay in memory locally. The state directory, dependencies and machine-specific settings are ignored by Git.
+`.state/tasks.sqlite` stores unencrypted task text, including typed strings, notes, previous requests and virtual files. `.state/metrics.jsonl` records the frame wait (`frame_wait_ms`), estimated image age at request time (`frame_age_ms`), time to the first parsed physical command (`first_action_ms`), image dimensions, window index and provider token counts when available. Disk history can grow over time. Screenshots stay in memory locally. The state directory, dependencies and machine-specific settings are ignored by Git.

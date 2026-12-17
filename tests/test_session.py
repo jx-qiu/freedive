@@ -168,7 +168,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("interrupted: Desktop locked", prompt)
         self.assertNotIn("Turn ", prompt)
         self.assertNotIn("click 1 20 30", prompt)  # Already in the preceding completed turn.
-        self.assertIn("cursor 1 20 30", prompt)
+        self.assertNotIn("cursor ", prompt)
         self.assertNotIn("unfinished", prompt)
         tokens.put_nowait("done Verified")
         tokens.put_nowait(None)
