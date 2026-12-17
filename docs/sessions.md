@@ -47,7 +47,9 @@ The native client captures each active display continuously during the instructi
 - A standalone `done RESULT` finishes the instruction on the action stream. The session stays open for follow-ups until you quit. On a single-slot server, requesting an optional plan for a new instruction releases the previous action window and the client rebuilds it from memory.
 - If the socket expired or the interrupted generation cannot finish cleanly, the next resume or instruction opens a fresh window using saved text memory and current images. Connection failures during ordinary execution still stop that instruction without replaying actions.
 
-The gateway uses greedy decoding with reasoning disabled. The client checks each action before sending it. A single period (`.`) as the entire response requests another observation. An immediate EOS also completes a turn with zero actions. Both leave the input queue untouched. The client appends the latest observation to the same session without waiting for a redraw. All streams use the gateway's 4,096-token output limit.
+The gateway uses the [DeepSeek-V4.1-Flash-1214 sampling recommendations](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214#minimal-inference) of `temperature=1.0` and `top_p=1.0` for actions, plans and summaries. Reasoning stays disabled. All streams use a 4,096-token output limit. Sampling is configured in the server middleware, so restart the gateway after updating it.
+
+The client checks each action before sending it. A single period (`.`) as the entire response requests another observation. An immediate EOS also completes a turn with zero actions. Both leave the input queue untouched. The client appends the latest observation to the same session without waiting for a redraw.
 
 In `.state/metrics.jsonl`, look for `backend=session`, `context_before`, `context_tokens`, `context_limit`, `images_sent`, `jpeg_bytes_sent` and `render_ms`. Session input usage counts the incremental update. A reset to zero in `context_before` marks a new window.
 

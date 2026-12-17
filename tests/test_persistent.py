@@ -7,7 +7,7 @@ from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from websockets.asyncio.server import serve
 
@@ -563,6 +563,19 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
 
 
 class BoundaryTests(unittest.IsolatedAsyncioTestCase):
+    def test_gateway_uses_deepseek_sampling_for_streamed_actions(self):
+        state = Mock()
+        with patch.dict("sys.modules", {
+            "vllm.engine.protocol": Mock(),
+            "vllm.entrypoints.openai.responses.protocol": Mock(),
+            "vllm.sampling_params": Mock(SamplingParams=SimpleNamespace),
+        }):
+            Engine(state).generate()
+        params = state.engine_client.generate.call_args.args[1]
+        self.assertEqual(params.temperature, 1.0)
+        self.assertEqual(params.top_p, 1.0)
+        self.assertEqual(params.max_tokens, 4096)
+
     async def test_gateway_idle_timeout_releases_the_request(self):
         engine = FakeEngine(["press a"])
         incoming = asyncio.Queue()

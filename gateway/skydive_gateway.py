@@ -44,7 +44,8 @@ class Engine:
         self.tokenizer = self.client.get_tokenizer()
         self.request = ResponsesRequest
         self.chunk = StreamingInput
-        self.params = SamplingParams(temperature=0, max_tokens=4096, output_kind=RequestOutputKind.DELTA)
+        self.params = SamplingParams(temperature=1.0, top_p=1.0, max_tokens=4096,
+                                     output_kind=RequestOutputKind.DELTA)
         self.pending = asyncio.Queue(maxsize=1)
 
     async def render(self, message, first):
