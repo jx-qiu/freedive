@@ -25,8 +25,6 @@ async def _launch(binary, *args, **kwargs):
         raise RuntimeError(f"Build {binary.name} first (see Makefile)")
     # Never pass the model credential to the capture process.
     env = {k: os.environ[k] for k in ("HOME", "TMPDIR", "PATH", "LANG", "USER") if k in os.environ}
-    if binary == CLIENT and os.getenv("SKYDIVE_FOREGROUND") == "1":
-        env["SKYDIVE_FOREGROUND"] = "1"
     return await asyncio.create_subprocess_exec(binary, *args, env=env, **kwargs)
 
 

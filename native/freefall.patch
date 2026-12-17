@@ -36,7 +36,7 @@ index ee8b0be..45d2fd3 100644
 +        cfg.showsCursor = false
          cfg.queueDepth = 3
 diff --git a/app/Sources/FreefallClient/ClientSession.swift b/app/Sources/FreefallClient/ClientSession.swift
-index c7ebd87..96cd122 100644
+index c7ebd87..410f432 100644
 --- a/app/Sources/FreefallClient/ClientSession.swift
 +++ b/app/Sources/FreefallClient/ClientSession.swift
 @@ -25,3 +25,2 @@ public struct SessionConfig {
@@ -202,7 +202,7 @@ index c7ebd87..96cd122 100644
          send(EventType.mediaFrameMeta, f.meta)
 -        history.record(seq: f.seq, ts: f.ts, changedRect: f.changedRect)
          frames[f.seq] = f.mapping
-@@ -602,59 +671,45 @@ public final class ClientSession {
+@@ -602,59 +671,46 @@ public final class ClientSession {
 
 -    /// The frontmost app name the brain may see (it goes into the planner's
 -    /// context): in Private mode only the target's own name, never another
@@ -286,25 +286,26 @@ index c7ebd87..96cd122 100644
 +                sendObservation(empty)
 +                return
 +            }
-+            let pid = executor.targetPID(at: nil)
++            let keyboard = executor.keyboardTarget
++            let pid = executor.targetApp == nil ? keyboard?.pid : executor.targetPID(at: nil)
 +            let request = try? env.payload(ObservationRequest.self)
 +            let ticket = generation
 +            Task { @MainActor in
 +                guard self.generation == ticket else { return }
-+                let focus = pid.flatMap { AXNode.application(pid: $0).node(kAXFocusedWindowAttribute) }
++                let focus = keyboard?.window == nil ? pid.flatMap { AXNode.application(pid: $0).node(kAXFocusedWindowAttribute) } : nil
 +                let (state, target) = await DesktopObservation.read(display: display, keyboardPID: pid,
-+                    focus: focus?.frame, clock: self.clock, capture: self.windowCapture, request: request)
++                    focus: focus?.frame, pinned: keyboard?.window, clock: self.clock, capture: self.windowCapture, request: request)
 +                guard self.generation == ticket, self.desktopAccess?.check() != false else { return }
 +                self.observed = InputBinding(pid: pid, focus: focus, window: target)
 +                self.sendObservation(state)
 +            }
          case EventType.sessionCreated:
-@@ -678,3 +733,3 @@ public final class ClientSession {
+@@ -678,3 +734,3 @@ public final class ClientSession {
          case EventType.commands:
 -            guard !takeoverPending else { return }  // old commands may still be in flight
 +            guard !stopped, !takeoverPending, desktopAccess?.check() != false else { return }
              if let c = try? env.payload(CommandsEvent.self) {
-@@ -687,3 +742,15 @@ public final class ClientSession {
+@@ -687,3 +743,15 @@ public final class ClientSession {
                  }
 -                queue += fresh.map { var w = $0; if w.frame_seq == nil { w.frame_seq = c.frame_seq }; return w }
 +                // Never accumulate an unbounded backlog of stale gestures.
@@ -321,21 +322,21 @@ index c7ebd87..96cd122 100644
 +                    queue.append(cmd)
 +                }
                  pump()
-@@ -959,3 +1026,3 @@ public final class ClientSession {
+@@ -959,3 +1027,3 @@ public final class ClientSession {
 
 -    /// Run queued commands one at a time; acknowledge each.
 +    /// Execute in order while the main thread keeps serving observations.
      func pump() {
-@@ -963,2 +1030,3 @@ public final class ClientSession {
+@@ -963,2 +1031,3 @@ public final class ClientSession {
          let cmd = queue.removeFirst()
 +        let binding = bindings.removeValue(forKey: cmd.cmd_id)
          inFlight = cmd
-@@ -966,3 +1034,3 @@ public final class ClientSession {
+@@ -966,3 +1035,3 @@ public final class ClientSession {
          // An Insert's `type` line, checked before any backend is picked.
 -        if insertPending, case .type? = CommandParser.parse(cmd.line)?.command {
 +        if insertPending, case .type? = CommandParser.parseInput(cmd.line)?.command {
              insertPending = false
-@@ -979,6 +1047,8 @@ public final class ClientSession {
+@@ -979,6 +1048,8 @@ public final class ClientSession {
          let ticket = generation
 -        let mapping = cmd.frame_seq.flatMap { frames[$0] } ?? latest
 -        let parsed = CommandParser.parse(cmd.line, width: mapping?.shotW, height: mapping?.shotH)
@@ -347,39 +348,39 @@ index c7ebd87..96cd122 100644
 -            var reason = "unparsed"
 +            var reason = isWindow ? "invalid_window_target" : "unparsed"
              if case .rejected(let r)? = parsed?.result { reason = r }
-@@ -988,2 +1058,6 @@ public final class ClientSession {
+@@ -988,2 +1059,6 @@ public final class ClientSession {
          if command.element != nil {
 +            guard command.isShow else {
 +                finish(cmd, ExecOutcome(ok: false, error: "bad_command: element input is unavailable", via: "none"))
 +                return
 +            }
              runElement(cmd, command, backend: backend, ticket: ticket)
-@@ -992,4 +1066,2 @@ public final class ClientSession {
+@@ -992,4 +1067,2 @@ public final class ClientSession {
          if case .copyRegion = command {
 -            // No screen point to act on, so no stale check: the picture is the
 -            // frame region the model chose, cut by the brain.
              finish(cmd, backend.copyPicture(cmd.image.flatMap { Data(base64Encoded: $0.png) }))
-@@ -997,6 +1069,2 @@ public final class ClientSession {
+@@ -997,6 +1070,2 @@ public final class ClientSession {
          }
 -        if let pt = command.point, history.isStale(seq: cmd.frame_seq, now: clock.now(), point: pt) {
 -            finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
 -            return
 -        }
          // Never block the serial input queue (and therefore Stop) on a wait.
-@@ -1026,2 +1094,4 @@ public final class ClientSession {
+@@ -1026,2 +1095,4 @@ public final class ClientSession {
          }
 +        let cancel = DispatchSemaphore(value: 0)
 +        cancelInput = cancel
          work.async { [weak self] in
-@@ -1029,3 +1099,6 @@ public final class ClientSession {
+@@ -1029,3 +1100,6 @@ public final class ClientSession {
              guard let self, self.generation == ticket else { return }
 -            let out = backend.execute(command, mapping: mapping)
-+            if let binding, binding.pid == backend.targetPID(at: nil) {
++            if let binding, backend.keyboardTarget?.window == nil, binding.pid == backend.targetPID(at: nil) {
 +                backend.observedWindow = binding.focus
 +            }
 +            let out = backend.execute(command, mapping: mapping, window: window, cancel: cancel)
              DispatchQueue.main.async {
-@@ -1037,6 +1110,3 @@ public final class ClientSession {
+@@ -1037,6 +1111,3 @@ public final class ClientSession {
 
 -    /// What the brain gets for one command: `error` and `observed` only,
 -    /// never `localNote`.
@@ -387,13 +388,13 @@ index c7ebd87..96cd122 100644
 -    /// re-read and act on the executor's queue (never on the main thread).
 +    /// Resolve a read-only overlay mark.
      func runElement(_ cmd: WireCommand, _ command: Command, backend: Executor, ticket: UUID) {
-@@ -1054,4 +1124,3 @@ public final class ClientSession {
+@@ -1054,4 +1125,3 @@ public final class ClientSession {
              guard let self, self.generation == ticket else { return }
 -            let out = backend.executeElement(command, node: entry.ref, expected: entry.snapshot, mapping: mapping,
 -                                             axOnly: cmd.ax_only == true)
 +            let out = backend.executeElement(command, node: entry.ref, expected: entry.snapshot, mapping: mapping)
              DispatchQueue.main.async {
-@@ -1069,8 +1138,4 @@ public final class ClientSession {
+@@ -1069,8 +1139,4 @@ public final class ClientSession {
      func commandResult(_ cmd: WireCommand, _ out: ExecOutcome) -> CommandResult {
 -        var obs = out.observedJSON
 -        if case .object(var o) = obs, !out.planned.isEmpty, config.mode == .dryRun {
@@ -404,7 +405,7 @@ index c7ebd87..96cd122 100644
 +        // Keep accessibility readback local to the executor.
 +        CommandResult(cmdID: cmd.cmd_id, ok: out.ok, at: out.postedAt ?? clock.now(), error: out.error)
      }
-@@ -1080,5 +1145,7 @@ public final class ClientSession {
+@@ -1080,5 +1146,7 @@ public final class ClientSession {
          inFlight = nil
 +        cancelInput = nil
          busy = !queue.isEmpty
@@ -414,11 +415,11 @@ index c7ebd87..96cd122 100644
 +            send(EventType.commandResults, CommandResults(results: [commandResult(cmd, out)]))
 +        }
          // The local note may name another app: log and show it, never send it.
-@@ -1121,2 +1188,3 @@ public final class ClientSession {
+@@ -1121,2 +1189,3 @@ public final class ClientSession {
          queue.removeAll()
 +        bindings.removeAll()
          insertPending = false
-@@ -1129,2 +1197,5 @@ public final class ClientSession {
+@@ -1129,2 +1198,5 @@ public final class ClientSession {
          generation = UUID()
 +        // Wake a timed hold or drag before waiting for the input queue.
 +        cancelInput?.signal()
@@ -502,7 +503,7 @@ index 5cfa609..e2dffd3 100644
 +            route(ev, to: target, at: point)
              tag(ev, flags: e.flags)
 diff --git a/app/Sources/FreefallClient/Executor.swift b/app/Sources/FreefallClient/Executor.swift
-index 97aafea..4b32fd6 100644
+index 97aafea..89fb7e8 100644
 --- a/app/Sources/FreefallClient/Executor.swift
 +++ b/app/Sources/FreefallClient/Executor.swift
 @@ -9,6 +9,5 @@ public struct ExecOutcome: Sendable {
@@ -536,7 +537,7 @@ index 97aafea..4b32fd6 100644
 +        set { stateLock.withLock { heldState = newValue } }
 +    }
      /// Where the last posted pointer event went, and where the held mouse
-@@ -67,14 +71,37 @@ public final class Executor {
+@@ -67,14 +71,51 @@ public final class Executor {
      public private(set) var pressedAt: CGPoint?
 +    private var pressedTarget: PostTarget?
      /// Our own pid, never targeted.
@@ -546,23 +547,37 @@ index 97aafea..4b32fd6 100644
      public private(set) var lastPID: pid_t?
 -    /// Background mode tries AX before events. Off = always CGEventPostToPid.
 -    public var preferAX = true
-+    private var keyboardTarget: pid_t?
-+    private var keyboardPID: pid_t? {
-+        get { stateLock.withLock { keyboardTarget } }
-+        set { stateLock.withLock { keyboardTarget = newValue } }
++    // Publish the process and selected window together to the capture thread.
++    struct KeyboardTarget {
++        let pid: pid_t
++        let window: CGWindowID?
++        let process: ProcessIdentity?
 +    }
-+    private var pausedTarget: ProcessIdentity?
++    private var keyboard: KeyboardTarget?
++    private(set) var keyboardTarget: KeyboardTarget? {
++        get {
++            guard let target = stateLock.withLock({ keyboard }) else { return nil }
++            if let process = target.process, identity(target.pid) != process { return nil }
++            return target
++        }
++        set { stateLock.withLock { keyboard = newValue } }
++    }
++    private var pausedTarget: KeyboardTarget?
 +    var observedWindow: AXNode?
 +
++    private func identity(_ pid: pid_t) -> ProcessIdentity? {
++        (backgroundFocus?.identity ?? ProcessIdentity.of)(pid)
++    }
++
 +    func pauseTarget() {
-+        if let pid = keyboardPID { pausedTarget = ProcessIdentity.of(pid) }
-+        keyboardPID = nil
++        if let target = keyboardTarget { pausedTarget = target }
++        keyboardTarget = nil
 +        observedWindow = nil
 +    }
 +
 +    func resumeTarget() {
-+        if let target = pausedTarget, ProcessIdentity.of(target.pid) == target {
-+            keyboardPID = target.pid
++        if let target = pausedTarget, let process = target.process, identity(target.pid) == process {
++            keyboardTarget = target
 +        }
 +        pausedTarget = nil
 +    }
@@ -581,14 +596,12 @@ index 97aafea..4b32fd6 100644
 -    /// Only the next command can use a verified background Cmd+A.
 -    private(set) var selectedAll: SelectedAll?
      /// Drive mode with a target app refuses clicks that would land on another
-@@ -138,12 +165,7 @@ public final class Executor {
+@@ -138,12 +179,2 @@ public final class Executor {
 
 -    /// The frontmost app's pid: where drive-mode key events land.
-+    /// Used only for explicit foreground operation.
-     public var frontmostPID: () -> pid_t? = { Apps.frontmost?.processIdentifier }
-+    var allowActivation = ProcessInfo.processInfo.environment["SKYDIVE_FOREGROUND"] == "1"
-     /// How long drive mode waits for the target to come forward after a click.
-     public var frontmostWait: Double = 0.5
+-    public var frontmostPID: () -> pid_t? = { Apps.frontmost?.processIdentifier }
+-    /// How long drive mode waits for the target to come forward after a click.
+-    public var frontmostWait: Double = 0.5
 -    /// How long `axType` polls `AXValue` after an AX write returns success, so
 -    /// asynchronous AX trees (Chromium/Electron `contenteditable`) settle before
 -    /// falling back to key events (which would otherwise insert a duplicate copy).
@@ -596,25 +609,25 @@ index 97aafea..4b32fd6 100644
 -    var axTypeSleep: (useconds_t) -> Void = { usleep($0) }
 -
      public init(mode: InputMode, targetApp: String? = nil, poster: EventPoster? = nil, clock: SessionClock = SessionClock()) {
-@@ -154,2 +176,3 @@ public final class Executor {
+@@ -154,2 +185,3 @@ public final class Executor {
          self.clock = clock
 +        if mode == .background, self.poster is CGEventPoster { backgroundFocus = BackgroundFocus() }
      }
-@@ -159,3 +182,3 @@ public final class Executor {
+@@ -159,3 +191,3 @@ public final class Executor {
          case .dryRun, .guide: return "none"
 -        case .background: return "ax+pid"
 +        case .background: return "pid-events"
          case .drive: return "cgevent"
-@@ -173,6 +196,4 @@ public final class Executor {
+@@ -173,6 +205,4 @@ public final class Executor {
          }
 -        if let p = point, let pid = Apps.pidAt(p, excluding: [ownPID]) { return pid }
 -        if let last = lastPID { return last }
 -        if let f = Apps.frontmost?.processIdentifier, f != ownPID { return f }
 -        return nil
 +        if let p = point { return windowPID(p) }
-+        return keyboardPID
++        return keyboardTarget?.pid
      }
-@@ -182,4 +203,16 @@ public final class Executor {
+@@ -182,4 +212,17 @@ public final class Executor {
      public func execute(_ cmd: Command, mapping: Mapping?) -> ExecOutcome {
 -        let selection = selectedAll
 -        selectedAll = nil
@@ -623,17 +636,18 @@ index 97aafea..4b32fd6 100644
 +
 +    func execute(_ cmd: Command, mapping: Mapping?, window: WindowTarget?, cancel: DispatchSemaphore? = nil) -> ExecOutcome {
 +        if let window {
-+            let focus = AXNode.application(pid: window.pid).node(kAXFocusedWindowAttribute)
++            let keyboard = keyboardTarget
++            let focus = keyboard?.window == nil ? AXNode.application(pid: window.pid).node(kAXFocusedWindowAttribute) : nil
 +            let same = observedWindow.map { previous in
 +                focus.map { CFEqual($0.element, previous.element) } ?? false
 +            } ?? (focus == nil)
-+            guard mode == .background, keyboardPID == window.pid, mapping == window.mapping,
-+                  same, window.matches(currentWindows() ?? [], focus: focus?.frame) else {
++            guard mode == .background, keyboard?.pid == window.pid, mapping == window.mapping,
++                  same, window.matches(currentWindows() ?? [], focus: focus?.frame, pinned: keyboard?.window) else {
 +                return ExecOutcome(ok: false, error: "stale_keyboard_window", via: "none")
 +            }
 +        }
          // Guide never acts: refused before planning, so nothing is posted or held.
-@@ -188,8 +221,34 @@ public final class Executor {
+@@ -188,8 +231,34 @@ public final class Executor {
          }
 -        if cmd.element != nil {  // only executeElement acts on table ids
 -            return ExecOutcome(ok: false, error: "bad_command: element commands need an element table", via: "none")
@@ -642,7 +656,7 @@ index 97aafea..4b32fd6 100644
 +        }
 +        if case .open(let name) = cmd {
 +            releaseAll()
-+            keyboardPID = nil
++            keyboardTarget = nil
 +            observedWindow = nil
 +            return open(name)
          }
@@ -671,13 +685,13 @@ index 97aafea..4b32fd6 100644
 +            return ExecOutcome(ok: false, error: "unsupported_shortcut", via: "none")
 +        }
          var planHeld = held
-@@ -197,3 +256,4 @@ public final class Executor {
+@@ -197,3 +266,4 @@ public final class Executor {
          do {
 -            planned = try EventPlanner.plan(cmd, mapping: mapping, held: &planHeld)
 +            planned = try EventPlanner.plan(cmd, mapping: mapping, held: &planHeld,
 +                                            typingLayout: KeyboardLayout.shared.typingLayout)
          } catch {
-@@ -201,2 +261,10 @@ public final class Executor {
+@@ -201,2 +271,10 @@ public final class Executor {
          }
 +        // Literal text must neither trigger a shortcut nor lift a held key.
 +        // Unicode fallback events use virtual key 0.
@@ -688,25 +702,17 @@ index 97aafea..4b32fd6 100644
 +            }
 +        }
          let cursor: CGPoint? = cmd.point.flatMap { p in
-@@ -234,3 +302,3 @@ public final class Executor {
+@@ -234,3 +312,3 @@ public final class Executor {
              do {
 -                try postAll(planned, to: .system)
 +                try postAll(planned, to: .system, cancel: cancel)
              } catch {
-@@ -240,3 +308,11 @@ public final class Executor {
+@@ -240,3 +318,3 @@ public final class Executor {
          case .background:
 -            return background(cmd, planned: planned, planHeld: planHeld, cursor: cursor, selection: selection)
-+            let focuses: Bool
-+            switch cmd {
-+            case .click, .double, .drag, .holdAt: focuses = true
-+            default: focuses = false
-+            }
-+            if focuses && window == nil { observedWindow = nil }
-+            let result = background(cmd, planned: planned, cursor: cursor, window: window, cancel: cancel)
-+            if focuses { keyboardPID = result.ok ? lastPID : nil }
-+            return result
++            return background(cmd, planned: planned, cursor: cursor, window: window, cancel: cancel)
          }
-@@ -244,5 +320,10 @@ public final class Executor {
+@@ -244,5 +322,10 @@ public final class Executor {
 
 -    func postAll(_ evs: [OSEvent], to target: PostTarget) throws {
 +    func postAll(_ evs: [OSEvent], to target: PostTarget, cancel: DispatchSemaphore? = nil) throws {
@@ -718,25 +724,27 @@ index 97aafea..4b32fd6 100644
 +                    if e.kind == .sleep { continue }
 +                }
                  try poster.post(e, to: target)
-@@ -257,2 +338,3 @@ public final class Executor {
+@@ -257,2 +340,3 @@ public final class Executor {
                      held.button = e.button
 +                    pressedTarget = target
                      pressedAt = at ?? lastPoint  // `hold mouse` goes down where the last move left the pointer
-@@ -260,2 +342,3 @@ public final class Executor {
+@@ -260,2 +344,3 @@ public final class Executor {
                      held.button = nil
 +                    pressedTarget = nil
                      pressedAt = nil
-@@ -271,4 +354,7 @@ public final class Executor {
+@@ -271,4 +356,9 @@ public final class Executor {
 
 -    func background(_ cmd: Command, planned: [OSEvent], planHeld: HeldState, cursor: CGPoint?, selection: SelectedAll?) -> ExecOutcome {
 -        func fail(_ why: String) -> ExecOutcome { ExecOutcome(ok: false, error: why, via: "none", planned: planned, cursor: cursor) }
 +    func background(_ cmd: Command, planned: [OSEvent], cursor: CGPoint?,
 +                    window: WindowTarget?, cancel: DispatchSemaphore?) -> ExecOutcome {
++        let focuses = planned.contains { $0.kind == .mouseDown }
 +        func fail(_ why: String) -> ExecOutcome {
-+            ExecOutcome(ok: false, error: why, via: "none", planned: planned, cursor: cursor)
++            if focuses { keyboardTarget = nil }
++            return ExecOutcome(ok: false, error: why, via: "none", planned: planned, cursor: cursor)
 +        }
 
-@@ -288,3 +374,21 @@ public final class Executor {
+@@ -288,3 +378,23 @@ public final class Executor {
 
 -        guard let pid = targetPID(at: cursor) else { return fail("no_target_app") }
 +        // Release to the original recipient even if focus or visibility changed.
@@ -752,39 +760,28 @@ index 97aafea..4b32fd6 100644
 +            return ExecOutcome(ok: true, via: "pid-events", postedAt: clock.now(), planned: planned)
 +        default: break
 +        }
-+        guard let pid = window?.pid ?? targetPID(at: cursor) else { return fail("no_target_app") }
++        if focuses { observedWindow = nil }
++        let keyboard = cursor == nil ? keyboardTarget : nil
++        guard let pid = window?.pid ?? keyboard?.pid ?? targetPID(at: cursor) else { return fail("no_target_app") }
 +        if controller?.pid == pid { return fail("instruction_window") }
 +        if cursor == nil, let observedWindow {
 +            guard let current = AXNode.application(pid: pid).node(kAXFocusedWindowAttribute),
 +                  CFEqual(current.element, observedWindow.element) else { return fail("stale_keyboard_window") }
 +        }
          if !held.isEmpty && lastPID != pid {
-@@ -294,252 +398,58 @@ public final class Executor {
+@@ -294,252 +404,52 @@ public final class Executor {
          lastPID = pid
 -        if let selection, case .type(let text) = cmd {
 -            return replaceSelection(selection, text: text, pid: pid, requested: nil, planned: planned)
-+        let target: PostTarget
-+        if let window {
-+            target = .window(pid, window.id, origin: window.bounds.origin)
-+        } else if let cursor, backgroundFocus != nil {
-+            guard let resolved = CGEventPoster.window(pid: pid, at: cursor, in: currentWindows()) else {
-+                return fail("stale_target")
-+            }
-+            target = resolved
-+        } else {
-+            target = .process(pid)
-         }
+-        }
 -        let app = AXNode.application(pid: pid)
-
+-
 -        // AX first.
 -        switch preferAX ? cmd : .wait(ms: 0) {
 -        case .click(_, _, let button, let count) where button == .left && count == 1:
 -            if let p = cursor, let hit = app.elementOrDeepest(at: p) {
 -                if let out = axClick(hit, planned: planned, cursor: p) { return out }
-+        do {
-+            if let pressedTarget, planned.contains(where: { $0.kind == .mouseDrag }), pressedTarget != target {
-+                return fail("drag_target_changed")
-             }
+-            }
 -        case .type(let text):
 -            if let out = axType(text, app: app, planned: planned) { return out }
 -        case .press(let keys) where Self.isSelectAll(keys, held: planHeld):
@@ -795,54 +792,32 @@ index 97aafea..4b32fd6 100644
 -                          let focused = app.focused, focused.pid == pid, CFEqual(focused.element, node.element),
 -                          focused.isText, !focused.isSecure, focused.enabled else { return false }
 -                    return requested.map { CFEqual($0.element, focused.element) } ?? true
-+            let button = planned.contains { $0.kind == .mouseDown }
-+            let key = planned.contains { $0.kind == .keyDown || $0.kind == .unicode }
-+            if let focus = backgroundFocus, button || key {
-+                if cancel?.wait(timeout: .now()) == .success { throw CancellationError() }
-+                if allowActivation, let observedWindow, pid == keyboardPID, frontmostPID() != pid,
-+                   key || window != nil {
-+                    // Explicit unattended benchmark mode only. Never a fallback for background input.
-+                    focus.end()
-+                    guard NSRunningApplication(processIdentifier: pid)?.activate(options: []) == true,
-+                          waitFrontmost(pid) else { return fail("activation_failed") }
-+                    guard let current = AXNode.application(pid: pid).node(kAXFocusedWindowAttribute),
-+                          CFEqual(observedWindow.element, current.element),
-+                          window?.matches(currentWindows() ?? [], focus: current.frame) != false else {
-+                        return fail("stale_keyboard_window")
-+                    }
-+                } else {
-+                    let id: CGWindowID?
-+                    if case .window(_, let number, _) = target {
-+                        id = number
-+                    } else {
-+                        // An app opened without a document can still receive keys.
-+                        let frame = observedWindow?.frame ?? AXNode.application(pid: pid).node(kAXFocusedWindowAttribute)?.frame
-+                        id = DesktopObservation.windowID(currentWindows() ?? [], pid: pid, focus: frame)
-+                    }
-+                    if let id {
-+                        try focus.prepare(SyntheticFocus(pid: pid, window: id), holding: !held.isEmpty, cancel: cancel)
-+                    } else if observedWindow != nil {
-+                        return fail("stale_keyboard_window")
-+                    } else {
-+                        focus.end()
-+                    }
-                 }
+-                }
++        let target: PostTarget
++        if let window {
++            target = .window(pid, window.id, origin: window.bounds.origin)
++        } else if let cursor, backgroundFocus != nil {
++            guard let resolved = CGEventPoster.window(pid: pid, at: cursor, in: currentWindows()) else {
++                return fail("stale_target")
              }
 -        case .press(let keys) where keys.count == 1:
 -            if let out = axPress(keys[0], app: app, planned: planned) { return out }
 -        default:
 -            break
--        }
--
++            target = resolved
++        } else {
++            target = .process(pid)
+         }
+
 -        // Fallback: events to the process; the real pointer stays put.
 -        let t = clock.now()
--        do {
++        let selected: CGWindowID?
++        if case .window(_, let number, _) = target { selected = number } else { selected = nil }
+         do {
 -            try postAll(planned, to: .process(pid))
-+            try postAll(planned, to: target, cancel: cancel)
-         } catch {
-+            releaseAll()
-             return fail("\(error)")
-         }
+-        } catch {
+-            return fail("\(error)")
+-        }
 -        var observed: [String: String] = ["pid": String(pid)]
 -        if let f = app.focused { observed.merge(f.summary.mapValues { $0 }, uniquingKeysWith: { a, _ in a }) }
 -        return ExecOutcome(ok: true, via: planned.isEmpty ? "noop" : "pid-events", postedAt: t, observed: observed, planned: planned, cursor: cursor)
@@ -1020,7 +995,9 @@ index 97aafea..4b32fd6 100644
 -        if field.isSettable(kAXSelectedTextAttribute), field.set(kAXSelectedTextAttribute, text) {
 -            if field.isSecure {
 -                return ExecOutcome(ok: true, via: "ax-insert", postedAt: t, observed: field.summary(), planned: planned)
--            }
++            if let pressedTarget, planned.contains(where: { $0.kind == .mouseDrag }), pressedTarget != target {
++                return fail("drag_target_changed")
+             }
 -            if let after = waitForAXInsert(text, before: before, field: field, requireCountIncrease: false) {
 -                var obs = field.summary()
 -                obs["value"] = after
@@ -1034,13 +1011,40 @@ index 97aafea..4b32fd6 100644
 -        if field.isSettable(kAXValueAttribute), field.set(kAXValueAttribute, nextValue) {
 -            if field.isSecure {
 -                return ExecOutcome(ok: true, via: "ax-value", postedAt: clock.now(), observed: field.summary(), planned: planned)
--            }
++            if let focus = backgroundFocus, planned.contains(where: {
++                $0.kind == .mouseDown || $0.kind == .keyDown || $0.kind == .unicode
++            }) {
++                if cancel?.wait(timeout: .now()) == .success { throw CancellationError() }
++                let id: CGWindowID?
++                if let selected {
++                    id = selected
++                } else if let pinned = keyboard?.window {
++                    id = DesktopObservation.windowID(currentWindows() ?? [], pid: pid, focus: nil, pinned: pinned)
++                } else {
++                    let frame = observedWindow?.frame ?? AXNode.application(pid: pid).node(kAXFocusedWindowAttribute)?.frame
++                    id = DesktopObservation.windowID(currentWindows() ?? [], pid: pid, focus: frame)
++                }
++                if let id {
++                    try focus.prepare(SyntheticFocus(pid: pid, window: id), holding: !held.isEmpty, cancel: cancel)
++                } else if keyboard?.window != nil || observedWindow != nil {
++                    return fail("stale_keyboard_window")
++                } else {
++                    // An app opened without a document can still receive keys.
++                    focus.end()
++                }
+             }
 -            if let after = waitForAXInsert(text, before: before, field: field, requireCountIncrease: true) {
 -                var obs = field.summary()
 -                obs["value"] = after
 -                return ExecOutcome(ok: true, via: "ax-value", postedAt: clock.now(), observed: obs, planned: planned)
--            }
--        }
++            try postAll(planned, to: target, cancel: cancel)
++            if focuses {
++                keyboardTarget = KeyboardTarget(pid: pid, window: selected, process: identity(pid))
+             }
++        } catch {
++            releaseAll()
++            return fail("\(error)")
+         }
 -        return nil
 -    }
 -
@@ -1167,7 +1171,7 @@ index 97aafea..4b32fd6 100644
 +            case .app, .link:
 +                guard pid != controller?.pid else { return fail("instruction_window") }
 +                lastPID = pid
-+                keyboardPID = pid
++                keyboardTarget = KeyboardTarget(pid: pid, window: nil, process: identity(pid))
              case .folder: break
 @@ -676,3 +582,3 @@ public final class Executor {
          var observed = ["open": kind]
@@ -1206,7 +1210,7 @@ index 97aafea..4b32fd6 100644
 +    /// Element references are read-only and only supported for overlay marks.
 +    public func executeElement(_ cmd: Command, node: AXNode, expected: ElementSnapshot, mapping: Mapping?) -> ExecOutcome {
          func fail(_ why: String, _ detail: String? = nil) -> ExecOutcome {
-@@ -749,96 +635,3 @@ public final class Executor {
+@@ -749,105 +635,3 @@ public final class Executor {
          }
 -        if case .focusElement = cmd {} else if !now.enabled { return fail("element_disabled") }
 -        if mode == .dryRun {
@@ -1302,18 +1306,27 @@ index 97aafea..4b32fd6 100644
 -        preferAX = false
 -        defer { preferAX = prevPreferAX }
 -        return execute(.type(text: text), mapping: mapping)  // keys to the focused field
+-    }
+-
+-    func waitFrontmost(_ pid: pid_t) -> Bool {
+-        let deadline = Date().addingTimeInterval(frontmostWait)
+-        while true {
+-            if frontmostPID() == pid { return true }
+-            if Date() >= deadline { return false }
+-            usleep(20_000)
+-        }
 +        return fail("bad_command: element input is unavailable")
      }
-@@ -860,3 +653,3 @@ public final class Executor {
+@@ -860,3 +644,3 @@ public final class Executor {
      public func releaseAll() -> [String] {
 -        selectedAll = nil
 +        defer { backgroundFocus?.end() }
          let names = held.names
-@@ -867,2 +660,3 @@ public final class Executor {
+@@ -867,2 +651,3 @@ public final class Executor {
          pressedAt = nil
 +        defer { pressedTarget = nil }
          switch mode {
-@@ -871,3 +665,8 @@ public final class Executor {
+@@ -871,3 +656,8 @@ public final class Executor {
          case .background:
 -            if let pid = lastPID { for e in evs { try? poster.post(e, to: .process(pid)) } }
 +            if let pid = lastPID {

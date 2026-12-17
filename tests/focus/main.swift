@@ -46,7 +46,6 @@ struct Target {
     // fixtures otherwise do not participate in desktop hit testing.
     func executor() -> FreefallClient.Executor {
         let executor = FreefallClient.Executor(mode: .background)
-        executor.allowActivation = false
         executor.windowPID = { _ in pid }
         executor.currentWindows = {
             CGWindowListCopyWindowInfo(.optionIncludingWindow, id) as? [[String:Any]]
@@ -185,10 +184,44 @@ func verify(_ trace: String) throws {
     print("PASS typing, Cmd+A, replacement, Return, canvas key pairs, wheel, cleanup")
 }
 
-func selfTest() throws {
+private let rounds = 10
+
+func exerciseEditors(_ a: Target, _ b: Target) throws {
+    let watch = try Watch(excluding: a.pid)
+    let executor = a.executor()
+    defer { executor.releaseAll(); watch.report() }
+    // Keep A first even after clicking B, like a background app that never raises B.
+    executor.currentWindows = {
+        [a, b].flatMap { CGWindowListCopyWindowInfo(.optionIncludingWindow, $0.id) as? [[String:Any]] ?? [] }
+    }
+    func send(_ cmd: Command, _ grid: Mapping?) throws {
+        try watch.check()
+        let out = executor.execute(cmd, mapping: grid)
+        guard out.ok else { throw ProbeError(out.error ?? "editor input failed") }
+    }
+    for _ in 0..<rounds {
+        for (target, marker) in [(a, "a"), (b, "b")] {
+            let grid = WindowTarget(pid: target.pid, id: target.id, bounds: target.frame, width: 400, height: 260)
+            try send(.click(x: 180, y: 12, button: .left, count: 1), grid.mapping)
+            try send(.type(text: marker), nil)
+            watch.observe(0.025)
+        }
+    }
+    watch.observe(0.12)
+    guard let focus = executor.backgroundFocus else { throw ProbeError("missing synthetic focus") }
+    let owners = focus.owners
+    focus.owners = { nil }
+    executor.releaseAll()
+    focus.owners = owners
+    executor.releaseAll()
+    watch.observe(0.15)
+    try watch.check()
+}
+
+func selfTest(twoWindows: Bool = false) throws {
     let child = Process()
     child.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
-    child.arguments = ["--fixture"]
+    child.arguments = [twoWindows ? "--editors" : "--fixture"]
     let pipe = Pipe()
     child.standardOutput = pipe
     try child.run()
@@ -209,11 +242,28 @@ func selfTest() throws {
         let line = try readLine()
         print(line)
         let fields = line.split(separator: " ")
-        if fields.first == "target", fields.count == 3, let id = CGWindowID(fields[2]) {
+        func offscreen(_ id: CGWindowID) throws -> Target {
             let target = try Target.lookup(pid: child.processIdentifier, id: id)
             var displays: UInt32 = 0
             guard CGGetDisplaysWithRect(target.frame, 0, nil, &displays) == .success,
                   displays == 0 else { throw ProbeError("fixture on screen") }
+            return target
+        }
+        if fields.first == "editors", fields.count == 3,
+           let a = CGWindowID(fields[1]), let b = CGWindowID(fields[2]), a != b {
+            try exerciseEditors(offscreen(a), offscreen(b))
+            child.terminate()
+            let trace = String(decoding: reader.readDataToEndOfFile(), as: UTF8.self)
+            let expected = "A=\(String(repeating: "a", count: rounds)) B=\(String(repeating: "b", count: rounds))"
+            print(trace.split(separator: "\n").suffix(3).joined(separator: "\n"))
+            guard trace.hasSuffix(expected + " active=true\n" + expected + " active=false\n") else {
+                throw ProbeError("unexpected text destination or cleanup")
+            }
+            print("PASS \(rounds * 2) click/type pairs across two windows and cleanup after missing ownership")
+            return
+        }
+        if fields.first == "target", fields.count == 3, let id = CGWindowID(fields[2]) {
+            let target = try offscreen(id)
             try exercise(target)
             child.terminate()
             let trace = String(decoding: reader.readDataToEndOfFile(), as: UTF8.self)
@@ -225,10 +275,12 @@ func selfTest() throws {
 
 do {
     if CommandLine.arguments.dropFirst() == ["--fixture"] { fixture(); exit(0) }
+    if CommandLine.arguments.dropFirst() == ["--editors"] { fixture(twoWindows: true); exit(0) }
     let app = NSApplication.shared
     guard app.activationPolicy() == .prohibited || app.setActivationPolicy(.prohibited) else { throw ProbeError("driver policy") }
     guard FocusOwners.read() != nil, CGEventPoster.canPost else { throw ProbeError("no posting permission or owner query") }
     if CommandLine.arguments.count == 1 { try selfTest() }
+    else if CommandLine.arguments.dropFirst() == ["--two-windows"] { try selfTest(twoWindows: true) }
     else { try LiveTrial(Array(CommandLine.arguments.dropFirst())).run() }
 } catch {
     print("stopped:", error)

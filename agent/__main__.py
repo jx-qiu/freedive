@@ -89,10 +89,7 @@ async def session(args, model, state, reader=None, log=print):
     task_id = args.task_id or secrets.token_hex(6)
     log(f"Session {task_id!r}")
     if reader:
-        if args.execute and os.getenv("SKYDIVE_FOREGROUND") == "1":
-            log("Use the overlay Stop button before typing. /resume continues, /quit exits.")
-        else:
-            log("Enter instructions at any time. /stop pauses, /resume continues, /quit exits.")
+        log("Enter instructions at any time. /stop pauses, /resume continues, /quit exits.")
     initial = args.task
     memory = None
     incoming = asyncio.create_task(read_line(reader)) if reader else None
@@ -144,8 +141,6 @@ async def main(args):
     state.mkdir(exist_ok=True)
     model = SessionModel(args.base_url, args.model, key, watermark=args.watermark)
     mode = "Background control" if args.execute else "Preview only"
-    if args.execute and os.getenv("SKYDIVE_FOREGROUND") == "1":
-        mode = "Unattended control (can change keyboard focus)"
     print(f"{mode} · full display and targeted window (even if covered) sent to {model.url.hostname}"
           f" · {args.model!r} · persistent vLLM", flush=True)
     if not interactive:

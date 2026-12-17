@@ -22,6 +22,12 @@ The first three trials isolate the effect of activation and window selection. Th
 
 A change in the system foreground or keyboard owner aborts the test. Pointer movement is reported separately. The experiment samples process ownership and watches application activation notifications. It cannot prove that every physical keystroke was delivered.
 
+## Reproduce the two-window AppKit experiment
+
+After building the probe, run `.build/focus-probe --two-windows`. The child creates two off-screen text editors in the same process. The probe lists A first throughout and alternates ten times between clicking A and typing `a`, then clicking B and typing `b`. Each click is immediately followed by typing. The child reports the text stored in each editor.
+
+The probe also makes the first ownership check during cleanup return no result. A second cleanup with normal ownership checks must deactivate the child. The probe checks both editors’ final contents and the child's activation state.
+
 ## Opt-in live trial
 
 This mode requires Screen Recording access as well. Use a safe, stationary control in a separate background app. Supply an externally inspected, shadow-free PNG of that exact window, taken with `screencapture -x -o -l WINDOW REFERENCE_PNG`. Coordinates are points from its top left.

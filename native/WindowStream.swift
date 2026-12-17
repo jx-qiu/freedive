@@ -143,7 +143,7 @@ final class WindowCapture {
     func read(pid: pid_t, id: CGWindowID, windows: [[String: Any]], clock: SessionClock,
               request: ObservationRequest?) async -> (WindowSample, WindowTarget)? {
         if active?.target.pid != pid || active?.target.id != id ||
-            active?.target.matches(windows, focus: active?.target.bounds) != true {
+            active?.target.matches(windows, focus: nil, pinned: id) != true {
             stop()
             let ticket = generation
             guard let content = try? await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true),

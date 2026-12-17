@@ -12,7 +12,7 @@ Both of you still share a desktop, clipboard and the state of each app. Editing 
 
 For background clicks and typing, [synthetic focus](native/SyntheticFocus.swift) lets the app treat the intended window as key while macOS keeps routing your physical keyboard to the foreground app. The client reuses that focus across commands and held inputs. Switching targets, stopping or locking releases it. If you bring the target forward, the client leaves its real focus alone. This uses private macOS interfaces and can behave differently across apps and OS versions. See the [off-screen WebKit test](tests/focus/README.md).
 
-For unattended tasks, `SKYDIVE_FOREGROUND=1 make live` lets the client bring the keyboard window's app forward for direct key and mouse button events. Some apps ignore shortcuts or gestures while inactive. **This can redirect your physical typing.** Use the overlay Stop button or double Escape with Input Monitoring before typing again. Leave the option unset for parallel work. Both modes use the separate pointer. An app that takes exclusive pointer control can temporarily hide your Mac's cursor.
+An app that takes exclusive pointer control can temporarily hide your Mac's cursor. Use the overlay Stop button or double Escape with Input Monitoring to stop the agent.
 
 The [operator prompt](agent/actions.py) tells the model to handle routine decisions, setup, recovery and verification itself. It can switch apps or use a different approach within your instructions. It should finish independent work before asking for help. The prompt requires clear user authorization for sending messages, purchases and deleting user data. These are instructions to the model. Live mode has no separate confirmation dialog for each action.
 

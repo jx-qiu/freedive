@@ -6,6 +6,32 @@ private final class TestWindow: NSWindow {
     override func constrainFrameRect(_ frame: NSRect, to screen: NSScreen?) -> NSRect { frame }
 }
 
+// Two genuine AppKit editors in the same process. Report their stored text
+// independently of the event sender and without changing key windows here.
+private func editors(_ app: NSApplication) {
+    let windows = [0, 1].map { n in
+        let rect = NSRect(x: -12000 + 600 * n, y: -12000, width: 400, height: 260)
+        let window = TestWindow(contentRect: rect, styleMask: .borderless, backing: .buffered, defer: false)
+        let field = NSTextView(frame: window.contentView!.bounds)
+        window.contentView = field
+        window.makeFirstResponder(field)
+        window.orderBack(nil)
+        return window
+    }
+    // Let WindowServer register both windows before the parent looks them up.
+    RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.15))
+    print("editors", windows[0].windowNumber, windows[1].windowNumber)
+    let end = Date(timeIntervalSinceNow: 15)
+    var last = ""
+    while Date() < end {
+        if let event = app.nextEvent(matching: .any, until: Date(timeIntervalSinceNow: 0.01),
+                                     inMode: .default, dequeue: true) { app.sendEvent(event) }
+        let text = windows.map { ($0.contentView as! NSTextView).string }
+        let state = "A=\(text[0]) B=\(text[1]) active=\(app.isActive)"
+        if last != state { print(state); last = state }
+    }
+}
+
 private final class Reporter: NSObject, WKScriptMessageHandler {
     var ready = false
     var clicks = 0
@@ -18,10 +44,11 @@ private final class Reporter: NSObject, WKScriptMessageHandler {
 }
 
 // Run in a separate process. No Dock icon, no app activation, no on-screen window.
-func fixture() {
+func fixture(twoWindows: Bool = false) {
     setbuf(stdout, nil)
     let app = NSApplication.shared
     guard app.activationPolicy() == .prohibited || app.setActivationPolicy(.prohibited) else { exit(2) }
+    if twoWindows { return editors(app) }
     // Like a document app, route Cmd+A to the current first responder.
     let menu = NSMenu()
     menu.addItem(withTitle: "Fixture", action: nil, keyEquivalent: "").submenu = NSMenu()

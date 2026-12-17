@@ -54,10 +54,9 @@ Both versions used the same forwarded `DeepSeek-V4.1-Flash-1214` persistent vLLM
 
 [The harness](../tests/latency.py) opened a disposable Safari window on the secondary display. All 237 turns reported the target on another display. It sent only the guarded browser window, a gray display image and sanitized app metadata to inference. The primary display remained active locally. The normal action view of the window was 1258 × 800. Of 117 candidate observations, 116 used a continuous stream sample and one used a high-resolution inspection. None used screenshot fallback. The display decoder reported zero drops during the paired run. A separate slow-decoder unit test exercises coalescing under pressure.
 
-Build each version with `make setup .build/fixture-guard`. Use the same harness for both. For a baseline checkout without the harness, point `PYTHONPATH` at that checkout and use the absolute path to the candidate’s `tests/latency.py` with Python's `-P` flag. Each checkout needs its own native binary. The benchmark requires an unlocked desktop, Screen Recording and Accessibility. It can take focus. Use the configured local gateway and leave the disposable window alone during the run.
+Build each version with `make setup .build/fixture-guard`. Use the same harness for both. For a baseline checkout without the harness, point `PYTHONPATH` at that checkout and use the absolute path to the candidate’s `tests/latency.py` with Python's `-P` flag. Each checkout needs its own native binary. The benchmark requires an unlocked desktop, Screen Recording and Accessibility. The original trials used foreground input. The current client uses background input. Use the configured local gateway and leave the disposable window alone during the run.
 
 ```sh
-export SKYDIVE_FOREGROUND=1
 export SKYDIVE_BASE_URL=http://127.0.0.1:8000/v1
 export SKYDIVE_MODEL=DeepSeek-V4.1-Flash-1214
 export PYTHONPATH="$PWD"

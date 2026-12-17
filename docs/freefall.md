@@ -86,11 +86,10 @@ done
 
 The runners print one JSON object per case and a final count. They exit nonzero when any case misses either check. Omit `--trace` to suppress action logs. Run only one live Freefall instance at a time.
 
-For the optional native run, use a clean Mac desktop with screen recording and Accessibility permissions. This takes focus, opens a disposable Safari window and creates scratch documents in TextEdit. The loopback endpoint may forward window images to another machine. Keep personal work away from the test windows.
+For the optional native run, use a clean Mac desktop with screen recording and Accessibility permissions. The runner opens a disposable Safari window and creates scratch documents in TextEdit. The client sends background input, though apps can still bring themselves forward. The loopback endpoint may forward window images to another machine. Keep personal work away from the test windows.
 
 ```sh
 make setup .build/fixture-guard
-export SKYDIVE_FOREGROUND=1
 .venv/bin/python -m tests.freefall_native --execute --trace --seed 17 \
   focus complete filter sort reorder create details handoff triage copy compare adjust rollup \
   studio-pick studio-drag studio-hold studio-pattern studio-compose \
@@ -105,7 +104,7 @@ mkdir -p "$rig/.build/freefall"
 git archive HEAD agent native tests | tar -x -C "$rig"
 git -C .build/freefall archive e369e3ecf6733df6e6de389d2050f487c8f361cf app | tar -x -C "$rig/.build/freefall"
 patch -s -p1 -d "$rig/.build/freefall" < "$rig/native/freefall.patch"
-cp "$rig"/native/{DesktopObservation,DesktopAccess,ControlHost}.swift "$rig/.build/freefall/app/Sources/FreefallClient/"
+cp "$rig"/native/{DesktopObservation,WindowStream,DesktopAccess,ControlHost,SyntheticFocus}.swift "$rig/.build/freefall/app/Sources/FreefallClient/"
 cp .build/fixture-guard "$rig/.build/"
 patch -s -p1 -d "$rig" < "$rig/tests/fixture-textedit.patch"
 swift build --package-path "$rig/.build/freefall/app" --product freefall-client -c debug

@@ -29,7 +29,6 @@ import Testing
         let executor = FreefallClient.Executor(mode: .background, poster: poster)
         let pid: pid_t = 900001
         executor.backgroundFocus = recorder.focus
-        executor.allowActivation = false
         executor.windowPID = { _ in pid }
         let bounds = CGRect(x: -300, y: -120, width: 300, height: 120)
         let target = WindowTarget(pid: pid, id: 9, bounds: bounds, width: 300, height: 120)
@@ -67,6 +66,69 @@ import Testing
         try check("click 50 60", [.mouseMove, .mouseDown, .mouseUp], window: true)
         executor.releaseAll()
         #expect(recorder.log.suffix(3) == ["on 9", "key 9", "off 9"])
+    }
+
+    @Test func keyboardStaysOnTheClickedWindowWithinOneProcess() throws {
+        let recorder = FocusRecorder()
+        let poster = RecordingPoster()
+        let executor = FreefallClient.Executor(mode: .background, poster: poster)
+        let pid: pid_t = 900001
+        executor.backgroundFocus = recorder.focus
+        executor.windowPID = { _ in pid }
+        func window(_ id: CGWindowID, _ x: Int) -> WindowTarget {
+            WindowTarget(pid: pid, id: id, bounds: CGRect(x: x, y: 0, width: 200, height: 100),
+                         width: 200, height: 100)
+        }
+        let a = window(9, 0), b = window(10, 250)
+        func row(_ w: WindowTarget) -> [String: Any] {
+            [kCGWindowLayer as String: 0, kCGWindowOwnerPID as String: w.pid, kCGWindowNumber as String: w.id,
+             kCGWindowBounds as String: w.bounds.dictionaryRepresentation]
+        }
+        executor.currentWindows = { [row(a), row(b)] }
+        let click = Command.click(x: 20, y: 20, button: .left, count: 1)
+        for target in [a, b] {
+            #expect(executor.execute(click, mapping: target.mapping).ok)
+        }
+        #expect(executor.execute(.type(text: "b"), mapping: nil).ok)
+        #expect(recorder.log.last == "key 10")
+        #expect(executor.execute(click, mapping: a.mapping, window: a).error == "stale_keyboard_window")
+        executor.releaseAll()
+        executor.pauseTarget()
+        executor.resumeTarget()
+        #expect(executor.execute(.press(keys: ["return"]), mapping: nil).ok)
+        #expect(recorder.log.last == "key 10")
+        poster.clear()
+        executor.currentWindows = { [row(a)] }
+        #expect(executor.execute(.type(text: "missing"), mapping: nil).error == "stale_keyboard_window")
+        executor.currentWindows = { [row(a), row(b)] }
+        recorder.start += 1
+        #expect(!executor.execute(.type(text: "reused"), mapping: nil).ok)
+        #expect(poster.log.isEmpty)
+    }
+
+    @Test func failedDeactivationCanBeRetriedBeforeChangingTargets() throws {
+        let recorder = FocusRecorder()
+        let focus = recorder.focus
+        let a = SyntheticFocus(pid: 900001, window: 9)
+        let b = SyntheticFocus(pid: 900002, window: 10)
+        try focus.prepare(a, holding: false, cancel: nil)
+        let owners = recorder.owners
+        recorder.owners = nil
+        focus.end()
+        #expect(recorder.log == ["on 9", "key 9"])
+        recorder.owners = owners
+        focus.end()
+        focus.end()
+        #expect(recorder.log == ["on 9", "key 9", "off 9"])
+
+        try focus.prepare(a, holding: false, cancel: nil)
+        let notify = focus.notify
+        focus.notify = { _, _ in throw FocusError.activation }
+        focus.end()
+        #expect(throws: FocusError.activation) { try focus.prepare(b, holding: false, cancel: nil) }
+        focus.notify = notify
+        try focus.prepare(b, holding: false, cancel: nil)
+        #expect(recorder.log.suffix(3) == ["off 9", "on 10", "key 10"])
     }
 
     @Test func backgroundFocusTracksWindowChangesAndRealTakeover() throws {
@@ -311,6 +373,9 @@ import Testing
         #expect(target.matches(windows, focus: second))
         #expect(!target.matches(windows, focus: first))
         #expect(!target.matches(windows, focus: nil))
+        #expect(target.matches(windows, focus: first, pinned: 3))
+        #expect(!target.matches(windows, focus: second, pinned: 2))
+        #expect(DesktopObservation.windowID(windows, pid: 8, focus: first, pinned: 4) == nil)
         #expect(!target.matches([window(4, 8, second)], focus: second))
         #expect(!target.matches([window(3, 8, second.offsetBy(dx: 1, dy: 0))], focus: second))
     }

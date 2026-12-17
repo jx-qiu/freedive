@@ -79,34 +79,44 @@ final class BackgroundFocus {
     var identity = ProcessIdentity.of
     var notify: (SyntheticFocus, NSEvent.EventSubtype) throws -> Void = { try $0.notify($1) }
     var select: (SyntheticFocus) throws -> Void = { try $0.selectWindow() }
-    private var active: (target: SyntheticFocus, process: ProcessIdentity)?
+    private var active: (target: SyntheticFocus, process: ProcessIdentity, ending: Bool)?
 
     func userActivated(_ pid: pid_t) {
         if active?.target.pid == pid { active = nil }
     }
 
     func end() {
+        // Stop can run more than once. Preserve the target for the next
+        // cleanup or input if ownership or notification delivery failed.
+        try? deactivate()
+    }
+
+    private func deactivate() throws {
         guard let previous = active else { return }
-        active = nil
         let pid = previous.target.pid
-        guard identity(pid) == previous.process, let real = owners(),
-              real.front != pid, real.keyboard != pid else { return }
-        try? notify(previous.target, .applicationDeactivated)
+        active?.ending = true
+        if identity(pid) == previous.process {
+            guard let real = owners() else { throw FocusError.unknown }
+            if real.front != pid && real.keyboard != pid {
+                try notify(previous.target, .applicationDeactivated)
+            }
+        }
+        active = nil
     }
 
     func prepare(_ target: SyntheticFocus, holding: Bool, cancel: DispatchSemaphore?) throws {
-        guard let real = owners() else { throw FocusError.unknown }
         let pid = target.pid
         if let previous = active {
             if previous.target.pid == pid && identity(pid) != previous.process {
                 active = nil
                 throw FocusError.changed
             }
-            if previous.target != target {
+            if previous.ending || previous.target != target {
                 guard !holding else { throw FocusError.changed }
-                end()
+                try deactivate()
             }
         }
+        guard let real = owners() else { throw FocusError.unknown }
         if real.front == pid || real.keyboard == pid {
             userActivated(pid)
             return
@@ -114,7 +124,7 @@ final class BackgroundFocus {
         guard active == nil else { return }
         guard let process = identity(pid) else { throw FocusError.changed }
         try notify(target, .applicationActivated)
-        active = (target, process)
+        active = (target, process, false)
         do {
             try check(target, cancel: cancel)
             try select(target)

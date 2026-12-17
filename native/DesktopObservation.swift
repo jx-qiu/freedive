@@ -29,8 +29,8 @@ struct WindowTarget {
         }
     }
 
-    func matches(_ windows: [[String: Any]], focus: CGRect?) -> Bool {
-        DesktopObservation.windowID(windows, pid: pid, focus: focus, expectedBounds: bounds) == id
+    func matches(_ windows: [[String: Any]], focus: CGRect?, pinned: CGWindowID? = nil) -> Bool {
+        DesktopObservation.windowID(windows, pid: pid, focus: focus, pinned: pinned, expectedBounds: bounds) == id
     }
 }
 
@@ -58,7 +58,7 @@ struct DesktopObservation: Encodable {
     }
 
     @MainActor
-    static func read(display: DisplayGeometry, keyboardPID: pid_t?, focus: CGRect?,
+    static func read(display: DisplayGeometry, keyboardPID: pid_t?, focus: CGRect?, pinned: CGWindowID?,
                      clock: SessionClock, capture: WindowCapture, request: ObservationRequest?) async -> (Self, WindowTarget?) {
         let target = keyboardPID.flatMap { NSRunningApplication(processIdentifier: $0) }
         let windows = Self.windows()
@@ -67,10 +67,10 @@ struct DesktopObservation: Encodable {
                          keyboard: target.flatMap { app in
                              guard !app.isTerminated, let name = app.localizedName ?? app.bundleIdentifier else { return nil }
                              return (app.processIdentifier, name, app.isHidden)
-                         }, focus: focus)
+                         }, focus: focus, pinned: pinned)
         let start = clock.now()
         guard let pid = keyboardPID, state.keyboard_target != nil, state.target_visibility != "hidden",
-              let windows, let id = windowID(windows, pid: pid, focus: focus) else {
+              let windows, let id = windowID(windows, pid: pid, focus: focus, pinned: pinned) else {
             capture.stop()
             return (state, nil)
         }
@@ -86,17 +86,19 @@ struct DesktopObservation: Encodable {
         return (state, nil)
     }
 
-    /// Match Accessibility focus in global points. Without AX, use WindowServer's
-    /// front-to-back order within the target app, including covered windows.
-    static func windowID(_ windows: [[String: Any]], pid: pid_t, focus: CGRect?, expectedBounds: CGRect? = nil) -> CGWindowID? {
+    /// A click selects an exact window. Only an app without a selection uses
+    /// Accessibility focus or WindowServer's front-to-back order.
+    static func windowID(_ windows: [[String: Any]], pid: pid_t, focus: CGRect?,
+                         pinned: CGWindowID? = nil, expectedBounds: CGRect? = nil) -> CGWindowID? {
         for window in windows {
             guard window[kCGWindowLayer as String] as? Int == 0,
                   window[kCGWindowOwnerPID as String] as? pid_t == pid,
                   (window[kCGWindowAlpha as String] as? CGFloat ?? 1) > 0,
                   let id = window[kCGWindowNumber as String] as? CGWindowID,
+                  pinned == nil || pinned == id,
                   let bounds = window[kCGWindowBounds as String] as? NSDictionary,
                   let rect = CGRect(dictionaryRepresentation: bounds) else { continue }
-            if let focus {
+            if pinned == nil, let focus {
                 guard focus.insetBy(dx: -2, dy: -2).contains(rect),
                       rect.insetBy(dx: -2, dy: -2).contains(focus) else { continue }
             }
@@ -107,7 +109,7 @@ struct DesktopObservation: Encodable {
     }
 
     init(display: CGRect, windows: [[String: Any]]?, frontmost: String?,
-         keyboard: (pid: pid_t, name: String, hidden: Bool)?, focus: CGRect? = nil) {
+         keyboard: (pid: pid_t, name: String, hidden: Bool)?, focus: CGRect? = nil, pinned: CGWindowID? = nil) {
         frontmost_app = frontmost
         keyboard_target = keyboard?.name
         guard let keyboard else {
@@ -123,7 +125,7 @@ struct DesktopObservation: Encodable {
             return
         }
         // Another window owned by the same process can be on this display.
-        if let focus, !focus.isEmpty, !focus.intersects(display) {
+        if pinned == nil, let focus, !focus.isEmpty, !focus.intersects(display) {
             target_visibility = "on another display"
             return
         }
@@ -140,7 +142,7 @@ struct DesktopObservation: Encodable {
             let rect = CGRect(x: x, y: y, width: w, height: h)
             let alpha = window[kCGWindowAlpha as String] as? CGFloat ?? 1
             guard alpha > 0, !rect.isEmpty else { continue }
-            let isTarget = pid == keyboard.pid
+            let isTarget = pid == keyboard.pid && (pinned == nil || window[kCGWindowNumber as String] as? CGWindowID == pinned)
             guard display.intersects(rect) else {
                 if isTarget && visibility == "no window on display" { visibility = "on another display" }
                 continue

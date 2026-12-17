@@ -24,14 +24,14 @@ The design borrows separate dimensions from broader evaluations. [ScreenSpot-Pro
 
 ## Reproduce
 
-Start the [vLLM gateway](sessions.md) first. Use a clean macOS desktop or a dedicated account. The [runner](../tests/live_workspace.py) opens real Safari and TextEdit windows and sends display and window images to the chosen model. A loopback URL can be a forward to another machine. Hide sensitive information first. Foreground mode may take keyboard focus. Leave the desktop alone during a run.
+Start the [vLLM gateway](sessions.md) first. Use a clean macOS desktop or a dedicated account. The [runner](../tests/live_workspace.py) opens real Safari and TextEdit windows and sends display and window images to the chosen model. A loopback URL can be a forward to another machine. Hide sensitive information first. The runner uses the same background input as `make live`. Apps can still activate themselves. Leave the desktop alone during a run.
 
 ```sh
 make setup .build/fixture-guard
 env -u SKYDIVE_API_KEY -u SKYDIVE_API_KEY_ENV \
   SKYDIVE_BASE_URL=http://localhost:8000/v1 \
   SKYDIVE_MODEL=DeepSeek-V4.1-Flash-1214 \
-  SKYDIVE_FOREGROUND=1 .venv/bin/python -m tests.live_workspace \
+  .venv/bin/python -m tests.live_workspace \
   --execute --turns 24 --timeout 120 --seed 17
 ```
 
