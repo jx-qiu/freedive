@@ -93,9 +93,8 @@ class RemoteScreen(Screen):
         self._watchdog = None
         self._serial = 0
         self._pending: dict[int, PendingInput] = {}
-        # Last completed action per targeted display. None covers keyboard
-        # events and app launches whose destination is chosen by macOS.
-        self._completed = {}
+        # Per display: action ID, Mac completion time and server wait deadline.
+        self._completed: dict[int, tuple[int, float, float]] = {}
         self._sync_until = 0
         self.failures = []
 
@@ -207,16 +206,15 @@ class RemoteScreen(Screen):
                 await self.updated.wait()
         await super().resume()
 
-    def _aligned(self):
-        # Inputs in transit cannot be cleared by an empty native queue in an
-        # older frame. Require both the receipt and a post-input sample.
+    def _alignment_deadline(self) -> float | None:
+        """None means every receipt and post-input sample has arrived."""
         if self._pending:
-            return False
-        for display, (serial, finished) in self._completed.items():
-            targets = self.samples.values() if display is None else (self.samples[display],)
-            if not any(s.meta["through"] >= serial and s.confirmed >= finished for s in targets):
-                return False
-        return True
+            return self._sync_until
+        # A timed-out display stays unaligned, but an input on another
+        # display must not renew its wait.
+        return max((until for d, (serial, finished, until) in self._completed.items()
+                    if self.samples[d].meta["through"] < serial or self.samples[d].confirmed < finished),
+                   default=None)
 
     async def observe(self):
         async with self._observing:
@@ -226,11 +224,12 @@ class RemoteScreen(Screen):
         start = monotonic()
         while not self.stopped.is_set() and not self.paused.is_set():
             if self.displays and len(self.samples) == len(self.displays):
-                if self._aligned() or any(
+                deadline = self._alignment_deadline()
+                if deadline is None or any(
                     item.verb in ("hold", "drag") for item in self._pending.values()
                 ):
                     break
-                remaining = min(self._sync_until, start + self.post_input_timeout) - monotonic()
+                remaining = min(deadline, start + self.post_input_timeout) - monotonic()
                 if remaining <= 0:
                     break
             else:
@@ -255,7 +254,7 @@ class RemoteScreen(Screen):
         if self.failures:
             state["input_failed"], self.failures = self.failures, []
         self.observation_metrics = dict(
-            epoch=self.epoch, pending=pending, aligned=self._aligned(),
+            epoch=self.epoch, pending=pending, aligned=deadline is None,
             frame_wait_ms=round((monotonic() - start) * 1000, 2),
             confirmed={d: s.confirmed for d, s in self.samples.items()},
             through={d: s.meta["through"] for d, s in self.samples.items()},
@@ -323,8 +322,13 @@ class RemoteScreen(Screen):
         if not item:
             return
         started, finished = event["started"], event["finished"]
-        self._completed[item.outcome["display"]] = event["id"], finished
         self._sync_until = monotonic() + self.post_input_timeout
+        # macOS chooses where keys and app launches land. The source image
+        # alone cannot tell us which display should show their effects.
+        display = item.outcome["display"]
+        targets = self.displays if display is None else (display,)
+        for target in targets:
+            self._completed[target] = event["id"], finished, self._sync_until
         item.outcome.update(started=started, finished=finished,
                             queue_ms=round((started - event["received"]) * 1000, 2),
                             execution_ms=round((finished - started) * 1000, 2),

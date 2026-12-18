@@ -212,7 +212,7 @@ class RemoteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(outcome["queue_ms"], 25)
         self.assertEqual(outcome["execution_ms"], 125)
 
-    async def test_idle_displays_do_not_block_other_targets(self):
+    async def test_click_waits_for_its_display_but_keyboard_waits_for_all(self):
         self.screen.layout(1, self.layout + [dict(id=11, shotWidth=320, shotHeight=200)])
         self.screen.post_input_timeout = 5
         self.push(1, 1, display=11)
@@ -224,9 +224,39 @@ class RemoteTests(unittest.IsolatedAsyncioTestCase):
         frames, _ = await asyncio.wait_for(self.screen.observe(), .5)
         self.assertEqual(self.screen.observation_metrics["through"], {11: 1, 22: 0})
         self.assertTrue(self.screen.observation_metrics["aligned"])
-        await self.issue(frames[0])
-        self.result(2)
+        await self.issue(frames[0], "press a")
+        self.result(2, finished=1.7)
         self.push(3, 1.8, through=2, display=11)
+        self.push(2, 1, confirmed=1.8, through=1)
+        pending = asyncio.create_task(self.screen.observe())
+        await asyncio.sleep(0)
+        self.assertFalse(pending.done())
+        self.push(3, 1, confirmed=1.9, through=2)
+        await asyncio.wait_for(pending, .5)
+        self.assertEqual(self.screen.observation_metrics["through"], {11: 2, 22: 2})
+        self.assertTrue(self.screen.observation_metrics["aligned"])
+
+    async def test_launch_times_out_unaligned_if_one_display_predates_completion(self):
+        self.screen.layout(1, self.layout + [dict(id=11, shotWidth=320, shotHeight=200)])
+        self.screen.post_input_timeout = .01
+        self.push(1, 1)
+        self.push(1, 1, display=11)
+        frames, _ = await self.screen.observe()
+        await self.issue(frames[0], "open Finder")
+        self.result(1)
+        self.push(2, 1.5, through=1)
+        self.push(2, 1, confirmed=1.2, through=1, display=11)
+        frames, state = await asyncio.wait_for(self.screen.observe(), .5)
+        self.assertEqual(state["pending"], 0)
+        self.assertFalse(self.screen.observation_metrics["aligned"])
+        # A later click must not restart the expired wait on display 11.
+        self.screen.post_input_timeout = 5
+        await self.issue(frames[0], "click 1 12 20")
+        self.result(2, finished=1.6)
+        self.push(3, 1.7, through=2)
+        await asyncio.wait_for(self.screen.observe(), .5)
+        self.assertFalse(self.screen.observation_metrics["aligned"])
+        self.push(3, 1, confirmed=1.5, through=1, display=11)
         await asyncio.wait_for(self.screen.observe(), .5)
         self.assertTrue(self.screen.observation_metrics["aligned"])
 
