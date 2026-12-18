@@ -93,7 +93,7 @@ private final class Directory: NSView {
         rep.size = bounds.size
         displayIfNeeded()
         cacheDisplay(in: bounds, to: rep)
-        return rep.representation(using: .jpeg, properties: [.compressionFactor: 0.9])
+        return rep.representation(using: .png, properties: [:])
     }
 
     // Wire coordinates use the content view's top-left origin in points.
@@ -123,8 +123,8 @@ private final class Directory: NSView {
         let request = try? JSONDecoder().decode([String: String].self, from: Data(input.utf8))
         switch request?["op"] {
         case "frame":
-            if let jpeg = screenshot() {
-                reply(["jpeg": jpeg.base64EncodedString(), "result": result])
+            if let png = screenshot() {
+                reply(["png": png.base64EncodedString(), "result": result])
             } else { reply(["ok": false, "error": "Cannot render window"]) }
         case "act":
             if let error = act(request?["line"] ?? "") {

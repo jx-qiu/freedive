@@ -6,7 +6,7 @@ from time import monotonic
 
 from .actions import MAX_ACTIONS, QUEUED, SYSTEM, Cursor, parse
 from .persistent import ActionSession, WindowFull
-from .vision import RGB, Keyframes, UnavailableTarget, View, action_views
+from .vision import Keyframes, UnavailableTarget, View, action_views
 
 DEFAULT_TURNS = 10_000
 
@@ -72,6 +72,10 @@ async def lines(stream):
                 raise RuntimeError("Model sent an excessively long command")
     if line := command(buf):
         yield line
+
+
+class TurnLimit(RuntimeError):
+    """The instruction used its last turn without reporting completion."""
 
 
 @dataclass(frozen=True)
@@ -168,17 +172,20 @@ class Agent:
                 if not interactive:
                     return result
                 self.idle = not isinstance(result, Assistance)
+                status = "finished" if self.idle else "model_stop"
                 message = f"Finished · {result}" if self.idle else result.message
             except (RuntimeError, TimeoutError) as error:
                 if not interactive or self.screen.stopped.is_set():
                     raise
                 self.idle = True
+                status = "timeout" if isinstance(error, TimeoutError) else (
+                    "turn_limit" if isinstance(error, TurnLimit) else "stopped")
                 message = f"Stopped · {str(error) or 'Timed out'}"
             finally:
                 work.cancel()
                 pause.cancel()
                 await asyncio.gather(work, pause, return_exceptions=True)
-            await self.screen.pause(message)
+            await self.screen.pause(message, status=status)
 
     def _flush_metrics(self):
         ready = self.metrics
@@ -211,7 +218,7 @@ class Agent:
                 self._flush_metrics()
             if result:
                 return result
-        raise RuntimeError(f"Turn limit ({self.max_turns}) reached without completion")
+        raise TurnLimit(f"Turn limit ({self.max_turns}) reached without completion")
 
     def _feedback(self, reason):
         self.log(f"  Feedback · {reason}")
@@ -260,7 +267,7 @@ class Agent:
                 self.proposal = f"Proposed steps (adapt to observations):\n{plan[:2048]}\n"
 
         requested = monotonic()
-        frames, desktop = await self.screen.observe(self.crop)
+        frames, desktop = await self.screen.observe()
         wait_ms = round((monotonic() - requested) * 1000)
         views = await asyncio.to_thread(action_views, frames)
         saved = self.keyframes.observe(turn, views)
@@ -296,8 +303,7 @@ class Agent:
         self.log(f"Turn {turn} · {description} · waited {wait_ms} ms")
 
         with self._measure_turn(turn=turn, frame=frames[0].seq, width=views[0].size[0], height=views[0].size[1],
-                           jpeg_bytes=sum(len(img) for img in images if isinstance(img, bytes)),
-                           rgb_bytes=sum(img.nbytes for img in images if isinstance(img, RGB)),
+                           rgb_bytes=sum(img.nbytes for img in images),
                            capture=self.screen.observation_metrics, actions=[],
                            displays=displays, recalled_turn=recalled.turn if recalled else None,
                            images=len(images), frame_age_ms=displays[0]["age_ms"], frame_wait_ms=wait_ms,

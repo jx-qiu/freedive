@@ -18,26 +18,39 @@ from .link import Link
 from .media import VideoTrack, add_video
 
 
-def options(argv=None):
-    p = argparse.ArgumentParser(description=__doc__)
+def connection_options(p):
     p.add_argument("--url", default=os.getenv("FREEDIVE_URL") or "ws://127.0.0.1:8100/rtc")
     p.add_argument("--token-file", type=Path, default=Path(os.getenv("FREEDIVE_TOKEN_FILE") or ".state/rtc.token"))
+    p.add_argument("--vision", choices=("pixels", "prepare", "overlap"),
+                   default=os.getenv("FREEDIVE_VISION") or None,
+                   help="select direct RGB, background CPU preprocessing, or concurrent GPU encoding")
+
+
+def validate_connection(p, args):
+    url = urlsplit(args.url)
+    if url.scheme != "ws" or url.hostname not in ("localhost", "127.0.0.1", "::1") or url.username:
+        p.error("Use the loopback WebSocket address of an authenticated local or SSH-forwarded service")
+
+
+def layout_for(displays, tracks):
+    return [dict(id=d["id"], shotWidth=d["shotWidth"], shotHeight=d["shotHeight"], track=tracks[d["id"]].id)
+            for d in displays]
+
+
+def options(argv=None):
+    p = argparse.ArgumentParser(description=__doc__)
+    connection_options(p)
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--execute", action="store_true", help="give the server foreground mouse and keyboard control")
     mode.add_argument("--fixture", action="store_true", help="use two synthetic displays and simulated inputs only")
     p.add_argument("--task")
     p.add_argument("--task-id")
-    p.add_argument("--vision", choices=("pixels", "prepare", "overlap"),
-                   default=os.getenv("FREEDIVE_VISION") or None,
-                   help="select direct RGB, background CPU preprocessing, or concurrent GPU encoding")
     p.add_argument("--plan", action="store_true")
     p.add_argument("--budget", type=int, default=12000)
     p.add_argument("--turns", type=int, default=10000)
     p.add_argument("--timeout", type=float, default=os.getenv("SKYDIVE_TIMEOUT") or None)
     args = p.parse_args(argv)
-    url = urlsplit(args.url)
-    if url.scheme != "ws" or url.hostname not in ("localhost", "127.0.0.1", "::1") or url.username:
-        p.error("Use the loopback WebSocket address of an authenticated local or SSH-forwarded service")
+    validate_connection(p, args)
     if args.turns < 1 or args.budget < 128 or (args.timeout is not None and not 0 < args.timeout < float("inf")):
         p.error("Invalid turn, memory or time limit")
     if not args.task and (args.fixture or not sys.stdin.isatty()):
@@ -46,9 +59,9 @@ def options(argv=None):
 
 
 @asynccontextmanager
-async def native(args):
+async def native(args, *, overlay=True):
     mode = "--stream-fixture" if args.fixture else "--stream" if args.execute else "--stream-preview"
-    proc = await _launch(CLIENT, mode, *(["--overlay"] if args.execute else []),
+    proc = await _launch(CLIENT, mode, *(["--overlay"] if args.execute and overlay else []),
                          stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE)
     try:
         yield proc
@@ -96,9 +109,10 @@ class Frontend:
             raise RuntimeError("Display count increased. Restart the session to negotiate additional tracks.")
         self.epoch += 1
         self.active = True
+        self.finished = False
         self.can_resume = True
         self.mapping = {d["id"]: track for d, track in zip(displays, self.tracks)}
-        layout = [dict(d, track=self.mapping[d["id"]].id) for d in displays]
+        layout = layout_for(displays, self.mapping)
         self.link.send(dict(op="start", epoch=self.epoch, displays=layout, task=self.task,
                             goal=goal, execute=self.args.execute or self.args.fixture, fixture=self.args.fixture,
                             turns=self.args.turns, timeout=self.args.timeout,
@@ -138,7 +152,7 @@ class Frontend:
                 if not self.panel:
                     print(reason, flush=True)
                 if not self.panel and not self.reader:
-                    return 0 if reason.startswith("Finished") else 2
+                    return 0 if self.finished else 2
                 if self.next_goal:
                     self.resume(self.next_goal)
                 else:
@@ -175,6 +189,7 @@ class Frontend:
                            seq=message["seq"], sourceDisplay=message["sourceDisplay"])
             elif op == "pause":
                 self.can_resume = message["canResume"]
+                self.finished = message["status"] == "finished"
                 self.write(op=op, message=message["message"])
             elif op == "cancel":
                 self.write(op=op, id=message["id"])
@@ -211,12 +226,7 @@ class Frontend:
             track = VideoTrack()
             self.tracks.append(track)
             add_video(self.link.pc, track)
-        try:
-            async with asyncio.timeout(35):
-                await self.link.signal(ws, offer=True)
-                await self.link.opened.wait()
-        except TimeoutError:
-            raise ConnectionError("WebRTC negotiation timed out. Check the TURN and signaling forwards.") from None
+        await negotiate(self.link, ws)
         self.start(first, goal)
         jobs = [self.events(), self.commands()]
         if self.panel or self.reader:
@@ -224,17 +234,43 @@ class Frontend:
         return await self.link.run(ws, *jobs)
 
 
-async def session(args, *, panel=None, reader=None, metrics=None):
+async def negotiate(link, ws):
+    try:
+        async with asyncio.timeout(35):
+            await link.signal(ws, offer=True)
+            await link.opened.wait()
+    except TimeoutError:
+        raise ConnectionError("WebRTC negotiation timed out. Check the TURN and signaling forwards.") from None
+
+
+@asynccontextmanager
+async def authenticated(args):
+    """Check server identity and retention settings before starting any capture."""
     token = args.token_file.read_text().strip()
-    task = args.task_id or secrets.token_hex(8)
-    # The user can spend arbitrarily long at the panel or on the lock screen.
-    # Start signaling only after an instruction and an available desktop.
-    url = urlsplit(args.url)
-    info = url._replace(scheme="http", path="/info", query="", fragment="").geturl()
+    info = urlsplit(args.url)._replace(scheme="http", path="/info", query="", fragment="").geturl()
     async with aiohttp.ClientSession(headers={"Authorization": "Bearer " + token}) as client:
         async with client.get(info, allow_redirects=False, timeout=10) as response:
             response.raise_for_status()
             config = await response.json()
+        yield client, config
+
+
+@asynccontextmanager
+async def signaling(url, client, config):
+    async with client.ws_connect(url, heartbeat=15) as ws:
+        settings = await ws.receive_json(timeout=10)
+        relay = settings.pop("relay")
+        if settings != config:
+            raise RuntimeError("Server settings changed. Restart to review them.")
+        async with aclosing(Link(relay)) as link:
+            yield ws, link
+
+
+async def session(args, *, panel=None, reader=None, metrics=None):
+    task = args.task_id or secrets.token_hex(8)
+    # The user can spend arbitrarily long at the panel or on the lock screen.
+    # Start signaling only after an instruction and an available desktop.
+    async with authenticated(args) as (client, config):
         description = ("Two synthetic displays" if args.fixture else "All active displays") + (
             f" → {args.url} · {config['model']}\n" +
             ("Server saves model images and conversations." if config["trace"] else
@@ -263,18 +299,13 @@ async def session(args, *, panel=None, reader=None, metrics=None):
                 first = await header(proc)
             if first["event"] != "layout":
                 raise RuntimeError(first.get("reason", "Expected a display layout"))
-            async with client.ws_connect(args.url, heartbeat=15) as ws:
-                settings = await ws.receive_json()
-                relay = settings.pop("relay")
-                if settings != config:
-                    raise RuntimeError("Server settings changed. Restart to review them.")
-                async with aclosing(Link(relay)) as link:
-                    frontend = Frontend(args, task, link, proc, panel=panel, reader=reader, metrics=metrics)
-                    try:
-                        return await frontend.run(ws, first["displays"], goal)
-                    finally:
-                        # Swift releases held inputs on EOF, before network teardown.
-                        proc.stdin.close()
+            async with signaling(args.url, client, config) as (ws, link):
+                frontend = Frontend(args, task, link, proc, panel=panel, reader=reader, metrics=metrics)
+                try:
+                    return await frontend.run(ws, first["displays"], goal)
+                finally:
+                    # Swift releases held inputs on EOF, before network teardown.
+                    proc.stdin.close()
 
 
 async def main(args):

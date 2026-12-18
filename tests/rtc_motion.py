@@ -1,17 +1,16 @@
 """One changing synthetic H.264 screen. All inputs terminate in this process."""
 import asyncio
 from contextlib import aclosing
-from fractions import Fraction
 import secrets
 from time import monotonic
 
 import aiohttp
-import av
 from PIL import Image
 
 from rtc.client import options
 from rtc.link import Link
 from rtc.media import VideoTrack, add_video
+from .rtc_bench import encode, encoder
 
 TASK = ("This test card changes color once when clicked. Click its center exactly once. "
         "In that same batch, immediately after the click on a new command line, store a note "
@@ -20,15 +19,9 @@ TASK = ("This test card changes color once when clicked. Click its center exactl
 
 
 def keyframe(color):
-    codec = av.CodecContext.create("libx264", "w")
-    codec.width, codec.height = 800, 600
-    codec.pix_fmt = "yuv420p"
-    codec.time_base = Fraction(1, 30)
-    codec.options = {"tune": "zerolatency", "preset": "ultrafast", "profile": "baseline"}
-    frame = av.VideoFrame.from_image(Image.new("RGB", (800, 600), color))
-    frame.pts = 0
-    packet, = codec.encode(frame)
-    return bytes(packet)
+    image = Image.new("RGB", (800, 600), color)
+    _, data = encode(encoder(image.size), image, 0)
+    return data
 
 
 async def probe():
@@ -88,9 +81,8 @@ async def probe():
             await link.signal(ws, offer=True)
             await link.opened.wait()
             await link.run(ws, video(), controls(link))
-    if not metrics or any(m["backend"] != "embedded" or m["rgb_bytes_sent"] or
-                          m["jpeg_bytes_sent"] or m["jpeg_bytes"] for m in metrics):
-        raise RuntimeError("Expected in-process observations without image transfers")
+    if not metrics or any(m["backend"] != "embedded" for m in metrics):
+        raise RuntimeError("Expected the embedded inference backend")
     # Exercise the server default when the client supplied no override.
     mode = args.vision or "overlap"
     if mode != "pixels":
@@ -98,7 +90,7 @@ async def probe():
         if not any(m.get("vision_path") == path and m["vision_overlap_ms"] > 0
                    and m["capture"]["through"]["11"] >= through for m in metrics):
             raise RuntimeError("No matching post-click frame was prepared during token generation")
-    print(f"Verified red → {target} through embedded {mode}, with no RGB or JPEG uploads.")
+    print(f"Verified red → {target} through embedded {mode}.")
 
 
 if __name__ == "__main__":

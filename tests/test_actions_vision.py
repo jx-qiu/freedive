@@ -2,8 +2,6 @@
 
 import unittest
 import weakref
-from unittest.mock import patch
-from io import BytesIO
 from math import ceil
 
 from PIL import Image
@@ -12,20 +10,18 @@ from agent.actions import Cursor, native_line, parse
 from agent.vision import Frame, Keyframes, Screen, View, action_views, fit
 
 
-def jpeg(size=(512, 256), patch=None):
+def pixels(size=(512, 256), patch=None):
     image = Image.new("RGB", size, "white")
     if patch:
         image.paste("black", patch)
-    buf = BytesIO()
-    image.save(buf, "JPEG")
-    return buf.getvalue()
+    return image
 
 
 class CommandTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         screen = Screen()
-        screen.push(1, jpeg())
+        screen.push(1, pixels())
         cls.view = View(screen.current, 32)  # 256 x 128, 2x backing
         cls.views = (cls.view,)
 
@@ -39,7 +35,7 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(native_line(parse("double 1 85 105", self.views)), "double 171 211")
 
     def test_commands_distinguish_displays_even_with_identical_pixels(self):
-        secondary = View(Frame.decode(1, jpeg(), display_id=123), 128)
+        secondary = View(Frame.from_image(1, pixels(), display_id=123), 128)
         self.assertEqual(secondary.size, (512, 256))
         for verb in ("click", "double", "move"):
             with self.subTest(verb=verb):
@@ -55,7 +51,7 @@ class CommandTests(unittest.TestCase):
                 parse(line, (self.view, secondary))
 
     def test_secondary_inspection_preserves_the_source_and_crop_offset(self):
-        secondary = View(Frame.decode(1, jpeg(), display_id=42), 32)
+        secondary = View(Frame.from_image(1, pixels(), display_id=42), 32)
         region = parse("inspect 2 64 32 128 64", (self.view, secondary))
         self.assertEqual(region.display_id, 42)
         self.assertEqual(region.args, (128, 64, 384, 192))
@@ -65,7 +61,7 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(native_line(click), "click 383 191")
 
     def test_pointer_gestures_use_the_selected_image_for_all_points(self):
-        secondary = View(Frame.decode(1, jpeg(), display_id=27), 8, (128, 64, 384, 192))
+        secondary = View(Frame.from_image(1, pixels(), display_id=27), 8, (128, 64, 384, 192))
         for line, wire in (
             ("right 1 3 5", "click 7 11 right"),
             ("hold 1 3 5 left 1", "hold mouse 7 11 left 1"),
@@ -95,7 +91,7 @@ class CommandTests(unittest.TestCase):
                     parse(line, self.views)
 
     def test_cursor_round_trips_through_fractional_scaling(self):
-        crop = View(Frame.decode(1, jpeg(), display_id=27), 8, (34, 21, 367, 219))
+        crop = View(Frame.from_image(1, pixels(), display_id=27), 8, (34, 21, 367, 219))
         width, height = crop.size
         for x in range(width):
             point = (x, x % height)
@@ -103,7 +99,7 @@ class CommandTests(unittest.TestCase):
             self.assertEqual(cursor.locate((self.view, crop))[2:], point)
 
     def test_cursor_uses_the_correct_display_and_current_crop(self):
-        target = View(Frame.decode(1, jpeg(), display_id=27), 8, (128, 64, 384, 192))
+        target = View(Frame.from_image(1, pixels(), display_id=27), 8, (128, 64, 384, 192))
         cursor = Cursor(27, (512, 256), (151, 75))
         self.assertEqual(cursor.locate((self.view, target))[2:], (11, 5))
         for line, wire in (
@@ -263,7 +259,7 @@ class CommandTests(unittest.TestCase):
 
 class VisionTests(unittest.TestCase):
     def test_each_display_keeps_its_full_budget_and_image_order(self):
-        frames = tuple(Frame.decode(1, jpeg(size), display_id=i)
+        frames = tuple(Frame.from_image(1, pixels(size), display_id=i)
                        for size, i in [((2560, 1663), 45), ((1440, 2560), 7), ((2560, 1440), 838)])
         expected = [(1536, 998), (928, 1650), (1650, 928)]
         for count in (1, 2, 3):
@@ -271,8 +267,7 @@ class VisionTests(unittest.TestCase):
             self.assertEqual([v.size for v in views], expected[:count])
             for index, view in enumerate(views, 1):
                 with self.subTest(count=count, index=index):
-                    with Image.open(BytesIO(view.jpeg)) as image:
-                        self.assertEqual(image.size, view.size)
+                    self.assertEqual(view.image.size, view.size)
                     x, y = (dimension // 2 for dimension in view.size)
                     cmd = parse(f"click {index} {x} {y}", views)
                     self.assertEqual(cmd.display_id, frames[index - 1].display_id)
@@ -280,37 +275,36 @@ class VisionTests(unittest.TestCase):
 
     def test_inspection_uses_original_samples_on_the_source_display(self):
         # A one-pixel stripe would disappear if the crop came from the normal view.
-        source = jpeg((1024, 512), patch=(256, 128, 257, 256))
-        frame = Frame.decode(2, source, display_id=22)
+        source = pixels((1024, 512), patch=(256, 128, 257, 256))
+        frame = Frame.from_image(2, source, display_id=22)
         normal = View(frame, 128)
         self.assertEqual(normal.size, (512, 256))
         region = parse("inspect 1 128 64 128 64", (normal,))
         detail = View(frame, 2048, region.args)
         self.assertEqual(detail.size, (256, 128))
-        with Image.open(BytesIO(detail.jpeg)) as image:
-            self.assertLess(image.getpixel((0, 20))[0], 32)
-            self.assertGreater(image.getpixel((1, 20))[0], 220)
+        self.assertEqual(detail.image.native.getpixel((0, 20)), (0, 0, 0))
+        self.assertEqual(detail.image.native.getpixel((1, 20)), (255, 255, 255))
         self.assertEqual(detail.point(255, 127), (511, 255))
         self.assertEqual(detail.crop(0, 0, 64, 64), (256, 128, 320, 192))
 
     def test_history_keeps_only_four_departed_views_per_instruction(self):
         history = Keyframes()
-        view = View(Frame.decode(1, jpeg()))
+        view = View(Frame.from_image(1, pixels()))
         history.observe(1, (view,))
         history.observe(2, (view,))
         self.assertFalse(history.describe())
         for turn in range(3, 9):
-            data = jpeg(patch=(0, 0, 256, 256)) if turn % 2 else jpeg()
-            history.observe(turn, (View(Frame.decode(turn, data)),))
+            data = pixels(patch=(0, 0, 256, 256)) if turn % 2 else pixels()
+            history.observe(turn, (View(Frame.from_image(turn, data)),))
         self.assertEqual([item.turn for item in history.frames], [4, 5, 6, 7])
-        self.assertEqual(history.get(6).jpeg, view.jpeg)
+        self.assertEqual(history.get(6).image, view.image)
         with self.assertRaises(ValueError):
             history.get(3)
         self.assertFalse(Keyframes().describe())
 
     def test_full_and_inspected_views_budget_pixels(self):
         screen = Screen()
-        screen.push(1, jpeg((1600, 1024), patch=(100, 100, 200, 200)))
+        screen.push(1, pixels((1600, 1024), patch=(100, 100, 200, 200)))
         frame = screen.current
         normal = View(frame)
         hd = View(frame, 2048, (0, 0, 1600, 1024))
@@ -321,11 +315,8 @@ class VisionTests(unittest.TestCase):
         for view, budget in [(normal, 1536), (hd, 2048), (crop, 2048)]:
             w, h = view.size
             self.assertLessEqual(ceil(w / 32) * ceil(h / 32), budget)
-            with Image.open(BytesIO(view.jpeg)) as decoded:
-                self.assertEqual(decoded.format, "JPEG")
-                self.assertEqual(decoded.size, view.size)
-                if view is crop:
-                    self.assertLess(max(decoded.getpixel((50, 50))), 8)
+            self.assertEqual(view.image.size, view.size)
+        self.assertEqual(crop.image.native.getpixel((50, 50)), (0, 0, 0))
 
     def test_fit_preserves_small_frames_and_handles_unusual_shapes(self):
         self.assertEqual(fit(31, 29, 1), (31, 29))
@@ -338,11 +329,11 @@ class VisionTests(unittest.TestCase):
             fit(512, 256, 0)
 
     def test_grid_depends_only_on_target_and_dimensions(self):
-        source = jpeg()
-        before = Frame.decode(7, source, display_id=12)
-        other = Frame.decode(7, source, display_id=13)
-        resized = Frame.decode(8, jpeg((511, 256)), display_id=12)
-        changed = Frame.decode(9, jpeg(patch=(0, 0, 256, 256)), display_id=12)
+        source = pixels()
+        before = Frame.from_image(7, source, display_id=12)
+        other = Frame.from_image(7, source, display_id=13)
+        resized = Frame.from_image(8, pixels((511, 256)), display_id=12)
+        changed = Frame.from_image(9, pixels(patch=(0, 0, 256, 256)), display_id=12)
         self.assertFalse(before.same_grid(other))
         self.assertFalse(before.same_grid(resized))
         self.assertTrue(before.same_grid(changed))
@@ -350,57 +341,50 @@ class VisionTests(unittest.TestCase):
         history.observe(1, action_views([before]))
         self.assertTrue(history.observe(2, action_views([changed])))
 
-    def test_identical_heartbeat_keeps_fresh_timing_and_reuses_views(self):
+    def test_screen_snapshots_mutable_pixels_and_reuses_views(self):
         screen = Screen()
-        data = jpeg((1600, 1024))
-        screen.push(1, data, captured=1.0)
-        first = screen.current
-        normal = View(first)
+        source = pixels((1600, 1024))
+        screen.push(1, source, captured=1.0)
+        source.putpixel((40, 40), (0, 0, 0))
+        frame = screen.current
+        normal = View(frame)
         region = (40, 40, 140, 130)
-        detail = View(first, 2048, region)
-        with patch.object(Image, "open", side_effect=AssertionError("decoded twice")):
-            screen.push(2, bytes(bytearray(data)), captured=2.0)
-        second = screen.current
-        self.assertIsNot(first, second)
-        self.assertEqual((first.seq, first.captured), (1, 1.0))
-        self.assertEqual((second.seq, second.captured), (2, 2.0))
-        self.assertIs(View(second).jpeg, normal.jpeg)
-        self.assertIs(View(second, 2048, region).jpeg, detail.jpeg)
-        self.assertIs(View(second, 2048).jpeg, first.source)
-        self.assertIsNot(View(second, 2048, (0, 0, 100, 90)).jpeg, detail.jpeg)
-        self.assertEqual(len(second.views), 2)
+        detail = View(frame, 2048, region)
+        self.assertEqual(detail.image.native.getpixel((0, 0)), (255, 255, 255))
+        self.assertIs(View(frame).image, normal.image)
+        self.assertIs(View(frame, 2048, region).image, detail.image)
+        self.assertIsNot(View(frame, 2048, (0, 0, 100, 90)).image, detail.image)
+        self.assertEqual(len(frame.views), 2)
 
-    def test_tiny_change_invalidates_cached_jpeg_even_if_thumbnail_is_similar(self):
+    def test_tiny_change_invalidates_cached_view_even_if_thumbnail_is_similar(self):
         screen = Screen()
-        screen.push(1, jpeg((1600, 1024)))
+        screen.push(1, pixels((1600, 1024)))
         first = screen.current
         old = View(first)
-        screen.push(2, jpeg((1600, 1024), patch=(10, 10, 25, 25)))
+        screen.push(2, pixels((1600, 1024), patch=(10, 10, 25, 25)))
         history = Keyframes()
         history.observe(1, action_views([first]))
         self.assertFalse(history.observe(2, action_views([screen.current])))
-        self.assertNotEqual(old.jpeg, View(screen.current).jpeg)
+        self.assertNotEqual(old.image, View(screen.current).image)
 
-    def test_non_jpeg_frames_are_refused(self):
+    def test_non_rgb_frames_are_refused(self):
         screen = Screen()
-        buf = BytesIO()
-        Image.new("L", (16, 16)).save(buf, format="PNG")
-        with self.assertRaises(ValueError):
-            screen.push(1, buf.getvalue())
+        with self.assertRaisesRegex(ValueError, "Expected RGB"):
+            screen.push(1, Image.new("L", (16, 16)))
         self.assertIsNone(screen.current)
 
     def test_sequence_numbers_are_local_to_each_display(self):
         screen = Screen()
-        screen.push(450, jpeg(), display_id=79)
-        screen.push(2, jpeg((64, 128)), display_id=2)
-        screen.push(1, jpeg((128, 64)), display_id=2)
+        screen.push(450, pixels(), display_id=79)
+        screen.push(2, pixels((64, 128)), display_id=2)
+        screen.push(1, pixels((128, 64)), display_id=2)
         self.assertEqual(screen.current.display_id, 79)
         self.assertEqual(screen.frames[2].pixels.size, (64, 128))
         self.assertEqual(tuple(screen.frames), (79, 2))
 
     def test_newest_frame_replaces_old_and_ignores_late_arrivals(self):
         screen = Screen()
-        data = jpeg((32, 32))
+        data = pixels((32, 32))
         screen.push(10, data)
         old = weakref.ref(screen.current)
         screen.push(11, data)

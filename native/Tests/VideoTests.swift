@@ -39,8 +39,9 @@ struct VideoTests {
 
     @Test func videoFixtureEmitsIndependentAnnexBKeyframes() async throws {
         for capture in try Capture.videoFixture() {
-            #expect(try capture.read() == nil)
+            #expect(capture.available)
             let frame = try #require(capture.latestVideo)
+            #expect(frame.captured == frame.confirmed)
             let encoder = try VideoEncoder(display: capture.display)
             for time in [1.0, 1.1, 2.2] {
                 let encoded = try await encoder.encode(frame.pixels, time: time)

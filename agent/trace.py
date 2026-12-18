@@ -7,7 +7,6 @@ import sys
 
 from .loop import PLAN, SUMMARY
 from .persistent import image_label
-from .vision import RGB
 
 
 class RunTrace:
@@ -62,7 +61,7 @@ class RequestTrace:
                     continue
                 except OSError:
                     pass  # Keep recording if an earlier screenshot was removed.
-            target.write_bytes(image.jpeg if isinstance(image, RGB) else image)
+            target.write_bytes(image.jpeg)
         self._write_json()
 
     def _write_json(self):

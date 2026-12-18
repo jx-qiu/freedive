@@ -62,7 +62,7 @@ Test the connection from the Mac first.
 make rtc-probe
 ```
 
-This sends two color cards through the video and inference path. If the peers cannot connect directly, configure a [TURN relay](docs/webrtc.md) in addition to the signaling tunnel.
+This sends two color cards through the video and inference path. If the peers cannot connect directly, configure a [TURN relay](docs/webrtc.md#use-a-turn-relay-over-ssh) in addition to the signaling tunnel. Both [benchmark runners](docs/benchmarks.md) use the same WebRTC connection. Start with offscreen WebKit to test a graded task without sharing your desktop.
 
 ### 2. Check permissions
 

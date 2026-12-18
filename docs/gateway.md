@@ -35,56 +35,26 @@ The [freedive gateway](../gateway/skydive_gateway.py) hosts the [WebRTC service]
 
 The middleware sets `temperature=1.0`, `top_p=1.0`, disables reasoning and caps each reply at 4,096 tokens. This applies to actions, plans and summaries. Restart vLLM after updating the middleware. Restoring the previous launcher and restarting disables the embedded agent.
 
-## Configure the Mac for direct comparisons
+## Test without sharing your desktop
 
-Only the local CLI (`python -m agent`), tests and benchmarks use the JPEG WebSocket at `/v1/skydive`. For `make live` and `make preview`, use the [WebRTC connection on port 8100](webrtc.md#connect-the-mac). You can also run the direct probe below on the model host and skip the port 8000 tunnel.
+[Connect the Mac](webrtc.md#connect-the-mac) to the WebRTC service. The Mac reads the model name from the server. Live sessions and both [freedive benchmark runners](benchmarks.md) use the same signaling URL and token file.
 
-### 1. Make the gateway reachable on loopback
-
-The client accepts `127.0.0.1`, `localhost` or another loopback address. If the server already listens locally, skip the tunnel.
-
-For a remote server, open a separate Terminal window on the Mac. Replace `user@model-host` with your SSH destination. This example forwards port 8000 on the Mac to port 8000 on the server.
-
-```sh
-ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:8000:127.0.0.1:8000 user@model-host
-```
-
-Leave this window open while you work. A successful tunnel can look idle. Press Control-C in that window when finished. **A tunnel still sends your screens and instructions to the remote machine.**
-
-### 2. Set the address and model
-
-In your main Terminal window, open the project folder and run the following. Change the port and model name to match your setup.
-
-```sh
-export SKYDIVE_BASE_URL=http://127.0.0.1:8000/v1
-export SKYDIVE_MODEL=DeepSeek-V4.1-Flash-1214
-make setup
-```
-
-Use the name vLLM serves, which can differ from the model directory. If the server requires a key, [configure authentication](usage.md#configuration) in the same shell.
-
-The client turns `http://127.0.0.1:8000/v1` into `ws://127.0.0.1:8000/v1/skydive`. You can supply the WebSocket URL directly. An old address ending in `/v1/responses` also resolves to the WebSocket route. An HTTP API alone cannot handle the session.
-
-### 3. Test without sharing your desktop
-
-If the server has at least two sequence slots, run the [gateway test](../tests/session_probe.py). It sends generated color cards and text to the model. It checks that the model remembers a previous card, can reuse an unchanged image and retains a note while summarizing earlier turns.
-
-```sh
-.venv/bin/python -m tests.session_probe
-```
-
-Look for `Native multimodal continuation and compaction passed.` The test reads shell exports, so settings saved only in `local.mk` won’t reach it. With one slot, skip this test and use preview when you are ready to share your screens.
+| Command | What to check |
+| --- | --- |
+| `make rtc-probe` | The agent sees red and blue synthetic displays and clicks the center of display 2. |
+| `make rtc-motion` | After a simulated click, the agent sees a new color. The probe checks [vision overlap](vision.md#verify-the-path) in the default mode. |
+| `make check` | Local tests cover context continuation and compaction with scripted replies. They run without a model server. |
 
 ## Troubleshooting
 
 | Symptom | Next check |
 | --- | --- |
-| The URL is rejected | Use a loopback host with a `/v1` or `/v1/skydive` path. Keep credentials, query strings and fragments out of the URL. |
-| The tunnel says the address is in use | Pick a different local port. For example, forward `127.0.0.1:8001:127.0.0.1:8000` and change the client URL to port 8001. |
-| `Persistent inference failed` | Check the vLLM logs for a failed request. For a WebRTC session, run `make rtc-motion`. For direct JPEG clients, verify the port 8000 tunnel, served model name and WebSocket route. |
+| The URL is rejected | Use the loopback signaling URL, usually `ws://127.0.0.1:8100/rtc`. Keep the token in a private file. |
+| Authentication succeeds but video never arrives | Check the [WebRTC route](webrtc.md#troubleshooting) and relay settings. The signaling tunnel handles connection setup. Media needs direct UDP or a TURN relay. |
+| `Persistent inference failed` | Check the vLLM logs for a failed request. Use `make rtc-motion` to reproduce with synthetic video. |
 | The first reply succeeds but the second fails | Check the vLLM version and DeepSeek chat template. The gateway checks the turn separator on later requests. |
 | `Initial observation exceeds the model context` | Increase server context capacity or reduce the number of active displays. |
-| Only multi-display tasks fail | Update older gateway copies that cap requests at three images. Check the model server’s image limit and restart after changes. |
+| Only multi-display tasks fail | Check the model server’s image limit against the number of active displays plus two. Restart after changes. |
 | The connection expired during a pause | Resume or send a new instruction. The client can rebuild context from text memory and current screens. After a failure during execution, check the desktop before retrying. |
 
 See [how sessions work](architecture.md#how-long-tasks-fit-in-memory) for the details of summarization and recovery.

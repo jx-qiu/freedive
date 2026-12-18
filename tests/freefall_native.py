@@ -1,5 +1,6 @@
 """Opt-in Freefall evaluation through the suite's guarded Safari and TextEdit client."""
 import asyncio
+from functools import partial
 
 from freefall.act.events import release_all
 from freefall.act.executor import ExecResult, Executor, INPUT_VERBS
@@ -128,7 +129,7 @@ class DisplayBackend(Backend):
             return await self.screen.act(action, observed)
 
 
-async def run_native(screen, cfg, name, prompt, args):
+async def run_native(cfg, screen, name, prompt, args):
     first = await DisplayBackend.snapshot(screen)
     return await run_engine(DisplayBackend(screen, first), cfg, prompt, args.trace)
 
@@ -136,8 +137,8 @@ async def run_native(screen, cfg, name, prompt, args):
 async def main(args):
     cfg = configuration(args)
     async with MaskedSafari(execute=args.execute) as screen:
-        return await run_cases(screen, cfg, args, runner=run_native)
+        return await run_cases(screen, args, runner=partial(run_native, cfg))
 
 
 if __name__ == "__main__":
-    raise SystemExit(asyncio.run(main(options())))
+    raise SystemExit(asyncio.run(main(options(freefall=True))))

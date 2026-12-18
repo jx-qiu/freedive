@@ -3,7 +3,7 @@ SWIFT_ARGS = --package-path native --scratch-path .build/native --build-system n
 CLIENT = .build/native/debug/SkydiveClient
 
 -include local.mk
-export SKYDIVE_BASE_URL SKYDIVE_MODEL SKYDIVE_API_KEY_ENV SKYDIVE_TIMEOUT
+export SKYDIVE_TIMEOUT
 export FREEDIVE_URL FREEDIVE_TOKEN_FILE FREEDIVE_VISION
 
 .PHONY: live preview setup test demo client doctor check pointer-test rtc-probe rtc-tunnel rtc-motion

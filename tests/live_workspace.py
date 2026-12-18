@@ -6,7 +6,7 @@ text documents under .build. The runner never selects existing user documents.
 """
 import argparse
 import asyncio
-from contextlib import closing, nullcontext
+from contextlib import nullcontext
 import json
 from math import ceil, floor
 import os
@@ -16,11 +16,9 @@ from tempfile import mkdtemp
 from time import monotonic
 
 from agent.actions import parse
-from agent.desktop import Desktop
-from agent.loop import Agent, Assistance
-from agent.memory import Memory
-from agent.remote import SessionModel
-from agent.vision import View
+from rtc.client import connection_options, validate_connection
+from .benchmark_desktop import Desktop
+from .rtc_bench import Boundary, benchmark_runner
 from . import desk, file_tasks, studio, workspace
 from .workspace import TASKS, Workspace
 
@@ -35,31 +33,32 @@ _DASHBOARD_CONTROLS = {"Work queue", "Save task", "Save handoff"} | {
 }
 
 
-def options(argv=None, *, headless=False):
+def options(argv=None, *, headless=False, freefall=False):
     cases = CASES if headless else LEVELS
     parser = argparse.ArgumentParser(description="Isolated WebKit page evaluation." if headless else __doc__)
     if not headless:
         parser.add_argument("--execute", action="store_true", required=True, help="authorize live Safari and TextEdit input")
-    parser.add_argument("--base-url", default=os.getenv("SKYDIVE_BASE_URL"))
-    parser.add_argument("--model", default=os.getenv("SKYDIVE_MODEL"))
-    parser.add_argument("--api-key-env", default=os.getenv("SKYDIVE_API_KEY_ENV") or "SKYDIVE_API_KEY")
+    if freefall:
+        parser.add_argument("--base-url", default=os.getenv("SKYDIVE_BASE_URL"))
+        parser.add_argument("--model", default=os.getenv("SKYDIVE_MODEL"))
+        parser.add_argument("--api-key-env", default=os.getenv("SKYDIVE_API_KEY_ENV") or "SKYDIVE_API_KEY")
+    else:
+        connection_options(parser)
     parser.add_argument("--turns", type=int, default=24)
     parser.add_argument("--seed", type=int, default=17, help="layout and data seed for generated tasks")
     parser.add_argument("--trace", action="store_true", help="show agent progress, actions and rejected attempts")
     parser.add_argument("--timeout", type=float, default=120, help="seconds per case")
     parser.add_argument("cases", nargs="*", default=list(cases), help="default: " + " ".join(cases))
     args = parser.parse_args(argv)
-    if not args.model or not args.base_url:
+    if not freefall:
+        validate_connection(parser, args)
+    elif not args.model or not args.base_url:
         parser.error("provide --model and --base-url or set SKYDIVE_MODEL and SKYDIVE_BASE_URL")
-    if args.turns < 1 or not args.timeout > 0:
+    if args.turns < 1 or not 0 < args.timeout < float("inf"):
         parser.error("--turns and --timeout must be positive")
     if set(args.cases) - cases.keys():
         parser.error("available cases: " + " ".join(cases))
     return args
-
-
-class Boundary(RuntimeError):
-    """An attempted model action exceeded the test's input boundary."""
 
 
 async def fixture_guard(*args):
@@ -100,9 +99,6 @@ class Safari(Desktop):
     document = None
     markers = ()
 
-    def __init__(self, execute):
-        super().__init__(execute=execute, overlay=False)
-
     async def __aenter__(self):
         if not FIXTURE_GUARD.is_file():
             raise RuntimeError("Run make .build/fixture-guard before native benchmarks")
@@ -117,14 +113,18 @@ class Safari(Desktop):
             raise Boundary("window_changed")
         return fixture
 
-    async def observe(self, inspection=None):
-        frames, state = await super().observe(inspection)
+    async def stream(self, tracks, progress):
+        await self.check()
+        await super().stream(tracks, progress)
+
+    async def observe(self):
+        frames, state = await super().observe()
         self.fixture = await self.check()
         return frames, state
 
     async def setup_action(self, line):
         frame = await self.latest()
-        error = await self.dispatch_and_wait(parse(line, [View(frame)]), frame)
+        error = await self.dispatch_and_wait(parse(line, []), frame)
         if error:
             raise RuntimeError("Window setup command failed")
         await asyncio.sleep(.2)
@@ -145,7 +145,7 @@ class Safari(Desktop):
                 await asyncio.sleep(.1)
 
     async def activate(self, window):
-        if self.dry_run or self.stopped.is_set() or self.paused.is_set():
+        if self.simulated or self.stopped.is_set() or self.paused.is_set():
             raise Boundary("window_changed")
         await fixture_guard("activate", window)
         await asyncio.sleep(.2)
@@ -170,7 +170,7 @@ class Safari(Desktop):
     async def open_document(self, path):
         # One new process per scratch file isolates saves from existing documents.
         await self.latest()
-        if self.dry_run or self.stopped.is_set() or self.paused.is_set():
+        if self.simulated or self.stopped.is_set() or self.paused.is_set():
             raise Boundary("window_changed")
         subprocess.run(["open", "-n", "-a", "TextEdit", str(path), "--args", "-ApplePersistenceIgnoreState", "YES"],
                        check=True, timeout=10)
@@ -232,30 +232,7 @@ class Safari(Desktop):
         return await self.dispatch_and_wait(cmd, frame)
 
 
-async def run_skydive(screen, model, name, prompt, args):
-    with closing(Memory(":memory:", name, prompt)) as memory:
-        agent = Agent(screen, model, memory, max_turns=args.turns, log=print if args.trace else lambda _: None)
-        answer = ""
-        try:
-            result = await asyncio.wait_for(agent.run(), args.timeout)
-            if isinstance(result, Assistance):
-                status = "model_stop"
-            else:
-                answer = result
-                status = "finished"
-        except Boundary as error:
-            status = "boundary_" + str(error)
-        except TimeoutError:
-            status = "timeout"
-        except RuntimeError as error:
-            status = "turn_limit" if str(error).startswith("Turn limit") else type(error).__name__
-        if args.trace:
-            for row in agent.metrics:
-                print(json.dumps({"case": name, "metrics": row}), flush=True)
-        return status, len(agent.metrics), bool(answer), answer
-
-
-async def trial(screen, model, name, args, runner=run_skydive):
+async def trial(screen, name, args, runner):
     path = None
     if name in file_tasks.LEVELS:
         folder = Path(mkdtemp(dir=".build", prefix="sample-"))
@@ -281,7 +258,7 @@ async def trial(screen, model, name, args, runner=run_skydive):
             if args.trace:
                 print("Test document", screen.document, path, flush=True)
         start = monotonic()
-        status, turns, reported, answer = await runner(screen, model, name, prompt, args)
+        status, turns, reported, answer = await runner(screen, name, prompt, args)
         try:
             state = await asyncio.to_thread(workspace.checkpoint) if workspace else None
             if path:
@@ -299,7 +276,7 @@ def result_row(name, seed, status, turns=0, seconds=0, reported=False, external=
                 reported=reported, external=external, false_positive=reported and external is False)
 
 
-async def run_cases(screen, model, args, *, browser_errors=(), runner=run_skydive):
+async def run_cases(screen, args, *, browser_errors=(), runner):
     requested = args.cases
     results = []
     for name in requested:
@@ -310,7 +287,7 @@ async def run_cases(screen, model, args, *, browser_errors=(), runner=run_skydiv
                 await screen.new_window()
                 if args.trace:
                     print("Test window", screen.owned, flush=True)
-            result = await trial(screen, model, name, args, runner)
+            result = await trial(screen, name, args, runner)
         except (OSError, subprocess.SubprocessError, RuntimeError, *browser_errors) as error:
             # The runner could not establish a valid trial. Never continue
             # posting input when window ownership or setup is uncertain.
@@ -328,15 +305,9 @@ async def run_cases(screen, model, args, *, browser_errors=(), runner=run_skydiv
     return 0 if totals["success"] == len(requested) else 1
 
 
-def inference_client(args):
-    return SessionModel(args.base_url, args.model, os.getenv(args.api_key_env))
-
-
-async def main(args):
-    model = inference_client(args)
-    print("Foreground evaluation. Sending all displays to", model.url.hostname, flush=True)
-    async with Safari(execute=args.execute) as screen:
-        return await run_cases(screen, model, args)
+async def main(args, desktop=Safari):
+    async with benchmark_runner(args) as runner, desktop(execute=args.execute) as screen:
+        return await run_cases(screen, args, runner=runner)
 
 
 if __name__ == "__main__":

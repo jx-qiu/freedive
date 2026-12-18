@@ -56,7 +56,7 @@ The [native adapter](../../tests/freefall_native.py) runs Freefall’s planner i
 
 ## Try the comparison today
 
-[Prepare your terminal](../benchmarks.md#prepare-your-terminal) and [install WebKit](../benchmarks.md#offscreen-webkit). Use an HTTP base URL ending in `/v1` on loopback. The server must support both Freefall’s Chat Completions requests and the [freedive gateway](../gateway.md). Today’s freedive client uses persistent sessions, so these commands produce new measurements.
+[Prepare your terminal](../benchmarks.md#prepare-your-terminal) and [install WebKit](../benchmarks.md#offscreen-webkit). Use the same model for both runners. Freedive connects to the [embedded agent](../gateway.md) over WebRTC. Freefall’s own provider sends Chat Completions requests to a loopback HTTP address ending in `/v1`. If vLLM runs remotely, forward its HTTP port separately for Freefall. Replace the example base URL and served model name below. If the HTTP service requires a key, pass `--api-key-env NAME` to the Freefall commands with the name of an exported variable that holds it. These commands produce new measurements.
 
 Run from the repository root. Skip the first three lines if the pinned Freefall source is already in `.build/upstream`.
 
@@ -73,16 +73,21 @@ unset FREEFALL_VLLM_BASE_URL SKYDIVE_REASONING
 Check that the adapter tests pass without skips. Run the two WebKit groups for each agent. Each invocation prints per-case results and a summary, with a nonzero exit status if any case fails.
 
 ```sh
-for runner in freefall_bench headless; do
-  .venv/bin/python -m tests."$runner" --seed 17 --trace
-  .venv/bin/python -m tests."$runner" --seed 42 --trace \
+run_webkit_comparison_cases() {
+  "$@" --seed 17 --trace
+  "$@" --seed 42 --trace \
     studio-pick studio-drag studio-hold studio-pattern studio-compose \
     desk-pin desk-note desk-inbox desk-sync desk-book desk-match
-done
+}
+
+run_webkit_comparison_cases .venv/bin/python -m tests.freefall_bench \
+  --base-url http://127.0.0.1:8000/v1 --model DeepSeek-V4.1-Flash-1214
+run_webkit_comparison_cases .venv/bin/python -m tests.headless
 ```
 
 For the optional native Freefall run, follow the [native Mac setup](../benchmarks.md#native-mac) in the same terminal. **This uses your real pointer and keyboard.** The adapter masks pixels outside the visible test area and sends the chosen display to the model. Use a clean desktop, hide sensitive content and run one instance at a time.
 
 ```sh
-.venv/bin/python -m tests.freefall_native --execute --trace --seed 17
+.venv/bin/python -m tests.freefall_native --execute --trace --seed 17 \
+  --base-url http://127.0.0.1:8000/v1 --model DeepSeek-V4.1-Flash-1214
 ```

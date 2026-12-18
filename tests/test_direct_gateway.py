@@ -21,7 +21,6 @@ class DirectRendererTests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(Image.Image, "save", side_effect=AssertionError("image encoded")))
         self.enterContext(patch("base64.b64encode", side_effect=AssertionError("base64 encoded")))
         self.engine = Engine.__new__(Engine)
-        self.engine.models = SimpleNamespace(is_base_model=lambda name: name == "test")
         self.template = Mock(side_effect=self.tokenize)
         self.engine.tokenizer = SimpleNamespace(
             apply_chat_template=self.template, bos_token_id=0, eos_token_id=1,
@@ -37,7 +36,7 @@ class DirectRendererTests(unittest.IsolatedAsyncioTestCase):
         return [0, 8, 5, 7]
 
     async def render(self, images, values, *, first=True):
-        message = dict(model="test", system="rules", prefix="goal", prompt="now", images=images, vision=values)
+        message = dict(system="rules", prefix="goal", prompt="now", images=images, vision=values)
         return await self.engine.render(message, first)
 
     async def test_template_gets_only_placeholders_but_renderer_gets_original_images(self):
@@ -63,6 +62,31 @@ class DirectRendererTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(second, a.native)
         self.assertEqual(prompt["multi_modal_uuids"]["image"],
                          ["freedive-pixels-" + b.digest, "freedive-pixels-" + a.digest])
+
+    async def test_plan_and_summary_use_native_text_only_template(self):
+        prompt = await self.engine.render(dict(system="rules", prefix="", prompt="goal",
+                                               images=[], vision=[]), first=True)
+        self.template.assert_called_once_with([
+            {"role": "system", "content": "rules"},
+            {"role": "user", "content": [{"type": "input_text", "text": "goal"}]},
+        ], tokenize=True, image_order=[], thinking=False, enable_thinking=False,
+           reasoning_effort="none", add_generation_prompt=True)
+        self.assertEqual(prompt, {"prompt_token_ids": [0, 8, 5, 7]})
+
+    async def test_replace_bos_without_moving_visual_placeholders(self):
+        original = {"prompt_token_ids": [0, 8, 5, 7], "mm_placeholders": {"image": [2]}}
+        self.process.side_effect = None
+        self.process.return_value = original
+        # Three displays (one unchanged), a detail and a historical image.
+        image = RGB(Image.new("RGB", (2, 2)))
+        prompt = await self.render([None] + [image.digest] * 4, [image] * 4, first=False)
+        parts = self.template.call_args.args[0][0]["content"]
+        self.assertIn("Image 1 unchanged", parts[1]["text"])
+        self.assertEqual([part["type"] for part in parts].count("input_image"), 4)
+        self.assertIn("Image 5:", parts[-3]["text"])
+        self.assertEqual(prompt["prompt_token_ids"], [1, 8, 5, 7])
+        self.assertEqual(prompt["mm_placeholders"], original["mm_placeholders"])
+        self.assertEqual(original["prompt_token_ids"][0], 0)
 
     async def test_embedding_batch_matches_slot_order_and_uses_separate_cache_keys(self):
         a = dict(image_embeds="A", llm_grid=(1, 3))
@@ -179,7 +203,6 @@ class BackendTests(unittest.IsolatedAsyncioTestCase):
         stats = {}
         item, = vision.select([None, self.card], stats)
         self.assertIs(item, self.card)
-        self.assertEqual(stats["rgb_bytes_sent"], 0)
         self.assertEqual(stats["vision_path"], "pixels")
         self.assertEqual(vision.select([None], stats), [])
         self.assertEqual(stats["vision_path"], "unchanged")
@@ -222,7 +245,6 @@ class BackendTests(unittest.IsolatedAsyncioTestCase):
         stats = {}
         item, = pipeline.select([self.card], stats)
         self.assertIs(item, result)
-        self.assertEqual(stats["rgb_bytes_sent"], 0)
         self.assertEqual(stats["vision_path"], "embed")
 
 
@@ -262,7 +284,6 @@ class OverlapTests(unittest.IsolatedAsyncioTestCase):
         stats = {}
         self.assertEqual(self.vision.select([self.blue], stats), [{"image_digest": self.blue.digest}])
         self.assertEqual(stats["vision_superseded"], 1)
-        self.assertEqual(stats["rgb_bytes_sent"], 0)
         self.assertEqual(stats["speculative_bytes"], self.red.nbytes + self.blue.nbytes)
 
     async def test_duplicate_candidates_share_work_and_preserve_display_order(self):

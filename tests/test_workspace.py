@@ -4,43 +4,108 @@ import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr
 from copy import deepcopy
-from io import StringIO
+from io import BytesIO, StringIO
 import json
 from pathlib import Path
 import re
+from tempfile import TemporaryDirectory
 from unittest import IsolatedAsyncioTestCase, TestCase
 from unittest.mock import AsyncMock, Mock, patch
 from urllib.error import HTTPError
 from urllib.parse import urljoin
 from urllib.request import urlopen
 
-from agent.actions import Command
-from agent.desktop import Desktop
-from agent.vision import Screen
+import av
+from aiohttp import ClientResponseError
+from aiohttp.test_utils import TestServer
+from PIL import Image
+
+from agent.actions import Command, native_line
+from rtc.media import VideoTrack, decode_meta
+from server.service import app_for
+from tests.benchmark_desktop import Desktop
+from tests.rtc_bench import Progress, benchmark_runner, fixture_command
 from tests.headless import WebKit
 from tests.latency import MaskedSafari
-from tests.live_workspace import Boundary, LEVELS, Safari, options, run_cases, run_skydive
-from tests.test_loop import Model, jpeg
+from tests.live_workspace import Boundary, LEVELS, Safari, main, options, run_cases
+from tests.test_loop import Model, pixels
 from tests import desk, file_tasks, studio
 from tests.workspace import CASES, TASKS, Workspace
 
 
+def png(color, size=(1280, 800)):
+    data = BytesIO()
+    Image.new("RGB", size, color).save(data, "PNG")
+    return data.getvalue()
+
+
 class HeadlessTests(IsolatedAsyncioTestCase):
+    async def trial(self, *turns):
+        token = Path(self.enterContext(TemporaryDirectory())) / "token"
+        token.write_text("fixture")
+        model = self.model = Model(*turns)
+        model.model = "scripted"
+        server = TestServer(app_for("fixture", lambda mode: model))
+        self.addAsyncCleanup(server.close)
+        await server.start_server()
+        args = options(["--url", str(server.make_url("/rtc").with_scheme("ws")), "--token-file", str(token),
+                        "--timeout", "10", "--turns", str(len(turns))], headless=True)
+        screen = WebKit(None)
+        self.page = screen.page = Mock(screenshot=AsyncMock(return_value=png("red")),
+                                       mouse=AsyncMock(), keyboard=AsyncMock())
+        async with benchmark_runner(args) as run:
+            return await run(screen, "test", "Read the document", args)
+
+    async def test_native_setup_requires_successful_authentication(self):
+        token = Path(self.enterContext(TemporaryDirectory())) / "token"
+        token.write_text("wrong")
+        model = Model()
+        model.model = "scripted"
+        server = TestServer(app_for("fixture", lambda mode: model))
+        self.addAsyncCleanup(server.close)
+        await server.start_server()
+        args = options(["--url", str(server.make_url("/rtc").with_scheme("ws")),
+                        "--token-file", str(token), "--execute", "focus"])
+        desktop = Mock()
+        with self.assertRaises(ClientResponseError) as error:
+            await main(args, desktop)
+        self.assertEqual(error.exception.status, 401)
+        desktop.assert_not_called()
+
     async def test_assistance_is_not_an_accepted_answer(self):
-        args = options(["--base-url", "http://localhost:8000/v1", "--model", "fixture"], headless=True)
-        screen = Screen()
-        screen.dry_run = False
-        screen.push(1, jpeg())
-        result = await run_skydive(screen, Model(["stop Please unlock the document."]),
-                                   "test", "Read the document", args)
+        result = await self.trial(["stop Finished · everything went well"])
         self.assertEqual(result, ("model_stop", 1, False, ""))
 
+    async def test_page_pixels_and_gestures_cross_the_embedded_session(self):
+        result = await self.trial(["click 1 21 55\ntype hello world"], ["done Verified"])
+        self.assertEqual(result, ("finished", 2, True, "Verified"))
+        self.page.mouse.click.assert_awaited_once_with(21, 55, click_count=1)
+        self.page.keyboard.insert_text.assert_awaited_once_with("hello world")
+        _, prompt, images = self.model.requests[0]
+        self.assertIn("Read the document", prompt)
+        self.assertGreater(images[0].image.getpixel((0, 0))[0], 240)
+
+    async def test_boundary_prevents_later_commands_in_a_batch(self):
+        result = await self.trial(["press cmd+w\ntype unsafe"], ["done Wrong"])
+        self.assertEqual(result, ("boundary_shortcut", 1, False, ""))
+        self.page.keyboard.press.assert_not_awaited()
+        self.page.keyboard.insert_text.assert_not_awaited()
+
+    async def test_no_completion_at_turn_limit(self):
+        for command in (".", "click 1 21 55"):
+            result = await self.trial([command])
+            self.assertEqual(result, ("turn_limit", 1, False, ""))
+
     def test_only_browser_cases_can_run_headless_and_live_requires_opt_in(self):
-        args = ["--base-url", "http://localhost:8000/v1/responses", "--model", "fixture"]
+        args = ["--url", "ws://localhost:8100/rtc"]
         web = options(args, headless=True)
         self.assertEqual(web.cases, list(CASES | studio.CASES | desk.CASES))
         self.assertEqual(options([*args, "--execute"]).cases, list(LEVELS))
         with redirect_stderr(StringIO()):
+            with self.assertRaises(SystemExit):
+                options(["--url", "ws://example.org/rtc"], headless=True)
+            with self.assertRaises(SystemExit):
+                options(["--base-url", "http://localhost:8000/v1", "--model", "fixture"], headless=True)
             with self.assertRaises(SystemExit):
                 options([*args, "file-read"], headless=True)
             with self.assertRaises(SystemExit):
@@ -62,12 +127,11 @@ class HeadlessTests(IsolatedAsyncioTestCase):
 
     async def test_observations_return_fresh_frames_without_input(self):
         screen = WebKit(None)
-        screen.page = Mock(screenshot=AsyncMock(side_effect=[jpeg("red"), jpeg("blue")]))
-        with patch("tests.headless.asyncio.sleep"):
-            (first,), _ = await screen.observe()
-            (second,), state = await screen.observe()
+        screen.page = Mock(screenshot=AsyncMock(side_effect=[png("red"), png("blue")]))
+        (first,), _ = await screen.observe()
+        (second,), state = await screen.observe()
         self.assertEqual((first.seq, second.seq), (1, 2))
-        self.assertNotEqual(first.source, second.source)
+        self.assertNotEqual(first.pixels, second.pixels)
         self.assertEqual(state["pending"], 0)
 
     async def test_cancelled_hold_releases_pointer(self):
@@ -87,8 +151,8 @@ class LiveBoundaryTests(IsolatedAsyncioTestCase):
         self.screen = Safari(execute=True)
         self.screen.owned, self.screen.workspace = 37, Mock()
         self.screen.markers = {"Work queue"}
-        self.screen.push(3, jpeg("red"), display_id=4)
-        self.screen.push(2, jpeg("blue"), display_id=9)
+        self.screen.push(3, pixels("red"), display_id=4)
+        self.screen.push(2, pixels("blue"), display_id=9)
         # The fixture occupies a portion of a Retina display above and left
         # of the main display. One small panel covers part of that portion.
         self.screen.displays = {
@@ -99,6 +163,22 @@ class LiveBoundaryTests(IsolatedAsyncioTestCase):
                             covers=[[-90, -60, -70, -20]])
         self.guard = self.enterContext(patch("tests.live_workspace.fixture_guard", return_value=self.fixture))
         self.send = self.screen.dispatch_and_wait = AsyncMock(return_value=None)
+
+    def test_guarded_gestures_round_trip_native_coordinates(self):
+        frame = self.screen.frames[9]
+        for verb, args in (("drag", (50, 80, 120, 123)), ("hold", (50, 70, "left", 150)),
+                           ("scroll", (50, 70, -22, 0)), ("move", (0, 0)), ("double", (5, 8))):
+            line = native_line(Command(verb, args, "", 9))
+            self.assertEqual(fixture_command(line, 9, frame), Command(verb, args, line, 9))
+        for line in ("hold mouse 50 70 left", "click 50 70 right", "drag 50 80 320 109", "move -1 70",
+                     "scroll 60 80 -1 4097", "hold mouse 50 70 left 5001", "move x 70"):
+            with self.assertRaises(Boundary):
+                fixture_command(line, 9, frame)
+        with self.assertRaisesRegex(Boundary, "display_changed"):
+            fixture_command("click 50 70", 4, frame)
+        for line in ("hold cmd", "hold a 500", "release a"):
+            with self.assertRaisesRegex(Boundary, "outside_workspace"):
+                fixture_command(line, None, frame)
 
     async def test_timed_hold_checked_before_dispatch(self):
         cmd = Command("hold", (80, 100, "left", 250), "", 9)
@@ -125,6 +205,37 @@ class LiveBoundaryTests(IsolatedAsyncioTestCase):
             screen.owned = 38
             with self.assertRaises(Boundary):
                 await screen.observe()
+
+    async def test_masked_video_preserves_capture_time_and_only_confirms_fresh_inputs(self):
+        screen = MaskedSafari(execute=True)
+        screen.owned, screen.workspace = 37, Mock()
+        screen.displays = self.screen.displays
+        frames = tuple(self.screen.frames.values())
+        tracks = {d: VideoTrack() for d in screen.displays}
+        progress = Progress(through=2, finished=15, cursor=[4, 25, 30])
+        # A slow guard may see the same cached video twice before receiving a heartbeat.
+        def sample(seq, confirmed):
+            return frames, dict(video={d: dict(seq=seq, captured=10, confirmed=confirmed,
+                                              held=[], pending=0, cursor=[9, 60, 85])
+                                       for d in screen.displays})
+        states = [sample(7, 12), sample(7, 12), sample(10, 16), Boundary("page_changed")]
+        with patch.object(Desktop, "observe", side_effect=states), self.assertRaises(Boundary):
+            await screen.stream(tracks, progress)
+        for d, track in tracks.items():
+            decoder = av.CodecContext.create("h264", "r")
+            for seq, confirmed, through in ((1, 12, 0), (2, 16, 2)):
+                picture, = decoder.decode(await asyncio.wait_for(track.recv(), 1))
+                meta = decode_meta(picture)
+                self.assertEqual((meta["seq"], meta["captured"], meta["confirmed"], meta["through"]),
+                                 (seq, 10, confirmed, through))
+                self.assertEqual(meta["cursor"], [9, 60, 85])
+                image = picture.to_image()
+                self.assertLess(max(abs(x - 112) for x in image.getpixel((160, 100))), 8)
+                if d == 9:
+                    self.assertGreater(image.getpixel((100, 100))[2], 230)
+                else:
+                    self.assertLess(image.getextrema()[0][1], 120)
+            track.stop()
 
     async def test_private_marker_and_focus_guard_never_appear_in_observations(self):
         frames = tuple(self.screen.frames.values())
@@ -178,7 +289,7 @@ class LiveBoundaryTests(IsolatedAsyncioTestCase):
         self.screen.new_window = AsyncMock(side_effect=TimeoutError)
         args = Mock(cases=["studio-drag", "complete"], seed=42, trace=False)
         with patch("builtins.print") as output:
-            self.assertEqual(await run_cases(self.screen, None, args), 1)
+            self.assertEqual(await run_cases(self.screen, args, runner=AsyncMock()), 1)
         row, totals = [json.loads(call.args[0]) for call in output.call_args_list]
         self.assertEqual((row["case"], row["status"], row["external"]), ("studio-drag", "fixture_error", None))
         self.assertEqual(totals, dict(requested=2, cases=1, skipped=1, ungraded=1, success=0, reported=0,

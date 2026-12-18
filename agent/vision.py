@@ -3,7 +3,7 @@
 import asyncio
 from collections import deque
 from collections.abc import Callable
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from functools import cached_property
 from hashlib import sha256
 from io import BytesIO
@@ -104,32 +104,23 @@ class Frame:
     thumbnail: Image.Image
     captured: float | None  # Native session clock shared with command results.
     local_time: float  # Local receipt time minus native encoding time.
-    source: bytes = field(repr=False)
     display_id: int = 0
     encoding_ms: float = 0
-    view_size: tuple[int, int] | None = None
-    detail: bytes | None = field(default=None, repr=False)
     # Keep only the normal view and the most recent inspection for this image.
-    views: dict[str, tuple[tuple[int, ...], bytes | RGB]] = field(default_factory=dict, repr=False)
+    views: dict[str, tuple[tuple[int, ...], RGB]] = field(default_factory=dict, repr=False)
     native: NativePixels | None = field(default=None, repr=False)
 
     def cache_rgb(self, preview: Image.Image):
         self.views["full"] = ((0, 0, *self.size, *preview.size), RGB(preview, take_ownership=True))
 
     @classmethod
-    def decode(cls, seq, jpeg, *, display_id=0, captured=None, encoding_s=0,
-               previous=None, received=None):
-        local_time = (monotonic() if received is None else received) - encoding_s
-        # Reuse identical frames without repeating image processing.
-        if previous and previous.display_id == display_id and previous.source == jpeg:
-            return replace(previous, seq=seq, captured=captured, local_time=local_time,
-                           encoding_ms=round(encoding_s * 1000, 2))
-        with Image.open(BytesIO(jpeg)) as image:
-            if image.format != "JPEG" or image.width * image.height > 16_000_000:
-                raise ValueError("Bad source frame")
-            rgb = image.convert("RGB")
-        thumb = rgb.resize(THUMBNAIL_SIZE, Image.Resampling.BILINEAR).convert("L")
-        return cls(seq, rgb.size, rgb, thumb, captured, local_time, jpeg, display_id,
+    def from_image(cls, seq: int, image: Image.Image, *, display_id=0, captured=None, encoding_s=0):
+        if image.mode != "RGB":
+            raise ValueError("Expected RGB pixels")
+        local_time = monotonic() - encoding_s
+        pixels = image.copy()
+        thumb = pixels.resize(THUMBNAIL_SIZE, Image.Resampling.BILINEAR).convert("L")
+        return cls(seq, pixels.size, pixels, thumb, captured, local_time, display_id,
                    encoding_ms=round(encoding_s * 1000, 2))
 
     @property
@@ -209,12 +200,14 @@ class Screen:
     async def cancel_inputs(self):
         """Release held input and discard any commands still waiting to run."""
 
-    def push(self, seq: int, jpeg: bytes, *, display_id=0, captured: float | None = None, encoding_s: float = 0):
+    def push(self, seq: int, image: Image.Image, *, display_id=0, captured: float | None = None,
+             encoding_s: float = 0):
         previous = self.frames.get(display_id)
         if previous and seq <= previous.seq:
             return
-        self.frames[display_id] = Frame.decode(seq, jpeg, display_id=display_id, previous=previous,
-                                               captured=captured, encoding_s=encoding_s)
+        self.frames[display_id] = Frame.from_image(
+            seq, image, display_id=display_id, captured=captured, encoding_s=encoding_s
+        )
         self.updated.set()
 
     async def act(self, command, observed: Frame):
@@ -239,7 +232,7 @@ class Screen:
             raise TimeoutError(f"Timed out after {timeout:g}s waiting for the first display frame") from None
         raise RuntimeError(self.reason)
 
-    async def observe(self, inspection=None) -> tuple[tuple[Frame, ...], dict | None]:
+    async def observe(self) -> tuple[tuple[Frame, ...], dict | None]:
         await self.latest()
         return tuple(self.frames.values()), None
 
@@ -254,19 +247,7 @@ class View:
         self.box = box or (0, 0, *frame.size)
         self.is_detail = box is not None
         l, t, r, b = self.box
-        if frame.source and frame.view_size is not None and not self.is_detail:
-            self.size = frame.view_size
-            self.image = frame.source
-            return
         self.size = fit(r - l, b - t, budget)
-        if frame.pixels is None and frame.native is None:
-            if frame.detail is None:
-                raise UnavailableTarget("Inspection unavailable")
-            self.image = frame.detail
-            return
-        if self.size == frame.size and frame.source:
-            self.image = frame.source
-            return
         slot = "inspection" if self.is_detail else "full"
         key = (*self.box, *self.size)
         cached = frame.views.get(slot)
@@ -278,12 +259,8 @@ class View:
             src = src.crop(self.box)
         if self.size != src.size:
             src = src.resize(self.size, Image.Resampling.LANCZOS)
-        self.image = _jpeg(src) if frame.source else RGB(src, take_ownership=True)
+        self.image = RGB(src, take_ownership=True)
         frame.views[slot] = key, self.image
-
-    @property
-    def jpeg(self) -> bytes:
-        return self.image.jpeg if isinstance(self.image, RGB) else self.image
 
     def point(self, x: int, y: int):
         w, h = self.size
@@ -313,11 +290,7 @@ class PastView:
     turn: int
     number: int
     thumbnail: Image.Image
-    image: bytes | RGB
-
-    @property
-    def jpeg(self) -> bytes:
-        return self.image.jpeg if isinstance(self.image, RGB) else self.image
+    image: RGB
 
 
 class Keyframes:

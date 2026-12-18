@@ -11,7 +11,7 @@ CLIENT = ROOT / ".build/native/debug/SkydiveClient"
 async def _launch(binary, *args, **kwargs):
     if not binary.is_file():
         raise RuntimeError(f"Build {binary.name} first (see Makefile)")
-    # Never pass the model credential to the capture process.
+    # Only pass the environment needed by the Mac helper.
     env = {k: os.environ[k] for k in ("HOME", "TMPDIR", "PATH", "LANG", "USER") if k in os.environ}
     return await asyncio.create_subprocess_exec(binary, *args, env=env, **kwargs)
 

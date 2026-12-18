@@ -53,9 +53,10 @@ final class VideoOutput {
         self.fixture = fixture
         self.inputs = inputs
         let encoders = try captures.map { try VideoEncoder(display: $0.display) }
-        let displays = captures.map {
-            let d = $0.display
-            return ["id": Int(d.id), "shotWidth": d.shotWidth, "shotHeight": d.shotHeight]
+        let displays = captures.map { capture -> [String: Any] in
+            let d = capture.display
+            return ["id": d.id, "x": d.x, "y": d.y, "width": d.width, "height": d.height,
+                    "shotWidth": d.shotWidth, "shotHeight": d.shotHeight]
         }
         send(["event": "layout", "displays": displays])
         tasks.append(Task {
@@ -132,7 +133,7 @@ final class VideoOutput {
             ]
             fields["cursor"] = state.cursor
             await withCheckedContinuation { continuation in
-                send(fields, images: [unit.bytes]) { continuation.resume() }
+                send(fields, payload: unit.bytes) { continuation.resume() }
             }
         }
     }

@@ -49,7 +49,7 @@ The WebRTC client writes turn metrics on the Mac. By default the server keeps ta
 | Server `DIR/tasks.sqlite` | `FREEDIVE_STATE_DIR=DIR` | Task history, typed strings, notes, summaries and virtual files |
 | Server `DIR/runs/` and `DIR/metrics.jsonl` | `FREEDIVE_STATE_DIR=DIR` and `FREEDIVE_TRACE=1` | Per-request screenshots, instructions, model replies and turn metrics |
 
-Git ignores `.state/`. Keep it out of bug reports and shared archives. It may also contain your access token and old [direct-mode runs](development.md#read-a-run). Removing local metrics leaves remote records untouched.
+Git ignores `.state/`. Keep it out of bug reports and shared archives. It may also contain your access token. Removing local metrics leaves remote records untouched.
 
 ## Configuration
 
@@ -66,7 +66,7 @@ Run `make live SKYDIVE_TIMEOUT=300` to limit each instruction to five minutes of
 
 By default the server encodes new frames on the GPU while the model generates commands. Use `make live FREEDIVE_VISION=prepare` for background CPU preprocessing or `make live FREEDIVE_VISION=pixels` for on-demand RGB input. See [the measurements and tradeoffs](vision.md).
 
-The embedded WebRTC service gets its model name from vLLM. Only [direct CLI and benchmark runs](gateway.md#configure-the-mac-for-direct-comparisons) use `SKYDIVE_BASE_URL` and `SKYDIVE_MODEL`. If the gateway requires a key for those runs, export `SKYDIVE_API_KEY` or set `SKYDIVE_API_KEY_ENV` to the variable holding the key. The WebRTC token is a separate credential.
+The WebRTC service reads the model name from vLLM. The [freedive benchmarks](benchmarks.md#prepare-your-terminal) use the same signaling URL, token file and vision settings as live sessions.
 
 ## Command line
 

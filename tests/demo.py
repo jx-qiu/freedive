@@ -2,14 +2,17 @@
 import asyncio
 import base64
 from contextlib import closing
+from io import BytesIO
 import json
+
+from PIL import Image
+
 from agent.actions import Command, native_line
-from agent.desktop import ROOT, _launch, _reap
 from agent.loop import Agent
 from agent.memory import Memory
-from agent.remote import SessionModel
+from agent.native import ROOT, _launch, _reap
 from agent.vision import Frame, Screen
-from .demo_server import demo_server
+from .demo_model import DemoModel
 
 FIXTURE = ROOT / ".build/fixture"
 GOAL = 'Search the team directory for "Jev". Verify the filtered search result heading before finishing.'
@@ -60,7 +63,8 @@ class Fixture(Screen):
                 data = await self._rpc(op="frame")
                 self.result = data["result"]
                 seq += 1
-                self.push(seq, base64.b64decode(data["jpeg"]))
+                with Image.open(BytesIO(base64.b64decode(data["png"])), formats=["PNG"]) as image:
+                    self.push(seq, image.convert("RGB"))
                 await asyncio.sleep(.1)
         except Exception:
             self.stop("Test window closed or capture unavailable")
@@ -72,9 +76,9 @@ class Fixture(Screen):
 
 
 async def main():
-    print("Offline · scripted vLLM gateway · only the test window")
-    async with demo_server() as url, Fixture() as screen:
-        model = SessionModel(url, "fixture-script")
+    print("Offline · scripted inference · only the test window")
+    async with Fixture() as screen:
+        model = DemoModel()
         with closing(Memory(":memory:", "demo", GOAL, budget=160)) as memory:
             async with asyncio.timeout(30):
                 await Agent(screen, model, memory).run()

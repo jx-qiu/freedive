@@ -1,6 +1,5 @@
-"""Drive real WebSockets with synthetic JPEGs and an in-memory engine."""
+"""Exercise the embedded agent with RGB observations and a scripted engine."""
 import asyncio
-import base64
 from contextlib import aclosing, closing
 import json
 from pathlib import Path
@@ -9,16 +8,14 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
-from websockets.asyncio.server import serve
-
 from agent.loop import Agent, PLAN, SUMMARY, SYSTEM
 from agent.memory import Memory
-from agent.persistent import ActionSession, GatewayError
-from agent.remote import SessionModel
+from agent.persistent import ActionSession, GatewayError, InferenceModel
 from agent.trace import RunTrace
-from agent.vision import Screen
-from gateway.skydive_gateway import Engine, serve_session
-from tests.test_loop import jpeg
+from agent.vision import RGB, Screen
+from gateway.embedded import EmbeddedModel
+from gateway.skydive_gateway import Engine, Gateway, serve_session
+from tests.test_loop import pixels
 
 
 class FakeEngine:
@@ -55,38 +52,27 @@ class FakeEngine:
 class SessionTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.memory = self.enterContext(closing(Memory(":memory:", "test", "Inspect the mark")))
-        self.connections = []
-        self.sockets = []
+        self.started = []
         self.script = iter([])
 
-        async def handler(ws):
-            self.assertEqual(ws.request.path, "/v1/skydive")
-            self.assertEqual(ws.request.headers["Authorization"], "Bearer synthetic")
+        def engine_for_window(state):
             engine = next(self.script)
-            self.connections.append(engine)
-            self.sockets.append(ws)
-            incoming = asyncio.Queue()
+            self.started.append(engine)
+            return engine
 
-            async def send(event):
-                await ws.send(json.dumps(event))
-
-            job = asyncio.create_task(serve_session(engine, incoming, send))
-            try:
-                async for msg in ws:
-                    incoming.put_nowait(json.loads(msg))
-            finally:
-                job.cancel()
-                await asyncio.gather(job, return_exceptions=True)
-
-        server = await self.enterAsyncContext(serve(handler, "127.0.0.1", 0))
-        port = server.sockets[0].getsockname()[1]
-        self.model = SessionModel(f"http://127.0.0.1:{port}/v1", "test", "synthetic", timeout=2)
+        self.enterContext(patch("gateway.embedded.Engine", engine_for_window))
+        config = SimpleNamespace(served_model_name="test")
+        state = SimpleNamespace(engine_client=SimpleNamespace(model_config=config))
+        self.model = EmbeddedModel(state, "pixels")
+        self.model.timeout = 2
+        self.addAsyncCleanup(self.model.vision.clear)
+        self.image = RGB(pixels())
         self.session = await self.enterAsyncContext(aclosing(ActionSession(self.model, self.memory, "summary")))
 
     async def ask(self, images, identities):
         return "".join([p async for p in self.session.stream("rules", "observation", images, identities)])
 
-    async def test_trace_reconstructs_each_model_update_and_its_exact_images(self):
+    async def test_trace_preserves_slot_order_and_links_unchanged_previews(self):
         state = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.model.trace = RunTrace(state, "session", self.memory.task_id)
         plan = FakeEngine(["Compare both images."])
@@ -96,18 +82,18 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.script = iter((plan, actions, summary))
         screen = Screen()
         screen.dry_run = False
-        screen.push(1, jpeg())
-        screen.push(1, jpeg("red"), display_id=73)
+        screen.push(1, pixels())
+        screen.push(1, pixels("red"), display_id=73)
 
-        async def observe(inspection=None):
-            if inspection:
-                screen.push(2, jpeg("black"), display_id=73)
+        async def observe():
+            if actions.updates:
+                screen.push(2, pixels("black"), display_id=73)
             return tuple(screen.frames.values()), dict(pending=0, cursor=[73, 15, 27])
 
         screen.observe = observe
         agent = Agent(screen, self.model, self.memory, plan=True, log=lambda _: None)
         self.assertEqual(await agent.run(), "Ready")
-        self.assertEqual(self.connections, [plan, actions])
+        self.assertEqual(self.started, [plan, actions])
         self.assertEqual(plan.updates[0]["system"], PLAN)
         self.assertEqual(actions.updates[0]["system"], SYSTEM)
         self.assertIn("Compare both images.", actions.updates[0]["prompt"])
@@ -130,20 +116,25 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Displays 1=320x200 2=320x200\n", records[1]["prompt"])
         self.assertNotIn("Displays ", records[2]["prompt"])
         self.assertEqual(records[4]["prompt"], "cursor 2 15 27\nCommands only.")
-        requests = [request for engine in self.connections for request in engine.updates]
+        requests = [request for engine in self.started for request in engine.updates]
         for record, message in zip(records, requests, strict=True):
             files = [directory / name for name in record["images"]]
-            for key in ("model", "system", "prefix", "prompt"):
+            self.assertEqual(record["model"], self.model.model)
+            for key in ("system", "prefix", "prompt"):
                 self.assertEqual(record[key], message[key])
-            for slot, (path, encoded) in enumerate(zip(files, message["images"], strict=True), 1):
-                if encoded is None:
+            supplied = iter(message["vision"])
+            for slot, (path, digest) in enumerate(zip(files, message["images"], strict=True), 1):
+                if digest is None:
                     self.assertIn(slot, record["reused_slots"])
                     previous = json.loads((directory / record["previous"]).read_text())
                     self.assertTrue(path.samefile(directory / previous["images"][slot - 1]))
                 else:
                     self.assertNotIn(slot, record["reused_slots"])
-                    self.assertEqual(path.read_bytes(), base64.b64decode(encoded))
-        self.assertEqual((directory / records[3]["images"][2]).read_bytes(), jpeg("red"))
+                    image = next(supplied)
+                    self.assertEqual(image.digest, digest)
+                    self.assertEqual(path.read_bytes(), image.jpeg)
+            self.assertIsNone(next(supplied, None))
+        self.assertEqual((directory / records[3]["images"][2]).read_bytes(), RGB(pixels("red")).jpeg)
         self.assertFalse(list(directory.glob("*.tmp")))
 
     async def test_trace_retains_partial_generation_when_stopped_before_any_action(self):
@@ -159,37 +150,66 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.Event().wait()
 
         engine.generate = generate
-        async with aclosing(self.session.stream("rules", "observe", [jpeg()], [1])) as stream:
+        async with aclosing(self.session.stream("rules", "observe", [self.image], [1])) as stream:
             self.assertEqual(await anext(stream), "click 1 ")
         await self.session.aclose()
         path = state / self.session.window.diagnostics["trace"]
         record = json.loads(path.read_text())
         self.assertEqual((record["status"], record["output"]), ("interrupted", "click 1 "))
-        self.assertEqual((path.parent / record["images"][0]).read_bytes(), jpeg())
+        self.assertEqual((path.parent / record["images"][0]).read_bytes(), self.image.jpeg)
+
+    async def test_failed_turn_metrics_exclude_model_text_and_engine_errors(self):
+        state = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.model.trace = RunTrace(state, "session", self.memory.task_id)
+        engine = FakeEngine([])
+        self.script = iter([engine])
+
+        async def generate():
+            await engine.pending.get()
+            part = SimpleNamespace(text="type private text", token_ids=[7], finish_reason=None)
+            yield SimpleNamespace(outputs=[part], finished=False)
+            raise ValueError("private engine details")
+
+        engine.generate = generate
+        screen = Screen()
+        screen.push(1, pixels())
+        screen.dispatch = AsyncMock()
+        agent = Agent(screen, self.model, self.memory, log=lambda _: None)
+        with self.assertLogs(level="WARNING") as logs, self.assertRaises(GatewayError):
+            await agent.run()
+        screen.dispatch.assert_not_awaited()
+        self.model.trace.flush_metrics(agent.metrics)
+        raw = (state / "metrics.jsonl").read_text()
+        self.assertNotIn("private", raw + str(logs.output))
+        entry = json.loads(raw)
+        self.assertEqual((entry["status"], entry["usage"], entry["event_types"]), ("failed", {}, {"delta": 1}))
+        trace = (state / entry["trace"]).read_text()
+        self.assertNotIn("private engine details", trace)
+        self.assertEqual(json.loads(trace)["output"], "type private text")
 
     async def test_streaming_actions_reuse_live_slots_and_finish_without_another_observation(self):
         engine = FakeEngine(["note Compare colors\nclick 2 10 10", "", "done Ready"])
         self.script = iter([engine])
         screen = Screen()
         screen.dry_run = False
-        screen.push(1, jpeg())
-        screen.push(8, jpeg("red"), display_id=73)
+        screen.push(1, pixels())
+        screen.push(8, pixels("red"), display_id=73)
         actions = []
 
-        async def observe(inspection=None):
+        async def observe():
             return tuple(screen.frames.values()), dict(held=[], pending=0, unexpected="Private detail")
 
         async def act(cmd, frame):
             actions.append(cmd)
-            screen.push(9, jpeg("black"), display_id=73)
-            asyncio.get_running_loop().call_soon(screen.push, 2, jpeg())
+            screen.push(9, pixels("black"), display_id=73)
+            asyncio.get_running_loop().call_soon(screen.push, 2, pixels())
 
         screen.observe, screen.dispatch = AsyncMock(side_effect=observe), act
 
         agent = Agent(screen, self.model, self.memory, log=lambda _: None)
         self.assertEqual(await agent.run(), "Ready")
         await asyncio.wait_for(engine.closed.wait(), 1)
-        self.assertEqual(self.connections, [engine])
+        self.assertEqual(self.started, [engine])
         self.assertEqual(screen.observe.await_count, 3)
         self.assertIn("reported: Ready", self.memory.history(1))
         first, second, third = engine.updates
@@ -208,7 +228,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             for hidden in ("Private detail", "keyboard_target", "target_visibility", "frontmost_app",
                            "changed in box", "No visible change", "Turn ", "Memory segment"):
                 self.assertNotIn(hidden, text)
-        self.assertEqual(second["images"], [None, base64.b64encode(jpeg("black")).decode()])
+        self.assertEqual(second["images"], [None, RGB(pixels("black")).digest])
         self.assertEqual(third["images"], [None, None])
         self.assertEqual([m["images_sent"] for m in agent.metrics], [2, 1, 0])
         # Immediate EOS closes the middle turn while retaining the session and both live images.
@@ -237,7 +257,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         engine.generate = generate
         screen = Screen()
         screen.dry_run = False
-        screen.push(1, jpeg())
+        screen.push(1, pixels())
         paused, unlock = asyncio.Event(), asyncio.Event()
         actions = []
 
@@ -250,7 +270,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             await unlock.wait()
             screen.unlock()
             await Screen.resume(screen)
-            screen.push(2, jpeg())  # Even identical pixels must travel after unlock.
+            screen.push(2, pixels())  # Always include the complete view after unlock.
 
         screen.dispatch, screen.resume = dispatch, resume
         agent = Agent(screen, self.model, self.memory, log=lambda _: None)
@@ -268,7 +288,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.gather(job, return_exceptions=True)
         self.assertEqual(result.message, "Please confirm the result")
         self.assertEqual(actions, ["move 1 20 30"])
-        self.assertEqual(self.connections, [engine])
+        self.assertEqual(self.started, [engine])
         first, resumed = engine.updates
         self.assertIsNone(resumed["system"])
         self.assertEqual(resumed["images"], first["images"])
@@ -296,26 +316,26 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
                                   finished=False)
 
         engine.generate = generate
-        async with aclosing(self.session.stream("rules", "first", [jpeg()], [1])) as stream:
+        async with aclosing(self.session.stream("rules", "first", [self.image], [1])) as stream:
             self.assertEqual(await anext(stream), "press a\n")
             async with asyncio.timeout(1):
                 while self.session.window.diagnostics["event_types"].get("delta", 0) < 66:
                     await asyncio.sleep(.001)
         self.assertTrue(await asyncio.wait_for(self.session.resume(), 1))
-        self.assertEqual(await self.ask([jpeg()], [1]), "press b")
-        self.assertEqual(self.connections, [engine])
+        self.assertEqual(await self.ask([self.image], [1]), "press b")
+        self.assertEqual(self.started, [engine])
         self.assertEqual(self.session.window.diagnostics["context_before"], 119)
 
-    async def test_resume_rebuilds_from_memory_only_when_socket_was_lost(self):
+    async def test_resume_rebuilds_from_memory_when_the_engine_request_expired(self):
         old, new = FakeEngine(["press a"]), FakeEngine(["press b"])
         self.script = iter([old, new])
-        await self.ask([jpeg()], [1])
+        await self.ask([self.image], [1])
         self.memory.record("sent", "press a")
         self.memory.record("interrupted", "Desktop locked")
-        await self.sockets[0].close()
+        await self.session.window.channel.aclose()
         self.assertFalse(await self.session.resume())
-        self.assertEqual(await self.ask([jpeg()], [1]), "press b")
-        self.assertEqual(self.connections, [old, new])
+        self.assertEqual(await self.ask([self.image], [1]), "press b")
+        self.assertEqual(self.started, [old, new])
         update, = new.updates
         self.assertEqual(update["system"], "rules")
         self.assertIn("Goal: Inspect the mark", update["prefix"])
@@ -326,7 +346,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
     async def test_reader_collects_usage_before_consumer_finishes_dispatch(self):
         engine = FakeEngine(["press left\npress right"])
         self.script = iter([engine])
-        async with aclosing(self.session.stream("rules", "observe", [jpeg()], [1])) as stream:
+        async with aclosing(self.session.stream("rules", "observe", [self.image], [1])) as stream:
             first = await anext(stream)
             async with asyncio.timeout(1):
                 while not self.session.window.usage:
@@ -338,7 +358,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         engine = FakeEngine(["press tab"] * 3)
         self.script = iter([engine])
         for target in (21, 21, 22):
-            await self.ask([jpeg(), jpeg(), jpeg()], [(None, 1), (target, 2)])
+            await self.ask([RGB(pixels()) for _ in range(3)], [(None, 1), (target, 2)])
         self.assertEqual(engine.updates[1]["images"][:2], [None, None])
         self.assertTrue(engine.updates[1]["images"][2])
         self.assertTrue(engine.updates[2]["images"][1])
@@ -358,12 +378,12 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
 
         summary.render = pause
         self.memory.note("earlier")
-        await self.ask([jpeg()], [1])
+        await self.ask([self.image], [1])
         summaries = []
         self.assertFalse(await self.session.boundary(summaries))
         await asyncio.wait_for(started.wait(), 1)
         self.memory.record("sent", "type later")
-        self.assertEqual(await self.ask([jpeg()], [1]), "press b")
+        self.assertEqual(await self.ask([self.image], [1]), "press b")
         self.assertEqual(self.memory.window_index, 0)
         release.set()
         await asyncio.wait_for(asyncio.shield(self.session.rollover), 1)
@@ -377,7 +397,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.session.window.diagnostics["context_before"], 23)
         self.assertTrue(await self.session.boundary(summaries))
         self.assertEqual(self.memory.window_index, 1)
-        await self.ask([jpeg()], [1])
+        await self.ask([self.image], [1])
         self.assertIn("Progress checkpoint", new.updates[0]["prefix"])
         self.assertIn("later", new.updates[0]["prefix"])
         self.assertTrue(new.updates[0]["images"][0])
@@ -389,7 +409,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         old, new = FakeEngine(["press a", "press b"]), FakeEngine(["press c"])
         self.script = iter([old, new])
         self.memory.note("first note")
-        await self.ask([jpeg()], [1])
+        await self.ask([self.image], [1])
         pending = asyncio.Event()
 
         async def summarize(system, prompt, *, metrics):
@@ -404,12 +424,12 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             stale = self.session.rollover
             await self.session.instruct("Read the label")
             self.assertTrue(stale.cancelled())
-            await self.ask([jpeg()], [1])
+            await self.ask([self.image], [1])
             self.assertIsNone(old.updates[1]["system"])
             self.assertIn("Goal: Read the label", old.updates[1]["prefix"])
             self.assertTrue(await self.session.boundary([], full=True))
         await self.session.instruct("Compare the results")
-        await self.ask([jpeg()], [1])
+        await self.ask([self.image], [1])
         self.assertEqual(self.memory.window_index, 1)
         update, = new.updates
         self.assertEqual(update["system"], "rules")
@@ -421,7 +441,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         old, new = FakeEngine(["done Ready"]), FakeEngine(["press c"])
         old.slots = new.slots = 1
         self.script = iter([old, new])
-        await self.ask([jpeg()], [1])
+        await self.ask([self.image], [1])
 
         self.memory.record("reported", "Ready")
         await self.session.instruct("Continue")
@@ -434,7 +454,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
 
         with patch.object(self.model, "complete", plan):
             await self.session.plan(PLAN, self.memory.context(), metrics=[])
-        await self.ask([jpeg()], [1])
+        await self.ask([self.image], [1])
         update, = new.updates
         self.assertEqual(update["system"], "rules")
         self.assertIn("Goal: Continue", update["prefix"])
@@ -446,7 +466,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         engine.slots = 1
         self.script = iter([engine])
         self.memory.note("progress")
-        await self.ask([jpeg()], [1])
+        await self.ask([self.image], [1])
 
         async def summary(*args, **kwargs):
             await asyncio.wait_for(engine.closed.wait(), 1)
@@ -464,7 +484,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         fresh = FakeEngine(["done ok"])
         self.script = iter([engine, summary, fresh])
         screen = Screen()
-        screen.push(1, jpeg())
+        screen.push(1, pixels())
         screen.dry_run = False
         screen.dispatch = AsyncMock(return_value=None)
         agent = Agent(screen, self.model, self.memory, log=lambda _: None)
@@ -485,23 +505,17 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         engine.limit = 20
         self.script = iter([engine])
         with self.assertRaisesRegex(GatewayError, "Initial observation"):
-            await self.ask([jpeg()], [1])
+            await self.ask([self.image], [1])
         self.assertTrue(engine.pending.empty())
 
-    async def test_model_deadlines_identify_the_phase_without_resending(self):
-        with (patch("agent.remote.connect", side_effect=TimeoutError) as connect,
-              self.assertRaisesRegex(GatewayError, "Model gateway connection timed out")):
-            await self.ask([], [])
-        connect.assert_called_once()
-
+    async def test_response_timeout_does_not_replay_the_turn(self):
         engine = FakeEngine([])
         engine.render = lambda *args, **kwargs: asyncio.Event().wait()
         self.script = iter([engine])
-        await self.session.window._open()
         self.model.timeout = .05
         with self.assertRaisesRegex(GatewayError, "Model response timed out"):
             await self.ask([], [])
-        self.assertEqual(self.connections, [engine])
+        self.assertEqual(self.started, [engine])
 
     async def test_interrupt_while_waiting_for_first_action_closes_engine(self):
         engine = FakeEngine([])
@@ -519,7 +533,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         engine.generate = slow
         self.script = iter([engine])
         screen = Screen()
-        screen.push(1, jpeg())
+        screen.push(1, pixels())
         agent = Agent(screen, self.model, self.memory, log=lambda _: None)
         job = asyncio.create_task(agent.run())
         await asyncio.wait_for(waiting.wait(), 1)
@@ -543,7 +557,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
                 cancelled.set()
 
         self.memory.note("old")
-        await self.ask([jpeg()], [1])
+        await self.ask([self.image], [1])
         with patch.object(self.model, "complete", slow):
             await self.session.boundary([])
             self.memory.instruct("New goal")
@@ -568,7 +582,6 @@ class BoundaryTests(unittest.IsolatedAsyncioTestCase):
         state = Mock()
         with patch.dict("sys.modules", {
             "vllm.engine.protocol": Mock(),
-            "vllm.entrypoints.openai.responses.protocol": Mock(),
             "vllm.sampling_params": Mock(SamplingParams=SimpleNamespace),
         }):
             Engine(state).generate()
@@ -591,40 +604,22 @@ class BoundaryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(events, ["ready", "delta", "delta", "end"])
         self.assertTrue(engine.closed.is_set())
 
-    def test_only_loopback_gateway_connections_are_supported(self):
-        for url in ("http://localhost:8000/v1", "http://localhost:8000/v1/responses",
-                    "ws://localhost:8000/v1/skydive/"):
-            self.assertEqual(SessionModel(url, "test").url.geturl(), "ws://localhost:8000/v1/skydive")
-        self.assertEqual(SessionModel("https://[::1]/v1", "test").url.geturl(), "wss://[::1]/v1/skydive")
-        for url in ("http://192.0.2.1/v1", "https://provider.invalid/v1", "http://user@localhost/v1",
-                    "ws://localhost/v1?token=secret", "ws://localhost/v1#auth", "file:///v1", "http://localhost:0/v1"):
-            with self.subTest(url=url), self.assertRaises(ValueError):
-                SessionModel(url, "test")
-        for key in ("a b", "a\nb", "x" * 4097):
-            with self.assertRaises(ValueError):
-                SessionModel("http://localhost/v1", "test", key)
+    def test_context_watermark_must_be_a_fraction(self):
         for value in (0, 1, float("nan")):
             with self.assertRaises(ValueError):
-                SessionModel("http://localhost/v1", "test", watermark=value)
+                InferenceModel("test", watermark=value)
 
-    async def test_replace_bos_without_moving_visual_placeholders(self):
-        original = {"prompt_token_ids": [0, 8, 5, 7], "mm_placeholders": {"image": [2]}}
-        engine = Engine.__new__(Engine)
-        engine.models = SimpleNamespace(is_base_model=lambda name: name == "test")
-        engine.tokenizer = SimpleNamespace(bos_token_id=0, eos_token_id=1, convert_tokens_to_ids=lambda s: 8)
-        engine.request = dict
+    async def test_gateway_installs_only_the_agent_lifespan(self):
+        original, embedded = object(), object()
+        router = SimpleNamespace(lifespan_context=original, routes=[])
+        scope = {"type": "lifespan", "app": SimpleNamespace(router=router)}
 
-        async def render(request, previous):
-            parts = request["input"][0]["content"]
-            self.assertIn("Image 1 unchanged", parts[0]["text"])
-            self.assertEqual([part["type"] for part in parts].count("input_image"), 4)
-            self.assertIn("Image 5:", parts[-3]["text"])
-            return SimpleNamespace(engine_input=original)
+        async def app(scope, receive, send):
+            self.assertIs(router.lifespan_context, embedded)
+            self.assertEqual(router.routes, [])
 
-        engine.renderer = SimpleNamespace(_render_resolved_response_inputs=render)
-        # Three displays (one unchanged), a detail and a historical image.
-        request = dict(model="test", prefix="", prompt="now", images=[None, "JPEG", "JPEG", "JPEG", "JPEG"])
-        prompt = await engine.render(request, False)
-        self.assertEqual(prompt["prompt_token_ids"], [1, 8, 5, 7])
-        self.assertEqual(prompt["mm_placeholders"], original["mm_placeholders"])
-        self.assertEqual(original["prompt_token_ids"][0], 0)
+        with (patch.dict("os.environ", FREEDIVE_TOKEN_FILE="fixture"),
+              patch("gateway.embedded.with_agent", return_value=embedded) as bind):
+            await Gateway(app)(scope, None, None)
+        bind.assert_called_once_with(original)
+        self.assertIs(router.lifespan_context, original)

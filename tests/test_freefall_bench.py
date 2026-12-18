@@ -14,7 +14,7 @@ if find_spec("freefall"):
     from tests.freefall_bench import PageBackend
     from tests.freefall_native import DisplayBackend
     from tests.live_workspace import Boundary
-    from tests.test_actions_vision import jpeg
+    from PIL import Image
 
 
 @skipUnless(find_spec("freefall"), "optional upstream Freefall checkout required")
@@ -73,7 +73,7 @@ class PageBackendTests(IsolatedAsyncioTestCase):
 @skipUnless(find_spec("freefall"), "optional upstream Freefall checkout required")
 class DisplayBackendTests(IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        self.display = DisplayFrame.decode(1, jpeg((800, 600)), display_id=3)
+        self.display = DisplayFrame.from_image(1, Image.new("RGB", (800, 600)), display_id=3)
         self.screen = Mock(act=AsyncMock(return_value=None))
         backend = DisplayBackend(self.screen, self.display)
         self.executor = backend.executor(backend, SessionClock(), live=True)
@@ -85,7 +85,7 @@ class DisplayBackendTests(IsolatedAsyncioTestCase):
         return await asyncio.to_thread(asyncio.run, self.executor.execute(cmd, self.frame))
 
     async def test_choose_display_covering_the_foreground_fixture(self):
-        other = DisplayFrame.decode(2, self.display.source, display_id=4)
+        other = DisplayFrame.from_image(2, self.display.pixels, display_id=4)
         self.screen.observe = AsyncMock(return_value=((other, self.display), {}))
         self.screen.visible_box.side_effect = lambda frame: (0, 0, 100 if frame is other else 500, 100)
         self.assertIs(await DisplayBackend.snapshot(self.screen), self.display)
@@ -94,7 +94,7 @@ class DisplayBackendTests(IsolatedAsyncioTestCase):
             await DisplayBackend.snapshot(self.screen)
 
     async def test_pointer_uses_the_observed_display_after_new_frames_arrive(self):
-        self.executor.backend.display = DisplayFrame.decode(2, self.display.source, display_id=4)
+        self.executor.backend.display = DisplayFrame.from_image(2, self.display.pixels, display_id=4)
         self.assertTrue((await self.send("click 15 87")).injected)
         cmd, frame = self.screen.act.await_args.args
         self.assertEqual(cmd.display_id, 3)

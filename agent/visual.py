@@ -104,7 +104,7 @@ class VisualPipeline:
                 outside_ms = (max(0, lo - entry.start) + max(0, entry.end - hi)) * 1000
                 duration = entry.prepare_ms if path == "patch" else entry.encode_ms
                 overlap += max(0, duration - outside_ms)
-        stats.update(vision_path=path, rgb_bytes_sent=0, speculative_bytes=self.background_bytes,
+        stats.update(vision_path=path, speculative_bytes=self.background_bytes,
                      vision_wait_ms=round((monotonic() - start) * 1000, 2),
                      vision_encode_ms=round(sum(r.encode_ms for r in records.values()), 2),
                      vision_prepare_ms=round(sum(r.prepare_ms for r in records.values()), 2),

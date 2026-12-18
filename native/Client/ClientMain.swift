@@ -17,10 +17,9 @@ struct ClientMain {
             exit(recording && posting && monitoring ? 0 : 1)
         }
 
-        let modes = ["--execute", "--preview", "--fixture", "--controller",
-                     "--stream", "--stream-preview", "--stream-fixture"]
+        let modes = ["--controller", "--stream", "--stream-preview", "--stream-fixture"]
         guard let mode = args.first, modes.contains(mode),
-              args.count == 1 || (["--execute", "--stream"].contains(mode) && Array(args.dropFirst()) == ["--overlay"]) else {
+              args.count == 1 || (mode == "--stream" && Array(args.dropFirst()) == ["--overlay"]) else {
             fputs("Usage: SkydiveClient doctor | \(modes.joined(separator: " | "))\n", stderr)
             exit(2)
         }
@@ -44,8 +43,8 @@ struct ClientMain {
             }, receive: panel.present, close: close)
             return
         }
-        let client = Client(live: mode == "--execute" || mode == "--stream", fixture: mode.hasSuffix("fixture"),
-                            overlay: args.contains("--overlay"), streaming: mode.hasPrefix("--stream"))
+        let client = Client(live: mode == "--stream", fixture: mode == "--stream-fixture",
+                            overlay: args.contains("--overlay"))
         serve(start: client.start, receive: client.receive, close: client.close)
     }
 

@@ -5,9 +5,13 @@ python -m tests.headless --trace --seed 17 [focus studio-pick ...].
 Only synthetic page pixels are sent to the configured vision model.
 """
 import asyncio
+from io import BytesIO
+
+from PIL import Image
 
 from agent.vision import Screen
-from .live_workspace import Boundary, inference_client, options, run_cases, run_skydive
+from .live_workspace import options, run_cases
+from .rtc_bench import Boundary, benchmark_runner, stream_pixels
 
 
 KEYS = dict(tab="Tab", enter="Enter", space="Space", escape="Escape", backspace="Backspace",
@@ -21,7 +25,9 @@ for key in ("left", "right"):
 
 class WebKit(Screen):
     """One synthetic display contains the isolated page."""
-    dry_run = False
+    simulated = True
+    viewport = dict(width=1280, height=800)
+    displays = {1: dict(id=1, shotWidth=viewport["width"], shotHeight=viewport["height"])}
     document = None
     owned = 1
     context = None
@@ -36,7 +42,7 @@ class WebKit(Screen):
     async def load(self, workspace, header):
         if self.context:
             await self.context.close()
-        self.context = await self.browser.new_context(viewport=dict(width=1280, height=800),
+        self.context = await self.browser.new_context(viewport=self.viewport,
                                                      service_workers="block", accept_downloads=False)
 
         async def local_only(route):
@@ -51,10 +57,12 @@ class WebKit(Screen):
         await self.page.goto(workspace.url)
         self.current = None
 
-    async def observe(self, inspection=None):
-        await asyncio.sleep(.08)
-        jpeg = await self.page.screenshot(type="jpeg", quality=90)
-        self.push(self.current.seq + 1 if self.current else 1, jpeg)
+    stream = stream_pixels
+
+    async def observe(self):
+        png = await self.page.screenshot(type="png")
+        with Image.open(BytesIO(png)) as image:
+            self.push(self.current.seq + 1 if self.current else 1, image.convert("RGB"), display_id=1)
         return (self.current,), dict(pending=0)
 
     async def dispatch(self, cmd, frame):
@@ -87,14 +95,14 @@ class WebKit(Screen):
             raise Boundary("outside_workspace")
 
 
-async def run_webkit(model, args, runner=run_skydive):
+async def run_webkit(args, runner):
     from playwright.async_api import Error, async_playwright
 
     async with async_playwright() as playwright:
         screen = WebKit(playwright)
 
         try:
-            return await run_cases(screen, model, args, browser_errors=(Error,), runner=runner)
+            return await run_cases(screen, args, browser_errors=(Error,), runner=runner)
         finally:
             if screen.context:
                 await screen.context.close()
@@ -103,9 +111,8 @@ async def run_webkit(model, args, runner=run_skydive):
 
 
 async def main(args):
-    model = inference_client(args)
-    print("Headless WebKit fixture images to", model.url.hostname, flush=True)
-    return await run_webkit(model, args)
+    async with benchmark_runner(args) as runner:
+        return await run_webkit(args, runner)
 
 
 if __name__ == "__main__":

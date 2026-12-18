@@ -1,10 +1,8 @@
-"""Persistent inference windows and task history shared by both execution modes."""
+"""Persistent inference windows and task history."""
 import asyncio
 from contextlib import aclosing
 from time import monotonic
 from typing import Protocol
-
-from .vision import RGB
 
 
 def image_label(slot, unchanged):
@@ -94,8 +92,8 @@ class InferenceWindow:
     async def _open(self):
         self.channel = await self.model.open()
         info = await self.channel.receive()
-        if info.get("type") != "ready" or info.get("version") != 1:
-            raise GatewayError("Unsupported freedive gateway")
+        if info.get("type") != "ready":
+            raise GatewayError("Expected a ready inference context")
         self.limit, self.slots = info["limit"], info["slots"]
 
     async def stream(self, system, prompt, images, *, prefix, identities=()):
@@ -147,7 +145,7 @@ class InferenceWindow:
         self.usage = {}
         self.diagnostics = {"backend": self.model.backend, "text_source": "none", "event_types": {}}
         request = None
-        visual = self.model.vision if images and isinstance(images[0], RGB) else None
+        visual = self.model.vision if images else None
         first_token = None
         status = "failed"
         start = monotonic()
@@ -161,23 +159,20 @@ class InferenceWindow:
                 for index, image in enumerate(images):
                     same = index < min(len(current), len(self.previous)) and current[index] == self.previous[index]
                     selected.append(None if same else image)
-                if visual:
-                    payload = [image.digest if image is not None else None for image in selected]
-                else:
-                    payload = selected
-                message = dict(model=self.model.model, system=system if fresh else None,
+                payload = [image.digest if image is not None else None for image in selected]
+                message = dict(system=system if fresh else None,
                                prefix=prefix, prompt=prompt, images=payload)
                 if self.model.trace:
-                    request = self.model.trace.start(message, images, None if fresh else self.previous_trace)
+                    request = self.model.trace.start(dict(message, model=self.model.model), images,
+                                                     None if fresh else self.previous_trace)
                     self.previous_trace = request.path.name
                     self.diagnostics["trace"] = str(request.path)
                 if self.channel is None:
                     await self._open()
-                if visual:
-                    message["vision"] = visual.select(selected, self.diagnostics)
+                message["vision"] = (visual.select(selected, self.diagnostics) if visual else
+                                     [image for image in selected if image is not None])
                 self.diagnostics.update(context_limit=self.limit, context_before=self.used,
                                         prefix_bytes=len(prefix.encode()), images_sent=len(images) - payload.count(None),
-                                        jpeg_bytes_sent=sum(len(b) for b in selected if isinstance(b, bytes)),
                                         text_bytes=len((prefix + prompt).encode()))
                 await self.channel.send(message)
                 if visual:
@@ -215,7 +210,7 @@ class InferenceWindow:
             status = "interrupted"
             raise
         except TimeoutError:
-            phase = "Model gateway connection" if self.channel is None else "Model response"
+            phase = "Model initialization" if self.channel is None else "Model response"
             raise GatewayError(f"{phase} timed out after {monotonic() - start:.1f}s") from None
         except (OSError, ValueError, KeyError) as error:
             raise GatewayError("Persistent inference failed. Check the inference service log "

@@ -5,6 +5,7 @@ Playwright dependency. See docs/reports/freefall.md for the tested configuration
 """
 import asyncio
 from contextlib import closing
+from functools import partial
 from io import BytesIO
 import os
 from urllib.parse import urlsplit
@@ -153,7 +154,7 @@ async def drive(backend, cfg, provider, prompt, trace):
         return result.status, result.turns, result.status == "done", reply
 
 
-async def run_freefall(screen, cfg, name, prompt, args):
+async def run_freefall(cfg, screen, name, prompt, args):
     return await run_engine(PageBackend(screen.page), cfg, prompt, args.trace)
 
 
@@ -176,5 +177,5 @@ def configuration(args):
 
 
 if __name__ == "__main__":
-    args = options(headless=True)
-    raise SystemExit(asyncio.run(run_webkit(configuration(args), args, runner=run_freefall)))
+    args = options(headless=True, freefall=True)
+    raise SystemExit(asyncio.run(run_webkit(args, runner=partial(run_freefall, configuration(args)))))

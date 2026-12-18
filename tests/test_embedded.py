@@ -41,7 +41,6 @@ class EmbeddedTests(unittest.IsolatedAsyncioTestCase):
               patch.object(Image.Image, "tobytes", side_effect=forbidden)):
             self.assertEqual(await self.ask(), "press a")
             self.assertEqual(self.window.diagnostics["backend"], "embedded")
-            self.assertEqual(self.window.diagnostics["rgb_bytes_sent"], 0)
             self.assertEqual(self.window.diagnostics["vision_path"], "pixels")
             self.assertEqual(await self.ask(), "")
             self.assertEqual(self.window.diagnostics["vision_path"], "unchanged")
@@ -78,7 +77,7 @@ class EmbeddedTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.model.complete("plan", "goal", metrics=metrics), "the plan")
         self.assertTrue(plan.closed.is_set())
         self.assertEqual(metrics[0]["backend"], "embedded")
-        self.assertNotIn("vision", plan.updates[0])
+        self.assertEqual(plan.updates[0]["vision"], [])
         self.engine.limit = 40
         await self.ask()
         with self.assertRaises(WindowFull):

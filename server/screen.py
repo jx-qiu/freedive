@@ -9,8 +9,25 @@ from av import VideoFrame
 from PIL import Image
 
 from agent.actions import native_line
-from agent.desktop import INPUT_ERRORS, PendingInput
 from agent.vision import DISPLAY_TILES, RGB, THUMBNAIL_SIZE, Frame, NativePixels, Screen, View, fit
+
+
+INPUT_ERRORS = {"invalidCommand", "application", "unknownKey", "eventCreation", "keyHeld", "mouseHeld"}
+
+
+@dataclass
+class PendingInput:
+    verb: str
+    receipt: asyncio.Future
+    # Shared with the originating turn. Results can arrive many turns later.
+    outcome: dict
+
+    def finish(self, status, error=None):
+        self.outcome["status"] = status
+        if error and status == "failed":
+            self.outcome["error"] = error
+        if not self.receipt.done():
+            self.receipt.set_result(error)
 
 
 @dataclass
@@ -39,7 +56,7 @@ class Sample:
         preview = self.video.to_image(width=w, height=h, interpolation="LANCZOS")
         thumb = preview.resize(THUMBNAIL_SIZE, Image.Resampling.BILINEAR).convert("L")
         pixels = preview if size == preview.size else None
-        frame = Frame(m["seq"], size, pixels, thumb, m["captured"], local, b"", m["display"],
+        frame = Frame(m["seq"], size, pixels, thumb, m["captured"], local, m["display"],
                       native=NativePixels(self.video.to_image) if pixels is None else None)
         frame.cache_rgb(preview)
         frame.encoding_ms = round((monotonic() - start) * 1000, 2)
@@ -164,9 +181,9 @@ class RemoteScreen(Screen):
         super().suspend(reason)
         self._clear("interrupted")
 
-    async def pause(self, reason):
+    async def pause(self, reason, *, status="paused"):
         if not self.paused.is_set() and not self.stopped.is_set():
-            self.send(dict(op="pause", epoch=self.epoch, message=reason))
+            self.send(dict(op="pause", epoch=self.epoch, message=reason, status=status))
             await self.paused.wait()
 
     async def resume(self):
@@ -189,7 +206,7 @@ class RemoteScreen(Screen):
                 return False
         return True
 
-    async def observe(self, inspection=None):
+    async def observe(self):
         async with self._observing:
             return await self._observe()
 

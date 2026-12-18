@@ -14,7 +14,7 @@ from unittest.mock import patch
 from aiohttp import ClientSession, WSMsgType
 from aiohttp.test_utils import TestServer
 
-from agent.desktop import CLIENT, _launch
+from agent.native import CLIENT, _launch
 from rtc.client import header, native, options, session
 from server.service import app_for, serve
 from server.screen import RemoteScreen
@@ -52,7 +52,7 @@ class RTCSessionTests(unittest.IsolatedAsyncioTestCase):
                     async with client.get(self.server.make_url(path), headers=headers) as response:
                         self.assertEqual(response.status, 401)
 
-    async def run_fixture(self, *turns, panel=None, reader=None):
+    async def run_fixture(self, *turns, panel=None, reader=None, exit_code=0):
         self.model = Model(*turns)
         self.model.model = "scripted"
         self.metrics, self.out = StringIO(), StringIO()
@@ -60,7 +60,7 @@ class RTCSessionTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(RemoteScreen, "post_input_timeout", 2), redirect_stdout(self.out):
             async with asyncio.timeout(15):
                 result = await session(self.args, panel=panel, reader=reader, metrics=self.metrics)
-        self.assertEqual(result, 0, self.out.getvalue())
+        self.assertEqual(result, exit_code, self.out.getvalue())
         return [json.loads(line) for line in self.metrics.getvalue().splitlines()]
 
     async def test_initial_prompt_precedes_signaling_and_capture(self):
@@ -127,10 +127,48 @@ class RTCSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([call.args[2] for call in ask.await_args_list],
                          ["Need help", "Finished · Checked", "Finished · Rechecked"])
         self.assertEqual([call.kwargs["can_resume"] for call in ask.await_args_list], [True, False, False])
+        self.assertEqual([m["status"] for m in turns], ["paused", "ok", "ok"])
+        self.assertNotIn("Need help", self.metrics.getvalue())
+        self.assertIn("blocked: Need help", self.model.requests[1][1])
         self.assertEqual([m["capture"]["epoch"] for m in turns], [1, 2, 3])
         self.assertEqual(len({m["session"] for m in turns}), 1)
         self.assertEqual(len(self.modes), 2)  # Metadata and one model across all instructions.
         self.assertIn("Goal: Check again.", self.model.requests[-1][1])
+
+    @requires_client
+    async def test_noninteractive_assistance_has_a_distinct_exit_status(self):
+        turn, = await self.run_fixture(["stop Please unlock the document."], exit_code=2)
+        self.assertEqual(turn["status"], "paused")
+        self.assertIn("Please unlock the document.", self.out.getvalue())
+
+    @requires_client
+    async def test_steering_while_generating_discards_partial_input_and_keeps_history(self):
+        reader = asyncio.StreamReader()
+        closed = asyncio.Event()
+        prompts = []
+
+        async def stream(model, system, prompt, images, *, prefix, identities):
+            prompts.append(prefix + prompt)
+            if len(prompts) == 1:
+                try:
+                    yield "note read the label\npress "
+                    reader.feed_data("改用第二个显示器。\n".encode())
+                    await asyncio.Future()
+                finally:
+                    closed.set()
+            else:
+                reader.feed_eof()
+                await asyncio.Future()
+
+        with patch.object(Model, "stream", stream):
+            turns = await self.run_fixture(reader=reader)
+        self.assertTrue(closed.is_set())
+        self.assertEqual(len(prompts), 2)
+        self.assertIn("Goal: 改用第二个显示器。", prompts[1])
+        self.assertIn("previous request: Check the cards.", prompts[1])
+        self.assertIn("read the label", prompts[1])
+        self.assertEqual(turns[0]["status"], "interrupted")
+        self.assertFalse(any("native" in action for turn in turns for action in turn["actions"]))
 
     @requires_client
     async def test_quitting_during_generation_cancels_the_agent(self):

@@ -20,7 +20,7 @@ All three modes use the same action protocol, image numbering, coordinate mappin
 4. At the next turn, the agent selects frames using the display layout and input receipts. When every required image matches a prepared result, the [embedded adapter](../gateway/embedded.py) receives references to the CPU patches or GPU encoder outputs. On a miss, it immediately uses RGB image references for all required views. This avoids mixing input formats in a single vLLM update.
 5. The gateway applies the DeepSeek chat template. For CPU patches it relocates each prepared image span to its position in the actual prompt. Background preparation bypasses the normal sender cache because vLLM may never receive that frame. For GPU embeddings it passes the projected image tokens and grid to vLLM. Only selected views enter the conversation.
 
-Selected frames stay in the API process until vLLM processes them. This eliminates the local RGB socket transfer, JPEG compression and base64 conversion. Tensors still move between host and device. Optional server traces produce JPEG previews separately. The local CLI and comparison benchmarks use the [direct JPEG route](gateway.md#configure-the-mac-for-direct-comparisons).
+The agent and vLLM renderer share references in the API process. Tensors still move between host and device. Optional server traces produce JPEG previews separately. Both [freedive benchmark runners](benchmarks.md) use this same video and inference path.
 
 ## Server requirements
 
@@ -30,7 +30,7 @@ The [GPU encoder](../gateway/tower.py) targets DeepSeek-V4.1-Flash-1214 on NVIDI
 
 ## Verify the path
 
-Run `make rtc-motion` from a [connected Mac](webrtc.md). The probe changes a synthetic H.264 card after a simulated click and asks for a long note in the same reply, giving vision work time to overlap. It checks the new color, input sequence, embedded execution, selected path and zero RGB or JPEG uploads. The two background modes also require positive overlap.
+Run `make rtc-motion` from a [connected Mac](webrtc.md). The probe changes a synthetic H.264 card after a simulated click and asks for a long note in the same reply, giving vision work time to overlap. It checks the new color, input sequence, embedded execution and selected vision path. The two background modes also require positive overlap.
 
 On the first run after a restart, the GPU encoder can still be loading when the card changes. A correct color answer with only `pixels` means the agent used the fresh RGB fallback. Repeat the probe to check warm GPU overlap. If the server uses a different default, specify the expected mode on the Mac.
 
@@ -59,7 +59,7 @@ In a separate server test, preparing one decoded 2560 × 1600 H.264 frame as a 1
 
 ## Read the metrics
 
-- For WebRTC sessions, `backend` is `embedded` and `rgb_bytes_sent` stays zero. `speculative_bytes` counts RGB bytes processed by completed background work.
+- For WebRTC sessions, `backend` is `embedded`. `speculative_bytes` counts RGB bytes processed by completed background work.
 - `capture.prepared_displays` counts display views ready when selected. `capture.prepare_ms` measures the remaining wait for those views.
 - `vision_path` identifies `pixels`, `patch`, `embed` or `unchanged`. `vision_ready` counts slots served by background preparation. `vision_wait_ms` measures foreground image selection.
 - `vision_prepare_ms` and `vision_encode_ms` describe the original preparation of the selected images. Reuse can report work from an earlier turn. `vision_overlap_ms` estimates how much of that work took place during the previous text stream using elapsed time, without CUDA profiling.

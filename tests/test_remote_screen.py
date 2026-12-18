@@ -257,7 +257,7 @@ class RemoteTests(unittest.IsolatedAsyncioTestCase):
         await self.issue(frame)
         outcome = self.screen.dispatch_metrics["native"]
         pause = asyncio.create_task(self.screen.pause("Help"))
-        self.assertEqual(await self.out.get(), dict(op="pause", epoch=1, message="Help"))
+        self.assertEqual(await self.out.get(), dict(op="pause", epoch=1, message="Help", status="paused"))
         self.screen.suspend("Help")
         await pause
         self.assertEqual(outcome["status"], "interrupted")

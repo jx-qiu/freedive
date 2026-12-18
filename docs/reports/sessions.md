@@ -41,4 +41,4 @@ The model produced different action sequences under different decoding constrain
   focus filter sort studio-pick studio-drag desk-pin
 ```
 
-This runs the current session client once. To study the original comparison, use the code and dependencies from `6b6528e`, whose runner accepted `--backend responses` and `--backend session`.
+This runs the embedded agent over WebRTC once. To study the original comparison, use the code and dependencies from `6b6528e`, whose runner accepted `--backend responses` and `--backend session`.

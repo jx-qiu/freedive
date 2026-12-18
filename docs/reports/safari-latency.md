@@ -64,7 +64,7 @@ Safari ran on the secondary display. The model received the guarded window, norm
 
 ## Run these tasks today
 
-Follow the [native Mac setup](../benchmarks.md#native-mac) and use a clean, unlocked desktop. The [current timing runner](../../tests/latency.py) captures every display and masks areas outside the visible test content before sending images. It uses the real pointer and keyboard. Hide sensitive content and leave the desktop alone during each run.
+Follow the [native Mac setup](../benchmarks.md#native-mac) and use a clean, unlocked desktop. The [current timing runner](../../tests/latency.py) captures every display, masks areas outside the visible test content on the Mac and re-encodes H.264 for WebRTC. It uses the real pointer and keyboard. Hide sensitive content and leave the desktop alone during each run.
 
 Run these groups from the repository root. Specify browser cases explicitly because the timing runner excludes TextEdit. A failed case makes the command exit with a nonzero status.
 

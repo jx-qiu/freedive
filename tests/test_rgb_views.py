@@ -17,15 +17,14 @@ from PIL import Image
 from agent.loop import Agent
 from agent.memory import Memory
 from agent.trace import RunTrace
-from agent.vision import RGB, THUMBNAIL_SIZE, Frame, Screen, View, _jpeg
+from agent.vision import RGB, Frame, Screen, View, _jpeg
 from server.screen import Sample
 from tests.test_loop import Model
 
 
 def frame(seq, color):
     pixels = Image.new("RGB", (320, 200), color)
-    thumbnail = pixels.resize(THUMBNAIL_SIZE).convert("L")
-    return Frame(seq, pixels.size, pixels, thumbnail, 0, 0, b"", display_id=13)
+    return Frame.from_image(seq, pixels, display_id=13)
 
 
 class DirectViewTests(unittest.IsolatedAsyncioTestCase):
@@ -71,6 +70,7 @@ class DirectViewTests(unittest.IsolatedAsyncioTestCase):
         first = sample.prepare(None)
         sample.meta.update(seq=2, confirmed=1.1)
         idle = sample.prepare(first)
+        self.assertEqual((first.display_id, idle.display_id), (13, 13))
         primary = View(first)
         self.assertLess(primary.size[0], source.width)
         self.assertEqual(primary.image.size, primary.size)
@@ -103,7 +103,6 @@ class DirectViewTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(detail[0], recalled[0])
         self.assertNotEqual(first[0], detail[0])
         for turn, images in zip(agent.metrics, (first, detail, recalled), strict=True):
-            self.assertEqual(turn["jpeg_bytes"], 0)
             self.assertEqual(turn["rgb_bytes"], sum(img.nbytes for img in images))
 
     async def test_traces_encode_only_in_worker_and_link_unchanged_previews(self):
@@ -117,7 +116,7 @@ class DirectViewTests(unittest.IsolatedAsyncioTestCase):
             return _jpeg(pixels)
 
         with patch("agent.vision._jpeg", encode):
-            first = trace.start(dict(system="test", images=[image]), [image], None)
+            first = trace.start(dict(system="test", images=[image.digest]), [image], None)
             await first.finish("ok")
             again = trace.start(dict(system=None, images=[None]), [image], first.path.name)
             await again.finish("ok")

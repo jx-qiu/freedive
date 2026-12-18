@@ -45,8 +45,11 @@ class Session:
                 self.screen.video(meta, frame)
 
     def send(self, msg):
-        if msg["op"] == "pause":
-            msg["canResume"] = not self.agent.idle
+        # Input can precede the turn metrics, which wait for executor receipts.
+        if msg["op"] == "input":
+            msg["turn"] = self.agent.next_turn
+        elif msg["op"] == "pause":
+            msg.update(canResume=not self.agent.idle, turn=self.agent.next_turn - 1)
         self.link.send(msg)
 
     def layout(self, data):

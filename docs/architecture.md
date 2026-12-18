@@ -14,7 +14,7 @@ Quartz executor    ◀───── data channel ─────────�
 
 A **turn** pairs a desktop observation with one model reply. A **session** can span many turns and multiple user instructions.
 
-Use `make rtc-probe` to exercise WebRTC with synthetic displays. For an offline example, run `make demo`. In the [scripted search](../tests/demo_server.py), the agent types `Jev`, clicks Search and checks the results on a later turn. The [demo](../tests/demo.py) uses the same Python loop as live mode, with a local test window and scripted replies in place of the desktop and model server.
+Use `make rtc-probe` to exercise WebRTC with synthetic displays. For an offline example, run `make demo`. In the [scripted search](../tests/demo_model.py), the agent types `Jev`, clicks Search and checks the results on a later turn. The [demo](../tests/demo.py) uses the same Python loop as live mode, with a local test window and scripted replies in place of the desktop and model server.
 
 ## Follow a live instruction
 
