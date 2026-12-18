@@ -69,7 +69,7 @@ Run one case or all 28. Leave the desktop alone while each command runs.
 
 The [native runner](../tests/live_workspace.py) forwards the Mac’s H.264 stream directly. It opens a new Safari window for browser tasks. For file tasks, it opens scratch documents in TextEdit under `.build/sample-*`. The windows and files remain available for inspection.
 
-A [test helper](../tests/FixtureGuard.swift) checks the foreground window and keyboard focus. The runner restricts shortcuts, apps and pointer targets and waits for each action to finish. These checks can block a valid strategy, and they provide limited isolation. Normal live sessions have different timing and no test window restrictions.
+A [test helper](../tests/FixtureGuard.swift) checks the foreground window and keyboard focus. The runner restricts shortcuts, apps and pointer targets and waits for each gesture to finish. For a timed mouse hold it waits for button release so the next move cannot turn into an unchecked drag. These checks can block a valid strategy, and they provide limited isolation. Normal live sessions let commands overlap timed holds and have no test window restrictions.
 
 For browser tasks, the [masked runner](../tests/latency.py) decodes video on the Mac, masks pixels outside the visible fixture and encodes the result before streaming. It still uses the real pointer and keyboard. Run it on a clean desktop and specify browser cases explicitly.
 

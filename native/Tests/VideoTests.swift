@@ -12,6 +12,8 @@ struct VideoTests {
         #expect(!VideoStamp(captured: 1, through: 1, sent: 1.02).shouldSend(after: fresh))
         #expect(VideoStamp(captured: 1, through: 1, sent: 1.12).shouldSend(after: fresh))
         #expect(VideoStamp(captured: 1.02, through: 1, sent: 1.03).shouldSend(after: fresh))
+        let held = VideoStamp(captured: 1, through: 1, sent: 1.04, held: ["w"])
+        #expect(VideoStamp(captured: 1, through: 1, sent: 1.05).shouldSend(after: held))
     }
 
     @Test func timelineUsesInputStateAtDisplayTime() {

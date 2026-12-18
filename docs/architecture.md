@@ -54,7 +54,9 @@ For a click, the [server](../agent/vision.py) converts the model’s image coord
 
 The server allows up to 12 outstanding commands. After short actions it waits up to 200 ms in total for receipts and video. Each targeted display must provide a frame captured or confirmed after its last input. A click targets one display. Keyboard input and app launches require confirmation from every active display because macOS chooses where they land. ScreenCaptureKit can confirm unchanged pixels.
 
-If the deadline expires, the agent sees the latest available frames and the server records `capture.aligned=false`. A later click on one display does not restart an expired wait on another. Observations can overlap holds and drags. A receipt reports the executor’s outcome on the Mac. Only a later observation can show how the app responded.
+If the deadline expires, the agent sees the latest available frames and the server records `capture.aligned=false`. A later click on one display does not restart an expired wait on another. A receipt reports the executor’s outcome on the Mac. Only a later observation can show how the app responded.
+
+The Mac acknowledges a [timed hold](actions.md#open-apps-and-type) when it posts the press. It schedules the release locally using a monotonic clock, so the queue can continue and the model can observe while the input is down. Automatic release updates `held` on the video stream without issuing a second receipt. An explicit `drag` still runs as one gesture in the queue.
 
 ### 5. Check the result
 

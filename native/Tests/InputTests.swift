@@ -8,6 +8,14 @@ struct InputTests {
     private let secondary = Display(id: 17, x: -800, y: -600, width: 800, height: 600,
                                     shotWidth: 1600, shotHeight: 1200)
 
+    private func waitForHeld(_ executor: InputExecutor, _ expected: [String]) async throws {
+        let deadline = ContinuousClock.now + .seconds(2)
+        while executor.held != expected && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        try #require(executor.held == expected)
+    }
+
     @Test func systemPointerCoordinatesAndTaggedEvents() async throws {
         var posted = [CGEvent]()
         let executor = InputExecutor(live: false) { posted.append($0) }
@@ -89,20 +97,77 @@ struct InputTests {
         #expect(posted[1].flags.contains(.maskCommand))
         #expect(!posted[3].flags.contains(.maskCommand))
         try await executor.execute("hold ctrl", display: nil)
-        try await executor.execute("hold ctrl+shift+w+space 10", display: nil)
-        #expect(executor.held == ["ctrl"])
+        try await executor.execute("hold ctrl+shift+w+space 100", display: nil)
+        #expect(executor.held == ["ctrl", "shift", "w", "space"])
+        try await executor.execute("move 10 20", display: secondary)
+        #expect(posted.last?.flags.contains([.maskControl, .maskShift]) == true)
+        try await waitForHeld(executor, ["ctrl"])
         await #expect(throws: InputError.keyHeld) { try await executor.execute("type x", display: nil) }
         try await executor.execute("release ctrl", display: nil)
+        #expect(executor.held.isEmpty)
+    }
+
+    @Test func overlappingChordsKeepTheLatestDeadlineForSharedKeys() async throws {
+        var posted = [CGEvent]()
+        let executor = InputExecutor(live: false) { posted.append($0) }
+        try await executor.execute("hold shift+w 100", display: nil)
+        try await executor.execute("hold shift+space 5000", display: nil)
+        try await executor.execute("hold shift+right 100", display: nil)
+        #expect(executor.held == ["shift", "w", "space", "right"])
+        try await waitForHeld(executor, ["shift", "space"])
+        #expect(posted.filter { $0.type == .flagsChanged }.count == 1)
+        #expect(posted.last?.flags.contains(.maskShift) == true)
+        executor.releaseAll()
+        #expect(executor.held.isEmpty)
+    }
+
+    @Test func timedButtonReleasesAtTheLastDragPoint() async throws {
+        var posted = [CGEvent]()
+        let executor = InputExecutor(live: false) { posted.append($0) }
+        try await executor.execute("hold mouse 50 60 left 100", display: secondary)
+        try await executor.execute("move 200 300", display: secondary)
+        #expect(executor.held == ["mouse1"])
+        try await waitForHeld(executor, [])
+        #expect(posted.map(\.type) == [.mouseMoved, .leftMouseDown, .leftMouseDragged, .leftMouseUp])
+        #expect(posted.last?.location == secondary.toGlobal(x: 200, y: 300))
+    }
+
+    @Test func explicitDownKeepsATimedKeyPressedUntilUp() async throws {
+        var posted = [CGEvent]()
+        let executor = InputExecutor(live: false) { posted.append($0) }
+        try await executor.execute("hold w+space 100", display: nil)
+        try await executor.execute("hold w", display: nil)
+        try await waitForHeld(executor, ["w"])
+        try await executor.execute("release w", display: nil)
+        #expect(posted.map(\.type) == [.keyDown, .keyDown, .keyUp, .keyUp])
+        #expect(executor.held.isEmpty)
+    }
+
+    @Test func earlyReleaseDoesNotLeaveTimersOnNewPresses() async throws {
+        var posted = [CGEvent]()
+        let executor = InputExecutor(live: false) { posted.append($0) }
+        try await executor.execute("hold space 100", display: nil)
+        try await executor.execute("hold mouse 10 20 right 100", display: secondary)
+        try await executor.execute("release space", display: nil)
+        try await executor.execute("release mouse right", display: nil)
+        #expect(executor.held.isEmpty)
+        #expect(posted.suffix(2).map(\.type) == [.keyUp, .rightMouseUp])
+        try await executor.execute("hold space", display: nil)
+        try await executor.execute("hold mouse 30 40 right", display: secondary)
+        // Wait past both original deadlines using an independent timed key.
+        try await executor.execute("hold tab 200", display: nil)
+        try await waitForHeld(executor, ["space", "mouse2"])
+        #expect(posted.filter { $0.type == .rightMouseUp }.count == 1)
+        try await executor.execute("open Example Application", display: nil)
         #expect(executor.held.isEmpty)
     }
 
     @Test func cancellationReleasesAllInputsDuringGesture() async throws {
         var posted = [CGEvent]()
         let executor = InputExecutor(live: false) { posted.append($0) }
-        try await executor.execute("hold space", display: nil)
-        let gesture = Task { try await executor.execute("hold mouse 50 60 left 5000", display: secondary) }
-        for _ in 0..<100 where executor.held.count < 2 { try await Task.sleep(for: .milliseconds(1)) }
-        #expect(executor.held == ["space", "mouse1"])
+        try await executor.execute("hold space 5000", display: nil)
+        let gesture = Task { try await executor.execute("drag 50 60 100 120", display: secondary) }
+        try await waitForHeld(executor, ["space", "mouse1"])
         gesture.cancel()
         await #expect(throws: CancellationError.self) { try await gesture.value }
         #expect(executor.held.isEmpty)

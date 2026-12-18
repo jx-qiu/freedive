@@ -65,10 +65,12 @@ class Fixture:
 
     async def interruptible_batch(self):
         await self.result(self.submit("hold shift"))
-        self.submit("hold w 5000")
+        held = await self.result(self.submit("hold w 5000"))
+        assert held["held"] == ["shift", "w"]
+        # A drag still occupies the worker. Queue the interruption immediately
+        # behind it and a tap, without racing a video heartbeat.
+        self.submit("drag 40 70 90 95", 22)
         self.submit("press b")
-        while (await self.receive("video"))["pending"] != 2:
-            pass
 
 
 async def check():
@@ -81,21 +83,32 @@ async def check():
             ("click 40 70 right", 11), ("drag 40 70 90 95", 22), ("hold w", None),
             ("hold mouse 10 30 left", 11), ("delta 5 45 -5 15", 11),
             ("release mouse left", None), ("release w", None),
-            ("hold mouse 40 70 left 25", 11), ("hold mouse 40 70 right 25", 22),
-            ("hold shift+a+space 25", None), ("move 10 10", 22), ("scroll 10 10 0 -100", 22),
+            ("move 10 10", 22), ("scroll 10 10 0 -100", 22),
         ):
             receipt = await screen.result(screen.submit(line, display))
             if line.startswith("delta"):
                 assert receipt["held"] == ["w", "mouse1"]
 
-        hold = screen.submit("hold w 250")
-        queued = [screen.submit("press a") for _ in range(8)]
-        previous = await screen.result(hold)
-        assert previous["finished"] - previous["started"] >= .24
-        for request in queued:
-            result = await screen.result(request)
-            assert previous["finished"] <= result["started"]
-            previous = result
+        # Submit the entire batch before reading receipts. Movement and taps
+        # must finish in FIFO order while both timed inputs are still down.
+        queued = [screen.submit("hold w 5000"), screen.submit("hold mouse 40 70 right 5000", 22),
+                  screen.submit("delta 50 80 10 10", 22), screen.submit("press a")]
+        results = [await screen.result(request) for request in queued]
+        assert [r["held"] for r in results] == [["w"]] + [["w", "mouse2"]] * 3
+        assert all(a["finished"] <= b["started"] for a, b in zip(results, results[1:]))
+        while (video := await screen.receive("video"))["through"] != screen.serial:
+            pass
+        assert video["held"] == ["w", "mouse2"] and video["pending"] == 0
+        assert (await screen.result(screen.submit("release w")))["held"] == ["mouse2"]
+        assert not (await screen.result(screen.submit("release mouse right")))["held"]
+
+        # Timer expiry updates the video state without another command or receipt.
+        for line, display, held in (("hold mouse 40 70 left 150", 11, ["mouse1"]),
+                                    ("hold shift+a+space 150", None, ["shift", "a", "space"])):
+            assert (await screen.result(screen.submit(line, display)))["held"] == held
+            while (video := await screen.receive("video"))["through"] != screen.serial or video["held"]:
+                pass
+            assert video["pending"] == 0
 
         await screen.result(screen.submit("hold w"))
         await screen.result(screen.submit("press w"), error="keyHeld")

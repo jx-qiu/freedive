@@ -68,15 +68,25 @@ class Desktop(Screen):
             self.displays = {d["id"]: d for d in layout["displays"]}
             if self.decode:
                 self._decoders = {d: av.CodecContext.create("h264", "r") for d in self.displays}
+            waiting_for_up = None
             while True:
                 event = await header(self.proc)
                 kind = event.pop("event")
                 if kind == "video":
                     data = await self.proc.stdout.readexactly(event.pop("bytes"))
                     self._video(event, data)
+                    if (waiting_for_up == self._serial == event["through"] and "mouse1" not in event["held"]
+                            and self._receipt and not self._receipt.done()):
+                        self._receipt.set_result(None)
+                        waiting_for_up = None
                 elif kind == "result":
                     if event["id"] == self._serial and self._receipt and not self._receipt.done():
-                        self._receipt.set_result(event.get("error"))
+                        # The fixture guard approves whole gestures. A move
+                        # while the button is down would be an unchecked drag.
+                        if not event.get("error") and "mouse1" in event.get("held", ()):
+                            waiting_for_up = self._serial
+                        else:
+                            self._receipt.set_result(event.get("error"))
                 elif kind == "cancelled":
                     if event["through"] == self._serial and self._receipt and not self._receipt.done():
                         self._receipt.set_result("Input interrupted")

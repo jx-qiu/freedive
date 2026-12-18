@@ -31,7 +31,16 @@ The model should wait for the next observation to check the results. Commands al
 | `hold shift+right 300` | Hold a shortcut for 300 milliseconds and release it. |
 | `down shift` and `up shift` | Press or release one key. The key can stay down across turns. |
 
-Use `+` between keys. Put modifiers in the order `cmd`, `ctrl`, `option`, `shift`, followed by the main key. A timed `hold` without `cmd` can include up to three main keys. Timed holds accept 1 to 5,000 milliseconds and block later inputs in the queue for that duration.
+Use `+` between keys. Put modifiers in the order `cmd`, `ctrl`, `option`, `shift`, followed by the main key. A timed `hold` without `cmd` can include up to three main keys.
+
+On the Mac, `hold` presses the input and schedules its release 1 to 5,000 milliseconds later. Other commands can run immediately. For example, these commands move the pointer while W is down.
+
+```text
+hold w 3000
+delta 100 0
+```
+
+Use `up w` to release W early. When timed holds share a key, it stays down until the later deadline. A key pressed with `down` stays down until explicitly released, even if a timed shortcut also uses it.
 
 <details>
 <summary>Supported key names</summary>
@@ -73,7 +82,7 @@ move 2 120 200
 up mouse1
 ```
 
-Multiple keys and one mouse button can stay down at once. Release them before changing targets. Opening an app, pausing, locking the desktop or disconnecting releases held inputs.
+Multiple keys and one mouse button can stay down at once. During a timed button hold, `move` and `delta` drag the pointer. The button releases at the latest position. Use `up mouse1` or `up mouse2` to release it early. Release the button before another click or hold. Opening an app, pausing, locking the desktop or disconnecting cancels timers and releases held inputs.
 
 ## Inspect or compare images
 
@@ -103,7 +112,7 @@ The agent returns up to 4,096 characters per `read` or `history` command in the 
 
 The model may see `cursor 1 220 90`, `held shift mouse1` or `pending 2` alongside the images. These report the sampled cursor, held inputs and number of commands awaiting a receipt. A receipt can arrive before the app redraws. The agent omits `held` and `pending` when empty. An `input_failed` line names the action and the native error. A `skipped` message means the agent did not send that command.
 
-After checking the result and waiting for pending inputs to finish, the model can end the instruction with a standalone reply.
+For a timed hold, the receipt confirms the press. The input can still appear in `held` after `pending` reaches zero. After checking the result and releasing held inputs, the model can end the instruction with a standalone reply.
 
 ```text
 done I found notes.txt in the Documents folder.

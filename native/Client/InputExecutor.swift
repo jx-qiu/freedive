@@ -32,6 +32,9 @@ final class InputExecutor {
     private let post: (CGEvent) -> Void
     private var keys: [(name: String, stroke: KeyStroke)] = []
     private var mouse: (button: Button, point: CGPoint)?
+    private var deadlines: [String: ContinuousClock.Instant] = [:]
+    private var releaseTask: Task<Void, Never>?
+    var onTimedRelease: ((Error?) -> Void)?
 
     init(live: Bool, record: @escaping (CGEvent) -> Void = { _ in }) {
         self.live = live
@@ -68,16 +71,20 @@ final class InputExecutor {
         case ("type", _):
             try await type(rest)
         case ("press", 1):
-            try await chord(args[0], ms: 0)
+            try chord(args[0], ms: 0)
         case ("hold", 1):
-            try await chord(args[0], ms: nil)
+            try chord(args[0], ms: nil)
         case ("hold", 2):
-            try await chord(args[0], ms: duration(args[1]))
+            try chord(args[0], ms: duration(args[1]))
         case ("release", 1):
             try releaseKey(args[0])
+            scheduleRelease()
         case ("release", 2) where args[0] == "mouse":
             guard let button = Button(rawValue: args[1]) else { throw InputError.invalidCommand }
-            if mouse?.button == button { try releaseMouse() }
+            if mouse?.button == button {
+                try releaseMouse()
+                scheduleRelease()
+            }
         default:
             guard let display else { throw InputError.invalidCommand }
             try await pointer(verb, args, display)
@@ -98,20 +105,54 @@ final class InputExecutor {
     }
 
     func releaseAll() {
+        releaseTask?.cancel()
+        releaseTask = nil
+        deadlines.removeAll()
         try? releaseMouse()
         for key in keys.reversed() { try? releaseKey(key.name) }
     }
 
+    // One clock for all timed inputs. Always consult the current deadlines so
+    // a cancelled hold cannot release a later press of the same key or button.
+    private func scheduleRelease() {
+        releaseTask?.cancel()
+        guard let next = deadlines.values.min() else {
+            releaseTask = nil
+            return
+        }
+        releaseTask = Task { [weak self] in
+            do { try await Task.sleep(until: next, clock: .continuous) }
+            catch { return }
+            guard let self, !Task.isCancelled else { return }
+            self.releaseTask = nil
+            let now = ContinuousClock.now
+            do {
+                for name in self.held.reversed() {
+                    guard let end = self.deadlines[name], end <= now else { continue }
+                    if self.mouse?.button.name == name { try self.releaseMouse() }
+                    else { try self.releaseKey(name) }
+                }
+                self.scheduleRelease()
+                self.onTimedRelease?(nil)
+            } catch {
+                self.releaseAll()
+                self.onTimedRelease?(error)
+            }
+        }
+    }
+
     // A persistent hold, a timed chord and a tap all share the same key state.
-    private func chord(_ text: String, ms: Int?) async throws {
+    private func chord(_ text: String, ms: Int?) throws {
         let names = text.components(separatedBy: "+")
         guard ms != nil || names.count == 1 else { throw InputError.invalidCommand }
         let layout = KeyboardLayout.current()
         var adding: [(name: String, stroke: KeyStroke)] = []
+        var shared: [String: ContinuousClock.Instant] = [:]
         for name in names {
             guard let stroke = layout.stroke(name) else { throw InputError.unknownKey }
-            if keys.contains(where: { $0.stroke.code == stroke.code }) {
+            if let held = keys.first(where: { $0.stroke.code == stroke.code }) {
                 if ms == 0 && KeyboardLayout.modifiers[name] == nil { throw InputError.keyHeld }
+                shared[held.name] = deadlines[held.name]
                 continue
             }
             adding.append((name, stroke))
@@ -123,9 +164,17 @@ final class InputExecutor {
                 keys.append(key)
                 send(event)
             }
-            if let ms {
-                if ms > 0 { try await pause(ms) }
+            if ms == 0 {
                 for key in adding.reversed() { try releaseKey(key.name) }
+            } else if let ms {
+                let end = ContinuousClock.now + .milliseconds(ms)
+                for key in adding { deadlines[key.name] = end }
+                for (name, previous) in shared { deadlines[name] = max(previous, end) }
+                scheduleRelease()
+            } else if let name = shared.keys.first {
+                // An explicit down keeps the key pressed until up.
+                deadlines[name] = nil
+                scheduleRelease()
             }
         } catch {
             releaseAll()
@@ -135,9 +184,11 @@ final class InputExecutor {
 
     private func releaseKey(_ name: String) throws {
         guard let index = keys.firstIndex(where: { $0.name == name }) else { return }
-        let key = keys.remove(at: index)
+        let key = keys[index]
         guard let event = CGEvent(keyboardEventSource: source, virtualKey: key.stroke.code, keyDown: false)
         else { throw InputError.eventCreation }
+        keys.remove(at: index)
+        deadlines[name] = nil
         send(event, adding: key.stroke.flags)
     }
 
@@ -223,8 +274,8 @@ final class InputExecutor {
             try move(p)
             try mouseDown(button, at: p)
             if let ms {
-                try await pause(ms)
-                try releaseMouse()
+                deadlines[button.name] = ContinuousClock.now + .milliseconds(ms)
+                scheduleRelease()
             }
         case ("drag", 4):
             let a = try point(0), b = try point(2)
@@ -265,10 +316,11 @@ final class InputExecutor {
 
     private func releaseMouse(count: Int64 = 1) throws {
         guard let (button, point) = mouse else { return }
-        mouse = nil
         guard let event = CGEvent(mouseEventSource: source, mouseType: button.events.up,
                                   mouseCursorPosition: point, mouseButton: button.events.button)
         else { throw InputError.eventCreation }
+        mouse = nil
+        deadlines[button.name] = nil
         event.setIntegerValueField(.mouseEventClickState, value: count)
         send(event)
     }

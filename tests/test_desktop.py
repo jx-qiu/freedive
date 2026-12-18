@@ -184,6 +184,25 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
             pipe.event("result", id=2, error="keyHeld")
             self.assertEqual(await second, "keyHeld")
 
+    async def test_fixture_waits_for_button_up_before_the_next_guarded_gesture(self):
+        async with connected() as (screen, pipe):
+            frame = screen.frames[22]
+            hold = Command("hold", (10, 20, "left", 300), "", 22)
+            action = asyncio.create_task(screen.dispatch_and_wait(hold, frame))
+            await pipe.receive()
+            following = asyncio.create_task(screen.dispatch_and_wait(Command("move", (30, 40), "", 22), frame))
+            pipe.event("result", id=1, held=["mouse1"])
+            picture, = encode([220])
+            pipe.video(22, 5, picture, through=0, held=[])
+            pipe.video(22, 6, picture, through=1, held=["mouse1"])
+            with self.assertRaises(TimeoutError):
+                await asyncio.wait_for(pipe.sent.get(), .05)
+            pipe.video(22, 7, picture, through=1, held=[])
+            self.assertIsNone(await asyncio.wait_for(action, 1))
+            self.assertEqual((await pipe.receive())["line"], "move 30 40")
+            pipe.event("result", id=2)
+            self.assertIsNone(await following)
+
     async def test_cancellation_drops_late_receipt(self):
         async with connected() as (screen, pipe):
             async def press():

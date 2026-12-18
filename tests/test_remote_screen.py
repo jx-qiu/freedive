@@ -303,13 +303,30 @@ class RemoteTests(unittest.IsolatedAsyncioTestCase):
         _, state = await self.screen.observe()
         self.assertNotIn("input_failed", state)
 
-    async def test_hold_does_not_block_observation(self):
+    async def test_hold_receipt_confirms_press_while_key_stays_down(self):
         frame = await self.start()
         self.screen.post_input_timeout = 5
         await self.issue(frame, "hold space 2000")
         self.push(2, 1.5, held=["space"], pending=1)
+        observation = asyncio.create_task(self.screen.observe())
+        await asyncio.sleep(0)
+        self.assertFalse(observation.done())
+        self.result(1)
+        self.push(3, 1.5, through=1, held=["space"])
+        _, state = await asyncio.wait_for(observation, .5)
+        self.assertEqual((state["held"], state["pending"]), (["space"], 0))
+        self.assertTrue(self.screen.observation_metrics["aligned"])
+        self.push(4, 1.5, confirmed=3.5, through=1, held=[])
+        _, state = await self.screen.observe()
+        self.assertEqual(state["held"], [])
+
+    async def test_drag_does_not_block_observation(self):
+        frame = await self.start()
+        self.screen.post_input_timeout = 5
+        await self.issue(frame, "drag 1 10 20 to 1 80 40")
+        self.push(2, 1.5, held=["mouse1"], pending=1)
         _, state = await asyncio.wait_for(self.screen.observe(), .5)
-        self.assertEqual((state["held"], state["pending"]), (["space"], 1))
+        self.assertEqual((state["held"], state["pending"]), (["mouse1"], 1))
 
     async def test_pause_discards_pending_and_resume_needs_fresh_epoch(self):
         frame = await self.start()

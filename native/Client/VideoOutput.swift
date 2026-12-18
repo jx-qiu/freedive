@@ -29,11 +29,13 @@ struct VideoStamp {
     let captured: Double
     let through: Int
     let sent: Double
+    var held: [String] = []
 
     func shouldSend(after previous: VideoStamp?) -> Bool {
         guard let previous else { return true }
-        // The first sample confirmed after an input bypasses the idle interval.
-        return captured > previous.captured || through > previous.through || sent - previous.sent >= 0.1
+        // A timed release changes held inputs without advancing through.
+        return captured > previous.captured || through > previous.through
+            || held != previous.held || sent - previous.sent >= 0.1
     }
 }
 
@@ -112,7 +114,7 @@ final class VideoOutput {
             }
             let confirmed = fixture ? now : frame.confirmed
             let state = history.state(at: confirmed)
-            let stamp = VideoStamp(captured: frame.captured, through: state.through, sent: now)
+            let stamp = VideoStamp(captured: frame.captured, through: state.through, sent: now, held: state.held)
             guard stamp.shouldSend(after: previous) else {
                 try await Task.sleep(for: .milliseconds(6))
                 continue

@@ -225,9 +225,7 @@ class RemoteScreen(Screen):
         while not self.stopped.is_set() and not self.paused.is_set():
             if self.displays and len(self.samples) == len(self.displays):
                 deadline = self._alignment_deadline()
-                if deadline is None or any(
-                    item.verb in ("hold", "drag") for item in self._pending.values()
-                ):
+                if deadline is None or any(item.verb == "drag" for item in self._pending.values()):
                     break
                 remaining = min(deadline, start + self.post_input_timeout) - monotonic()
                 if remaining <= 0:

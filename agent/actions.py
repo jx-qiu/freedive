@@ -60,13 +60,14 @@ type inserts one printable line after the first space. Use press enter for Retur
 Write keys without quotes, e.g. press shift+left or hold space 300.
 Keys include a-z 0-9 f1-f12 {_NAMED_KEYS}.
 Join modifiers and key with + in order cmd ctrl option shift KEY.
-hold sustains keys or a mouse button for 1 to 5000 ms then releases.
+hold presses now and releases automatically after 1 to 5000 ms.
+Later commands run during the hold. Use up to release a key or button early.
 Without cmd, hold can combine up to three keys.
 down and up press and release a single key or mouse1 (left), mouse2 (right),
 mouse3 (middle). Multiple keys and one button can stay down across turns.
 Release before changing apps. Move with a button down to drag, including across displays.
 cursor N X Y is the measured pointer position when sampled, even while inputs are pending.
-held lists inputs currently down. pending counts unfinished commands.
+held lists inputs currently down, including timed holds. pending counts unfinished commands.
 Omitted held or pending means none. While pending, send only new inputs.
 Past actions are attempts. Verify their effects. skipped identifies an unsent command.
 input_failed ACTION ERROR reports an executor failure. Later commands still run.
@@ -82,7 +83,7 @@ It completes immediately, outside the input queue. You can act on the detail ima
 Use recall to compare a listed past view on the next turn. Past views are read-only.
 write, append and read use one-word virtual file names in task memory.
 Notes and virtual files persist. History retrieves up to 30 events.
-Use done only when no inputs are pending and you have verified the requested outcomes.
+Use done only after inputs finish, held keys and buttons are released and outcomes are verified.
 Briefly tell the user what you achieved and how you verified it.
 Include the requested answer or where to find the result. If progress stalls,
 review what changed and try viable alternatives. Use stop only when you

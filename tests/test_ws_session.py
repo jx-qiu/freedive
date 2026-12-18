@@ -160,6 +160,20 @@ class WebSocketSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(check_inputs([before, after]))
 
     @requires_client
+    async def test_timed_holds_allow_movement_and_early_release_across_turns(self):
+        before, during, after = await self.run_fixture(
+            ["hold w 5000\nhold 2 200 200 left 5000\ndelta 20 10"],
+            ["up mouse1\nup w"], ["done Released"])
+        self.assertEqual([a["verb"] for a in before["actions"]], ["hold", "hold", "delta"])
+        self.assertTrue(all(a["native"]["status"] == "simulated"
+                            for row in (before, during) for a in row["actions"]))
+        self.assertEqual(during["capture"]["pending"], 0)
+        self.assertTrue(during["capture"]["aligned"])
+        self.assertIn("held w mouse1", self.model.requests[1][1])
+        self.assertNotIn("held ", self.model.requests[2][1])
+        self.assertTrue(after["capture"]["aligned"])
+
+    @requires_client
     async def test_doctor_detects_wrong_display_despite_success_report(self):
         turns = await self.run_fixture(["click 1 640 400"], ["done Red and blue"])
         with self.assertRaisesRegex(RuntimeError, "missed the center of display 2"):

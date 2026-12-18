@@ -57,6 +57,10 @@ final class Client {
         self.fixture = fixture
         executor = InputExecutor(live: live)
         panel = overlay ? StatusPanel() : nil
+        executor.onTimedRelease = { [weak self] error in
+            if error != nil { self?.stop("Failed to release a timed input.") }
+            else { self?.video?.record() }
+        }
     }
 
     func start() {
