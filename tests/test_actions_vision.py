@@ -25,10 +25,10 @@ class CommandTests(unittest.TestCase):
         cls.view = View(screen.current, 32)  # 256 x 128, 2x backing
         cls.views = (cls.view,)
 
-    def test_full_image_coordinates_and_native_scaling(self):
+    def test_full_image_coordinates_map_to_native_grid_once(self):
         click = parse("click 1 85 105", self.views)
         self.assertEqual(click.point, (171, 211))
-        self.assertEqual(native_line(click, .5, .5), "click 85 105")
+        self.assertEqual(native_line(click), "click 171 211")
         self.assertEqual(parse("move 1 255 127", self.views).point, (511, 255))
         scroll = parse("scroll 0 480", self.views, cursor=Cursor(0, (512, 256), (1, 1)))
         self.assertEqual(native_line(scroll), "scroll 1 1 0 480")
@@ -74,7 +74,7 @@ class CommandTests(unittest.TestCase):
                 self.assertEqual(native_line(action), wire)
         drag = parse("drag 1 3 5 to 1 10 21", self.views)
         self.assertEqual((drag.point, drag.destination), ((7, 11), (21, 43)))
-        self.assertEqual(native_line(drag, .5, .5), "drag 3 5 10 21")
+        self.assertEqual(native_line(drag), "drag 7 11 21 43")
         for line in ("drag 2 1 1 to 2 128 0", "drag 2 1 1 to 2 0 64", "drag 2 1 1 to 1 3 4",
                      "drag 2 1 1 to 2 32", "delta 2 5 5 -2049 0",
                      "hold 2 128 0 left 1", "hold 2 1 2 middle 1", "hold 2 1 2 left 5001"):

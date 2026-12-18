@@ -6,19 +6,17 @@ CLIENT = .build/native/debug/SkydiveClient
 export SKYDIVE_TIMEOUT
 export FREEDIVE_URL FREEDIVE_VISION
 
-.PHONY: live preview setup test demo client doctor check pointer-test probe gpu-probe motion
-.DEFAULT_GOAL := demo
-demo: .venv/.installed .build/fixture
-	$(PY) -m tests.demo
+.PHONY: doctor live preview setup test client check pointer-test gpu-probe motion
+.DEFAULT_GOAL := doctor
+
+doctor: setup
+	$(PY) -m transport.doctor
 
 live: setup
 	$(PY) -m transport.client --execute
 
 preview: setup
 	$(PY) -m transport.client
-
-probe: setup
-	$(PY) -m tests.ws_probe
 
 gpu-probe: .venv/.installed
 	$(PY) -m tests.ws_gpu_probe
@@ -33,10 +31,6 @@ setup: .venv/.installed client
 	uv pip install --python $(PY) -r requirements.txt
 	touch $@
 
-.build/fixture: native/Fixture.swift
-	mkdir -p .build
-	swiftc -module-cache-path .build/fixture-cache $< -o $@
-
 .build/fixture-guard: tests/FixtureGuard.swift
 	mkdir -p .build
 	swiftc -module-cache-path .build/fixture-cache $< -o $@
@@ -48,9 +42,6 @@ client: $(CLIENT)
 $(CLIENT): native/Package.swift $(wildcard native/Client/*.swift)
 	swift build $(SWIFT_ARGS) --product SkydiveClient
 
-doctor: client
-	$(CLIENT) doctor
-
 # Command Line Tools installs swift-testing outside the default search path.
 CLT := $(shell xcode-select -p 2>/dev/null)/Library/Developer
 ifneq ($(wildcard $(CLT)/Frameworks/Testing.framework),)
@@ -60,5 +51,5 @@ endif
 pointer-test: client
 	swift test $(SWIFT_ARGS) $(TEST_FLAGS)
 
-check: setup test demo pointer-test
+check: setup test pointer-test
 	$(PY) -m tests.native_check

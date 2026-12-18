@@ -12,9 +12,14 @@ struct ClientMain {
                                 ("Input Monitoring", monitoring)] {
                 print("\(label) · \(ok ? "OK" : "check permission")")
             }
-            print("Displays · \(Display.connected().count) connected · \(Display.active().count) active")
-            if !DesktopAccess.current() { print("Capture paused until the desktop is active and unlocked") }
-            exit(recording && posting && monitoring ? 0 : 1)
+            let active = Display.active().count
+            let unlocked = DesktopAccess.current()
+            print("Displays · \(Display.connected().count) connected · \(active) active")
+            if !recording || !posting || !monitoring {
+                print("Enable missing permissions in System Settings → Privacy & Security.")
+            }
+            if active == 0 || !unlocked { print("Wake the display and unlock your Mac.") }
+            exit(recording && posting && monitoring && active > 0 && unlocked ? 0 : 1)
         }
 
         let modes = ["--controller", "--stream", "--stream-preview", "--stream-fixture"]

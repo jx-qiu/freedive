@@ -1,6 +1,6 @@
 # Connect a model server
 
-The [freedive gateway](../gateway/skydive_gateway.py) hosts the [WebSocket service](websocket.md) and agent in the vLLM API process. The [embedded adapter](../gateway/embedded.py) passes selected images to the model in memory and keeps the conversation open between actions. [The demo](../README.md#try-the-demo) works without a model server.
+The [freedive gateway](../gateway/skydive_gateway.py) hosts the [WebSocket service](websocket.md) and agent in the vLLM API process. The [embedded adapter](../gateway/embedded.py) passes selected images to the model in memory and keeps the conversation open between actions.
 
 - **Someone else runs the agent server.** Follow the [WebSocket client setup](websocket.md#connect-the-mac). The Mac needs the server’s internal address.
 - **You run the server.** Start with a working vLLM deployment and [add the gateway](#add-the-gateway-to-vllm). Building the Mac client does not install vLLM or download model weights.
@@ -24,7 +24,7 @@ The [freedive gateway](../gateway/skydive_gateway.py) hosts the [WebSocket servi
    ```
 
 3. Add `--middleware gateway.skydive_gateway.Gateway --worker-extension-cls gateway.worker.VisionWorker` to your existing `vllm serve` command. Use one API frontend process to own the WebSocket listener. Keep the model path and worker parallelism. Bind the vLLM API to `127.0.0.1`. The separate agent socket listens on TCP port 80 at `FREEDIVE_HOST`. The default [GPU encoder](vision.md) requires local workers with CUDA peer access, a local checkpoint and space for the shared GPU buffer.
-4. Check capacity using the table below. Restart vLLM with the new launcher when it is idle, then [connect the Mac](websocket.md#connect-the-mac) and run `make motion` to verify the full pipeline.
+4. Check capacity using the table below. Restart vLLM with the new launcher when it is idle, then [connect the Mac](websocket.md#connect-the-mac) and run `make doctor` to check the connection and model.
 
 | Setting | What to allow |
 | --- | --- |
@@ -41,7 +41,7 @@ The middleware sets `temperature=1.0`, `top_p=1.0`, disables reasoning and caps 
 
 | Command | What to check |
 | --- | --- |
-| `make probe` | The agent sees red and blue synthetic displays and clicks the center of display 2. |
+| `make doctor` | The Mac reports its permissions and displays. The model sees synthetic red and blue displays and sends a simulated click to the center of display 2. |
 | `make gpu-probe` | The first frames and subsequent P-frames of two displays reach the model through NVDEC and GPU embedding descriptors. |
 | `make motion` | After a simulated click, the agent sees a new color. The probe checks [vision overlap](vision.md#verify-the-path) in the default mode. |
 | `make check` | Local tests cover context continuation and compaction with scripted replies. They run without a model server. |

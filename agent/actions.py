@@ -257,7 +257,7 @@ def parse(line: str, views: Sequence[View], cursor: Cursor | None = None) -> Com
     return Command(verb, args, line, display_id)
 
 
-def native_line(action: Command, sx: float = 1, sy: float = 1) -> str:
+def native_line(action: Command) -> str:
     if action.point:
         verb = action.verb
         x, y, *tail = action.args
@@ -265,11 +265,7 @@ def native_line(action: Command, sx: float = 1, sy: float = 1) -> str:
             verb, tail = "click", ["right"]
         elif verb in {"hold", "down"}:
             verb = "hold mouse"
-        elif verb == "drag":
-            tail = [int(tail[0] * sx), int(tail[1] * sy)]
-        elif verb == "delta":
-            tail = [round(tail[0] * sx), round(tail[1] * sy)]
-        return " ".join(map(str, (verb, int(x * sx), int(y * sy), *tail)))
+        return " ".join(map(str, (verb, x, y, *tail)))
     if action.verb in {"down", "up"}:
         key, = action.args
         name = "mouse " + _BUTTONS[key] if key in _BUTTONS else key

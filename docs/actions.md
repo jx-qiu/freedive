@@ -4,11 +4,11 @@ These are the commands the model sends to freedive. In the [instruction panel](u
 
 ## Read a turn
 
-Suppose the user asks the agent to look up Jev in a directory. Once the search field has focus, the model can replace its contents and submit the search in a single reply.
+Suppose the user asks the agent to search for a file named `notes.txt`. Once the search field has focus, the model can replace its contents and submit the search in a single reply.
 
 ```text
 press cmd+a
-type Jev
+type notes.txt
 press enter
 ```
 
@@ -91,8 +91,8 @@ These commands work in [task memory](architecture.md#how-long-tasks-fit-in-memor
 | Example | Effect |
 | --- | --- |
 | `note The search found one match.` | Save a fact for later. |
-| `write query Jev` | Create or replace a virtual file called `query`. Use a single word for its name. |
-| `append query Chen` | Append literal text without adding a separator. This would produce `JevChen`. |
+| `write query notes` | Create or replace a virtual file called `query`. Use a single word for its name. |
+| `append query .txt` | Append literal text without adding a separator. This would produce `notes.txt`. |
 | `read query` | Retrieve the contents of the virtual file. |
 | `history 10` | Retrieve up to ten recent events in chronological order with their IDs. The count can be 1 through 30. |
 | `history 10 341` | Retrieve up to ten events before event 341. |
@@ -106,11 +106,11 @@ The model may see `cursor 1 220 90`, `held shift mouse1` or `pending 2` alongsid
 After checking the result and waiting for pending inputs to finish, the model can end the instruction with a standalone reply.
 
 ```text
-done The results show one match for Jev, in Engineering.
+done I found notes.txt in the Documents folder.
 ```
 
 If the user needs to resolve a blocker, the model can pause with a standalone request for help.
 
 ```text
-stop The directory requires sign-in. Please sign in and choose Resume.
+stop The shared folder requires sign-in. Please sign in and choose Resume.
 ```

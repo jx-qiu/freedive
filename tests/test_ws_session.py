@@ -20,7 +20,7 @@ from transport.media import pack
 from tests.test_ws_media import encode, sample
 from server.service import app_for, serve
 from server.screen import RemoteScreen
-from tests.ws_probe import check_inputs
+from transport.doctor import check_inputs, main as doctor
 from tests.test_loop import Model
 
 requires_client = unittest.skipUnless(CLIENT.is_file(), "Build the Mac fixture with make client")
@@ -51,6 +51,29 @@ class WebSocketSessionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await socket.receive_json(), dict(model="scripted", trace=False, persistent=False))
             async with client.get(self.server.make_url("/"), headers={"Origin": "https://example.org"}) as response:
                 self.assertEqual(response.status, 403)
+
+    @requires_client
+    async def test_doctor_checks_server_even_when_the_mac_needs_permissions(self):
+        local = AsyncMock()
+        local.wait.return_value = 1
+        self.model = Model(["click 2 400 300"], ["done Red and blue"])
+        self.model.model = "scripted"
+        out = StringIO()
+        with (patch.dict(os.environ, FREEDIVE_URL=self.args.url),
+              patch("transport.doctor._launch", return_value=local) as launch,
+              redirect_stdout(out), self.assertRaisesRegex(SystemExit, "Server check passed")):
+            await doctor()
+        launch.assert_awaited_once_with(CLIENT, "doctor")
+        self.assertIn("Verified one simulated click", out.getvalue())
+        self.assertNotIn("Ready.", out.getvalue())
+
+    async def test_doctor_rejects_unreachable_server_after_local_success(self):
+        local = AsyncMock()
+        local.wait.return_value = 0
+        with (patch("transport.doctor._launch", return_value=local),
+              patch("transport.doctor.session", side_effect=ConnectionRefusedError("offline")),
+              redirect_stdout(StringIO()), self.assertRaisesRegex(SystemExit, "FREEDIVE_URL")):
+            await doctor()
 
     async def test_large_keyframe_and_new_layout_share_one_socket(self):
         self.model = Model(["done First"], ["done Second"])
@@ -137,7 +160,13 @@ class WebSocketSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(check_inputs([before, after]))
 
     @requires_client
-    async def test_probe_detects_extra_click_despite_success_report(self):
+    async def test_doctor_detects_wrong_display_despite_success_report(self):
+        turns = await self.run_fixture(["click 1 640 400"], ["done Red and blue"])
+        with self.assertRaisesRegex(RuntimeError, "missed the center of display 2"):
+            check_inputs(turns)
+
+    @requires_client
+    async def test_doctor_detects_extra_click_despite_success_report(self):
         turns = await self.run_fixture(["click 1 640 400\nmove 2 400 300\nclick 2 400 300"], ["done Success"])
         with self.assertRaisesRegex(RuntimeError, "Expected one click"):
             check_inputs(turns)

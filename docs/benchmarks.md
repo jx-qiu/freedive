@@ -2,7 +2,7 @@
 
 Start with **one offscreen task** to check that the agent can complete a goal. In `focus`, the agent turns on Focus mode in a sample dashboard. The test then asks the page whether Focus mode is on and whether the records are intact.
 
-Both freedive runners stream H.264 over WebSocket to the [agent inside vLLM](architecture.md). The Mac executes returned commands and grades the result. For a local demo without a model, run `make demo` from the repository root.
+Both freedive runners stream H.264 over WebSocket to the [agent inside vLLM](architecture.md). The Mac executes returned commands and grades the result.
 
 | Runner | Tasks | What the model sees | Where actions go |
 | --- | ---: | --- | --- |
@@ -13,11 +13,11 @@ Both freedive runners stream H.264 over WebSocket to the [agent inside vLLM](arc
 
 ## Prepare your terminal
 
-[Connect to the agent server](websocket.md#connect-the-mac) and open the repository root in Terminal. Use the same URL as the live client. Replace the example IP with your server’s internal address. Use `make motion` to check the connection with synthetic video. If the GPU encoder is still loading, [repeat the probe](vision.md#verify-the-path) once it has warmed up.
+[Connect to the agent server](websocket.md#connect-the-mac) and open the repository root in Terminal. Use the same URL as the live client. Replace the example IP with your server’s internal address. `make doctor` checks the Mac and tests the server with synthetic video. The offscreen runner needs a working server and can run without desktop permissions.
 
 ```sh
 export FREEDIVE_URL=ws://192.0.2.10
-make motion
+make doctor
 ```
 
 Direct Python commands use your shell environment. Only Make reads `local.mk`. Both runners accept `--url` and `--vision`. Set `FREEDIVE_VISION` or use `--vision pixels`, `--vision prepare` or `--vision overlap` to override the server’s [vision mode](vision.md#choose-a-mode). The server selects the model.
@@ -49,13 +49,12 @@ The [WebKit runner](../tests/headless.py) creates a fresh browser context for ea
 
 ## Native Mac
 
-**This runner controls your desktop and streams every active display to the agent server.** Use a dedicated account or a clean desktop, hide sensitive content and notifications on every display, and check the [macOS permissions](../README.md#2-check-permissions) first. Physical input interrupts the agent.
+**This runner controls your desktop and streams every active display to the agent server.** Use a dedicated account or a clean desktop, hide sensitive content and notifications on every display, and check [Mac permissions](usage.md#troubleshooting) first. Physical input interrupts the agent.
 
-After [preparing your terminal](#prepare-your-terminal), build the client and test helper. Check that Screen Recording, Accessibility and Input Monitoring are enabled.
+After [preparing your terminal](#prepare-your-terminal), confirm that Screen Recording, Accessibility and Input Monitoring passed the Mac checks. Build the test helper.
 
 ```sh
-make setup .build/fixture-guard
-make doctor
+make .build/fixture-guard
 ```
 
 Run one case or all 28. Leave the desktop alone while each command runs.

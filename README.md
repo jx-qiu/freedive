@@ -1,107 +1,40 @@
 # freedive
 
-**A fast, open-source computer-use agent for macOS.**
+**A fast, open-source computer-use agent for macOS.** Describe a task and freedive opens apps, clicks and types for you.
 
-Tell freedive what you want to do in plain language. It looks at your screens, opens apps, clicks and types. You can interrupt it mid-task, correct an instruction or ask a follow-up.
+## Quickstart
 
-During a task, your Mac streams all displays through one WebSocket. The server [prepares new frames while the model writes commands](docs/vision.md) and sends back each command as it arrives. Your Mac can act on the first command while the model is still writing the next one.
-
-[Try the demo](#try-the-demo) · [Use your own desktop](#use-your-own-desktop) · [How it works](docs/architecture.md) · [Benchmarks](docs/benchmarks.md) · [All docs](docs/README.md)
-
-## Try the demo
-
-You’ll need an Apple silicon Mac running macOS 14 or later, Swift 6, Make and uv.
-
-<details>
-<summary>Set up the tools and open the project in Terminal</summary>
-
-1. Run `xcode-select --install` to get Swift and Make through [Apple’s Command Line Tools](https://developer.apple.com/documentation/xcode/installing-the-command-line-tools/). Skip this if you already have them.
-2. If you use Homebrew, run `brew install uv`. Otherwise, follow the [uv installation guide](https://docs.astral.sh/uv/getting-started/installation/).
-3. Download and unzip the source or clone the repository. In Terminal, type `cd` followed by a space, drag the project folder into the window and press Return. Run `ls` and look for `Makefile`.
-
-</details>
-
-From the project folder, run the demo.
-
-```sh
-make demo
-```
-
-On the first run, uv sets up Python 3.13 and downloads dependencies. A scripted demo opens a sample team directory, searches for **Jev** and closes the window. It needs no model server or desktop permissions. Look for this line in Terminal.
-
-```text
-Directory readback · 'Results for Jev'
-```
-
-<details>
-<summary>See the demo result</summary>
-
-![The sample directory shows one match for Jev, Jev Chen in Engineering](docs/verified-search.jpg)
-
-</details>
-
-## Use your own desktop
-
-| Command | Displays sent to the server | What happens on your Mac |
-| --- | --- | --- |
-| `make demo` | None | A local script searches the sample directory |
-| `make probe` | Two synthetic displays | Test the WebSocket connection and model without sharing your desktop |
-| `make gpu-probe` | Two changing synthetic displays | Check GPU decode and inference on keyframes and predictive frames |
-| `make motion` | One changing synthetic display | Verify concurrent GPU encoding and the next observation after a simulated click |
-| `make preview` | All active displays | Terminal shows the first proposed actions |
-| `make live` | All active displays | The agent uses your real mouse and keyboard |
-
-**Before preview or live use**, hide private windows and notifications on every display. Both modes send video, instructions and input state to the agent server, which may be remote. Check the server’s [data retention settings](docs/usage.md#privacy-and-saved-data).
-
-### 1. Connect to the agent server
-
-The agent runs inside the vLLM API process. Follow the [server setup](docs/websocket.md) or get its internal address from the operator. Use a trusted network. Video, instructions and input commands travel over a plain WebSocket without encryption or authentication.
-
-Replace the example address with your server’s address. The default port is 80.
+**1. Check your setup.** From the project folder on your [Mac](#prerequisites), run the following with your [server address](docs/websocket.md#connect-the-mac). Skip the export for localhost.
 
 ```sh
 export FREEDIVE_URL=ws://192.0.2.10
-make probe
-```
-
-This sends two color cards through the video and inference path. Both [benchmark runners](docs/benchmarks.md) use the same WebSocket connection. Start with offscreen WebKit to test a graded task without sharing your desktop.
-
-### 2. Check permissions
-
-```sh
 make doctor
 ```
 
-In **System Settings → Privacy & Security**, enable permissions for the terminal app or client macOS identifies. The build still calls the client `SkydiveClient`.
+`make doctor` installs dependencies, builds the client and checks Mac permissions. It tests the model with two synthetic displays and a simulated click. Your desktop stays private.
 
-- **Preview** needs only **Screen Recording**. You can proceed if the other two checks fail.
-- **Live** also needs **Accessibility** and **Input Monitoring**. Run `make doctor` again and look for three `OK` results and at least one active display.
+If needed, enable **Screen Recording**, **Accessibility** and **Input Monitoring** under **System Settings → Privacy & Security** for the app macOS identifies. Rerun `make doctor` and look for `Ready. Run make live.`
 
-If you restart Terminal, reopen the project folder and restore any custom connection settings.
-
-### 3. Preview a task
-
-```sh
-make preview
-```
-
-With Calculator closed, enter `Open Calculator.` at the prompt. Look for a `simulated` line. Calculator should stay closed. Type `/quit` to return to the shell.
-
-### 4. Go live
-
-**Move the mouse to pause.** Live mode can edit files and run commands without asking you to approve each action. Stay nearby and watch the screen.
+**2. Start freedive** in the same terminal. Hide private windows and notifications first. Live mode streams **all active displays** and lets the agent control your Mac. Use a trusted network because the WebSocket is unencrypted and unauthenticated.
 
 ```sh
 make live
 ```
 
-Paste this task into the panel and choose **Send**.
+Type a task in the panel and choose **Send**.
 
 > Open Calculator and multiply 27 by 43. Put the equation and result in a new TextEdit document. Leave it open without saving.
 
-Leave the mouse and keyboard alone while freedive works. When the panel returns, check that the new document shows **27 × 43 = 1161**.
+**Move the mouse to pause.** Choose **Resume** to continue or **Quit** to end the session.
 
-Choose **Resume** after a pause, **Send** to give a new instruction or **Quit** to end the session. [Using freedive](docs/usage.md) covers follow-ups, time limits and troubleshooting.
+## Prerequisites
+
+- Apple silicon Mac running macOS 14 or later.
+- Swift 6 and Make. Run `xcode-select --install` to install Apple’s Command Line Tools.
+- [uv](https://docs.astral.sh/uv/getting-started/installation/). With Homebrew, run `brew install uv`.
+- A running [freedive server](docs/gateway.md). The default port is 80.
+
+[Usage and troubleshooting](docs/usage.md) · [How it works](docs/architecture.md) · [Benchmarks](docs/benchmarks.md) · [All docs](docs/README.md)
 
 ## License
 

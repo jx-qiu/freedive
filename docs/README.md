@@ -1,12 +1,12 @@
 # freedive documentation
 
-Start with the [quickstart](../README.md). The demo runs locally. `make probe` tests the agent server with two synthetic displays. Preview and live control stream your desktop to that server.
+Follow the [quickstart](../README.md#quickstart) to connect your Mac. Run `make doctor` to check permissions and test the server with synthetic displays. Run `make live` when you’re ready to share your screens and let freedive control your Mac.
 
 ## Use freedive
 
 | I want to… | Start here |
 | --- | --- |
-| Try the project without a model | [Run the demo](../README.md#try-the-demo) |
+| Give the agent its first task | [Steer a live session](usage.md#steer-a-live-session) |
 | Connect my Mac to an agent server | [WebSocket setup](websocket.md) · [Client settings](usage.md#configuration) |
 | Set up my own server | [Enable WebSocket inside vLLM](websocket.md) · [Configure the vLLM launcher](gateway.md#add-the-gateway-to-vllm) |
 | Tune image processing | [Direct RGB, CPU preparation and GPU encoding](vision.md) |

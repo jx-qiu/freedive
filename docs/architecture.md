@@ -14,7 +14,7 @@ Quartz executor    ◀───── JSON control ─────────�
 
 A **turn** pairs a desktop observation with one model reply. A **session** can span many turns and multiple user instructions.
 
-Use `make probe` to exercise WebSocket with synthetic displays. For an offline example, run `make demo`. In the [scripted search](../tests/demo_model.py), the agent types `Jev`, clicks Search and checks the results on a later turn. The [demo](../tests/demo.py) uses the same Python loop as live mode, with a local test window and scripted replies in place of the desktop and model server.
+Run `make doctor` to check the Mac and exercise this path with two synthetic displays. The Mac simulates the model’s click and sends a receipt back to the server. Your desktop stays private during the check.
 
 ## Follow a live instruction
 

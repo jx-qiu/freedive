@@ -1,6 +1,6 @@
 # Using freedive
 
-[Start with the demo](../README.md#try-the-demo) if this is your first run. To use your desktop, [connect to the agent server](websocket.md) and check your [Mac permissions](../README.md#2-check-permissions).
+For your first session, [set the server address](websocket.md#connect-the-mac) and run `make doctor` from the project folder. It checks your Mac’s permissions and displays, then tests the model with two synthetic displays and simulated input.
 
 [Controls](#steer-a-live-session) · [Privacy](#privacy-and-saved-data) · [Configuration](#configuration) · [Command line](#command-line) · [Troubleshooting](#troubleshooting)
 
@@ -32,8 +32,6 @@ Pausing stops capture, clears queued commands and releases held keys and mouse b
 Run `make preview` and type the task in Terminal. A line such as `→ simulated 'open Calculator'` shows a proposed action. The preview simulates the first batch, then waits for another instruction. If the model asks for another look before acting, you may see several turns. A preview cannot verify the eventual result in an app.
 
 In Terminal, type `/stop` to pause, `/resume` to continue or `/quit` to exit. In live mode, use the panel. The terminal running `make live` ignores typed instructions.
-
-Use `make probe` to test the connection with two synthetic displays and simulated input.
 
 ## Privacy and saved data
 
@@ -69,7 +67,7 @@ The WebSocket service reads the model name from vLLM. The [freedive benchmarks](
 
 ## Command line
 
-Run `make setup` once to build the client and Python environment. Run `.venv/bin/python -m transport.client --help` for all options.
+`make doctor` and `make live` both build the client and Python environment automatically. Run `.venv/bin/python -m transport.client --help` for all options.
 
 To preview one instruction and exit, redirect standard input from `/dev/null`.
 
@@ -104,11 +102,11 @@ Without an interactive terminal, supply `--task`. The process runs one instructi
 
 | Symptom | What to check |
 | --- | --- |
-| `uv`, `swift` or `make` is missing | Follow the [installation links](../README.md#try-the-demo), reopen Terminal and run `uv --version`, `swift --version` and `make --version`. |
-| `make doctor` reports `check permission` | Enable the listed permission under **System Settings → Privacy & Security**. Reopen the terminal app if macOS asks. The command exits with an error until all three checks pass. Preview only needs Screen Recording. |
+| `uv`, `swift` or `make` is missing | Follow the [installation links](../README.md#prerequisites), reopen Terminal and run `uv --version`, `swift --version` and `make --version`. |
+| `make doctor` reports `check permission` | Enable the listed permission under **System Settings → Privacy & Security**. Reopen the terminal app if macOS asks. Live control requires all three permissions. Preview only needs Screen Recording. |
 | `0 active` displays or capture is paused | Unlock the Mac, wake the display and run from the active desktop session. Check `make doctor` again. |
 | The display layout changed | Check newly connected displays for sensitive content. Restart if you now have more displays than at session start. |
-| WebSocket connection failure | Run `make probe`. Check the [server address and port](websocket.md). `make doctor` only checks the Mac. |
+| WebSocket connection failure | Check the [server address and port](websocket.md#connect-the-mac), then rerun `make doctor` in the same terminal. |
 | `Persistent inference failed` | Check the [vLLM logs and gateway configuration](gateway.md#troubleshooting). |
 | The agent reports success too soon | Inspect the app yourself. Tell the agent what is still missing and how to check it. |
 | Time or turn limit reached | Review what changed before sending a new instruction. The agent cannot roll back partial work. |

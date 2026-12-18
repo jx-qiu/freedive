@@ -48,7 +48,7 @@ python -m tests.gpu_ipc_probe 0 1
 
 The video check compares CPU and GPU decode plus view preparation on a keyframe and 11 predictive frames at two sizes. It also checks colors, historical views and close-ups. The preprocessing check compares patches and image spans against the vLLM reference. The IPC check verifies exact BF16 transfers to worker processes on GPUs 0 and 1. Omit the device list to check every visible GPU.
 
-From a [connected Mac](websocket.md), run `make gpu-probe` to verify that both synthetic displays use GPU images from the initial keyframes through a pair of changed P-frames. Run `make motion` for a single screen that changes during a long reply, or `make probe` for the native Swift fixture. These commands simulate input. Their end-to-end checks also depend on the model following the task instructions.
+From a [connected Mac](websocket.md), run `make doctor` to check the Mac and the server using the native Swift fixture. For a deeper check, `make gpu-probe` verifies GPU inference on two synthetic displays from the initial keyframes through a pair of changed P-frames. Use `make motion` for one screen that changes during a long reply. These commands simulate input. Their end-to-end checks also depend on the model following the task instructions.
 
 ## Taiji measurements with WebSocket video
 

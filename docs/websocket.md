@@ -26,13 +26,12 @@ Replace the example address with the server’s internal address. Run the follow
 
 ```sh
 export FREEDIVE_URL=ws://192.0.2.10
-make probe
-make motion
+make doctor
 ```
 
-The [first probe](../tests/ws_probe.py) sends two synthetic displays, checks for one simulated click at `400 300` on display 2 and reports whether the agent received a post-click frame. The [second probe](../tests/ws_motion.py) uses a color change to verify [visual processing](vision.md#verify-the-path). Neither needs desktop capture.
+`make doctor` checks Mac permissions and active displays. It also sends two synthetic color cards through the WebSocket and verifies a simulated click on the second display. The test does not stream your desktop or move your pointer. The server check still runs if a Mac permission is missing. See [troubleshooting](usage.md#troubleshooting) for either kind of failure.
 
-Check [Mac permissions](../README.md#2-check-permissions) before using `make preview` or `make live`. Both send all active displays. Only live mode executes inputs.
+Look for `Ready. Run make live.` in Terminal. Hide private windows and notifications on every display. Run `make live` in the same terminal to [send your first instruction](usage.md#steer-a-live-session). Live mode streams your screens and controls your mouse and keyboard.
 
 ## Wire format
 
