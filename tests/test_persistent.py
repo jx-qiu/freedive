@@ -24,6 +24,8 @@ class FakeEngine:
     limit = 100
 
     def __init__(self, script):
+        self.lease = SimpleNamespace(aclose=AsyncMock())
+        self.transfer = {}
         self.pending = asyncio.Queue()
         self.script = iter(script)
         self.updates = []

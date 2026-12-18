@@ -17,7 +17,10 @@ from tests.test_persistent import FakeEngine
 
 def state():
     config = SimpleNamespace(served_model_name="test")
-    return SimpleNamespace(engine_client=SimpleNamespace(model_config=config))
+    parallel = SimpleNamespace(worker_extension_cls="")
+    return SimpleNamespace(engine_client=SimpleNamespace(model_config=config),
+                           vllm_config=SimpleNamespace(parallel_config=parallel),
+                           freedive_pool=object())
 
 
 class EmbeddedTests(unittest.IsolatedAsyncioTestCase):

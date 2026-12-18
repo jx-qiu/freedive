@@ -23,7 +23,7 @@ The [freedive gateway](../gateway/skydive_gateway.py) hosts the [WebRTC service]
    export FREEDIVE_TOKEN_FILE=/path/to/freedive/.state/rtc.token
    ```
 
-3. Add `--middleware gateway.skydive_gateway.Gateway --enable-mm-embeds` to your existing `vllm serve` command. Use one API frontend process to own the WebRTC listener. Keep the model path and worker parallelism. Bind to `127.0.0.1` and restrict access to trusted clients. The default [GPU encoder](vision.md) requires embedding support and a local checkpoint.
+3. Add `--middleware gateway.skydive_gateway.Gateway --worker-extension-cls gateway.worker.VisionWorker` to your existing `vllm serve` command. Use one API frontend process to own the WebRTC listener. Keep the model path and worker parallelism. Bind to `127.0.0.1` and restrict access to trusted clients. The default [GPU encoder](vision.md) requires local workers with CUDA peer access, a local checkpoint and space for the shared GPU buffer.
 4. Check capacity using the table below. Restart vLLM with the new launcher when it is idle, then [connect the Mac](webrtc.md#connect-the-mac) and run `make rtc-motion` to verify the full pipeline.
 
 | Setting | What to allow |

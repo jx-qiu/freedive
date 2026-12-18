@@ -5,6 +5,7 @@ import logging
 
 from agent.persistent import GatewayError, InferenceModel
 from server.service import serve
+from .pool import gpu_pool
 from .skydive_gateway import Engine, serve_session
 from .visual import pipeline
 
@@ -14,7 +15,7 @@ def with_agent(lifespan):
     @asynccontextmanager
     async def run(app):
         async with lifespan(app) as state:
-            async with serve(lambda mode: EmbeddedModel(app.state, mode)):
+            async with gpu_pool(app.state), serve(lambda mode: EmbeddedModel(app.state, mode)):
                 yield state
 
     return run
@@ -24,6 +25,8 @@ class EmbeddedModel(InferenceModel):
     backend = "embedded"
 
     def __init__(self, state, mode):
+        if mode == "overlap" and state.freedive_pool is None:
+            raise ValueError("GPU overlap requires --worker-extension-cls gateway.worker.VisionWorker")
         super().__init__(state.engine_client.model_config.served_model_name)
         self.state = state
         self.vision = pipeline(state, mode)
@@ -69,5 +72,6 @@ class _Channel:
         return event
 
     async def aclose(self):
-        self.task.cancel()
-        await asyncio.gather(self.task, return_exceptions=True)
+        if not self.task.cancelling():
+            self.task.cancel()
+        await asyncio.shield(asyncio.gather(self.task, return_exceptions=True))

@@ -2,7 +2,7 @@
 
 The language workers own the tensor-parallel process group. This encoder
 uses full vision weights and local GEMMs so it can run concurrently without
-entering any of their collectives. Only CPU embeddings cross that boundary.
+entering any of their collectives. Selected spans stay on the GPU.
 """
 import json
 from pathlib import Path
@@ -20,6 +20,8 @@ from vllm.models.deepseek_v41.common.mm_preprocess import (
 )
 from vllm.models.deepseek_v41.common.vl_cudagraph import DeepseekV4VLEncoderCudaGraphMixin
 from vllm.transformers_utils.configs.deepseek_v41 import DeepseekV41Config
+
+from .pool import Embedding
 
 
 class Tower:
@@ -86,11 +88,14 @@ class Tower:
         return self._linear("aligner.w2", F.gelu(self._linear("aligner.w1", merged)))
 
     @torch.inference_mode()
-    def encode(self, image: Image.Image) -> dict[str, torch.Tensor]:
+    def encode(self, image: Image.Image) -> Embedding:
         patches, h, w, rows, cols = self.processor(image, do_rescale=False, do_normalize=False)
         with torch.cuda.device(self.device), sdpa_kernel(SDPBackend.CUDNN_ATTENTION):
             features = self._vision(patches, h, w)
             projected = self._align(features, h, w)
             span = DeepseekV4VLEncoderCudaGraphMixin._build_image_span(
                 self, projected, image_token_types(rows, cols))
-            return {"image_embeds": span.cpu(), "llm_grid": torch.tensor([[rows, cols]])}
+            span = span.contiguous()
+            # Publish only completed work to the preparation cache.
+            torch.cuda.current_stream().synchronize()
+            return Embedding(span, rows, cols)

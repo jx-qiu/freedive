@@ -7,6 +7,7 @@ import os
 from time import monotonic, time
 
 from agent.visual import VisualPipeline
+from .pool import Embedding
 
 # One worker owns the tower and CUDA context. No TP collectives or LM slots.
 _worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="freedive-vision")
@@ -22,7 +23,7 @@ def _encode(model_path, image):
     tower = _tower(model_path)
     start = monotonic()
     embedding = tower.encode(image)
-    return embedding, (monotonic() - start) * 1000
+    return replace(embedding, image=image), (monotonic() - start) * 1000
 
 
 def pipeline(state, mode):
@@ -63,6 +64,31 @@ class Patches:
             raise ValueError("Unexpected image span")
         return cls(tokens, item, position, digest)
 
+    @classmethod
+    def from_gpu(cls, item, key, pool_id, offset):
+        """Only the descriptor and grid cross the engine's CPU queues."""
+        import torch
+        from vllm.models.deepseek_v41.common.mm_preprocess import IMAGE_SENTINEL_BASE_ID, num_image_tokens
+        from vllm.multimodal.inputs import (
+            MultiModalBatchedField, MultiModalFieldElem, MultiModalKwargsItem, PlaceholderRange,
+        )
+
+        count = num_image_tokens(item.rows, item.cols)
+        if item.span.shape[0] != count:
+            raise ValueError("Embedding length does not match its image grid")
+        field = MultiModalBatchedField(keep_on_cpu=True)
+
+        def metadata(*values):
+            data = torch.tensor(values, dtype=torch.int64, device="cpu")
+            return MultiModalFieldElem(data=data, field=field, skip_mm_cache=True)
+
+        features = MultiModalKwargsItem({
+            "freedive_gpu": metadata(pool_id, offset, count),
+            "llm_grid": metadata(item.rows, item.cols),
+        })
+        return cls([IMAGE_SENTINEL_BASE_ID] * count, features,
+                   PlaceholderRange(offset=0, length=count), "freedive-ipc-" + key)
+
 
 def assemble(ids, images):
     """Expand only the image sentinels emitted by the DeepSeek tokenizer."""
@@ -85,13 +111,9 @@ def assemble(ids, images):
     return result
 
 
-def batch(items):
-    import torch
-    return {key: torch.cat([item[key] for item in items]) for key in ("image_embeds", "llm_grid")}
-
-
 async def render(engine, message, content, first):
     """Use DeepSeek's own template, image-span expansion and multimodal cache."""
+    engine.transfer = {}
     keys = [key for key in message["images"] if key is not None]
     items = message["vision"]
     messages = []
@@ -108,13 +130,27 @@ async def render(engine, message, content, first):
         return assemble(ids, items)
     prompt = {"prompt_token_ids": ids}
     if items:
-        if isinstance(items[0], dict):
-            kind = "embed"
-            images = items[0] if len(items) == 1 else await asyncio.to_thread(batch, items)
+        if isinstance(items[0], Embedding):
+            offsets = await engine.lease.publish(keys, items)
+            if offsets is not None:
+                patches = [Patches.from_gpu(item, key, engine.lease.pool_id, offset)
+                           for item, key, offset in zip(items, keys, offsets, strict=True)]
+                engine.transfer = {"gpu_embedding_bytes": sum(item.nbytes for item in items),
+                                   "gpu_descriptor_bytes": 40 * len(items)}
+                return assemble(ids, patches)
+            engine.transfer = {
+                "vision_path": "pixels", "gpu_buffer_full": True, "vision_ready": 0,
+                "vision_encode_ms": 0, "vision_prepare_ms": 0, "vision_overlap_ms": 0,
+            }
+            images = [item.image for item in items]
         else:
-            kind = "pixels"
             images = [item.native for item in items]
         prompt["multi_modal_data"] = {"image": images}
-        prompt["multi_modal_uuids"] = {"image": [f"freedive-{kind}-{k}" for k in keys]}
+        prompt["multi_modal_uuids"] = {"image": ["freedive-pixels-" + key for key in keys]}
     renderer = engine.renderer.online_renderer.renderer
-    return await renderer.process_for_engine_async(prompt, time())
+    # A cancelled or over-limit update never reaches the receiver. Don't let
+    # the sender cache omit the same image on a later retry or new window.
+    rendered = await renderer.process_for_engine_async(prompt, time(), skip_mm_cache=bool(items))
+    if items:
+        rendered["skip_mm_cache"] = True
+    return rendered

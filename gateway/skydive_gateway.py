@@ -4,13 +4,13 @@ Use --middleware gateway.skydive_gateway.Gateway to run the embedded agent.
 Each context window owns a resumable engine request.
 """
 import asyncio
-from contextlib import aclosing
 import os
 from time import monotonic
 from uuid import uuid4
 
 from agent.persistent import image_label
 from . import visual
+from .pool import Lease
 
 
 class Gateway:
@@ -40,6 +40,8 @@ class Engine:
         from vllm.sampling_params import RequestOutputKind, SamplingParams
 
         self.client = state.engine_client
+        self.lease = Lease(state.freedive_pool)
+        self.transfer = {}
         self.renderer = state.openai_serving_responses
         self.limit = self.client.model_config.max_model_len
         self.slots = state.vllm_config.scheduler_config.max_num_seqs
@@ -86,7 +88,8 @@ async def serve_session(engine, incoming, send):
         raise ValueError("SKYDIVE_GATEWAY_IDLE_SECONDS must be positive")
     await send(dict(type="ready", limit=engine.limit, slots=engine.slots))
     used = 0
-    async with aclosing(engine.generate()) as output:
+    output = engine.generate()
+    try:
         while True:
             try:
                 message = await asyncio.wait_for(incoming.get(), idle_seconds)
@@ -98,8 +101,7 @@ async def serve_session(engine, incoming, send):
             # Refuse before enqueue. Oversize streaming updates may otherwise be
             # silently discarded while the caller waits forever for an answer.
             if used + size + engine.params.max_tokens > engine.limit:
-                await send(dict(type="full"))
-                return
+                break
             ready = monotonic()
             await engine.pending.put(prompt)
             count = 0
@@ -116,7 +118,23 @@ async def serve_session(engine, incoming, send):
                     # The next chunk supplies the EOS again.
                     used += size + count - 1
                     await send(dict(type="end", input_tokens=size, output_tokens=count,
-                                    context_tokens=used, render_ms=round((ready - start) * 1000, 2)))
+                                    context_tokens=used, render_ms=round((ready - start) * 1000, 2),
+                                    transfer=engine.transfer))
                     break
             else:
                 raise RuntimeError("Engine ended before action boundary")
+    finally:
+        # The worker fence must follow a successful abort. On failure quarantine
+        # those offsets rather than risk overwriting a still-readable span.
+        async def close():
+            await output.aclose()
+            await engine.lease.aclose()
+
+        closing = asyncio.create_task(close())
+        try:
+            await asyncio.shield(closing)
+        except asyncio.CancelledError:
+            await closing
+            raise
+    # The consumer closes this channel immediately upon receiving 'full'.
+    await send(dict(type="full"))

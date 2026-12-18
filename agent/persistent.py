@@ -197,6 +197,7 @@ class InferenceWindow:
                         self.previous = current
                         self.usage = {key: event[key] for key in ("input_tokens", "output_tokens")}
                         self.diagnostics.update(context_tokens=self.used, render_ms=event["render_ms"])
+                        self.diagnostics.update(event.get("transfer", {}))
                         status = "ok"
                         return
                     elif event["type"] == "full" and "ttft_ms" not in self.diagnostics:

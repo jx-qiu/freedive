@@ -13,7 +13,45 @@ from PIL import Image
 from agent.vision import RGB
 from agent.visual import VisualPipeline
 from gateway import visual
+from gateway.pool import Embedding
 from gateway.skydive_gateway import Engine
+
+
+SENTINEL = 129264
+
+
+@dataclass(frozen=True)
+class Span:
+    offset: int
+    length: int
+
+
+def vllm_stubs():
+    def mm_input(tokens, features, hashes, positions):
+        return dict(prompt_token_ids=tokens, mm_kwargs=features,
+                    mm_hashes=hashes, mm_placeholders=positions)
+
+    def tensor(values, *, dtype, device):
+        if dtype != "int64" or device != "cpu":
+            raise AssertionError("Expected CPU int64 metadata")
+        return values
+
+    return patch.dict(sys.modules, {
+        "torch": SimpleNamespace(tensor=tensor, int64="int64"),
+        "vllm.inputs.engine": SimpleNamespace(mm_input=mm_input),
+        "vllm.multimodal.inputs": SimpleNamespace(
+            MultiModalKwargsItems=dict, MultiModalKwargsItem=dict, PlaceholderRange=Span,
+            MultiModalBatchedField=SimpleNamespace, MultiModalFieldElem=SimpleNamespace),
+        "vllm.models.deepseek_v41.common.mm_preprocess": SimpleNamespace(
+            IMAGE_SENTINEL_BASE_ID=SENTINEL, num_image_tokens=lambda h, w: h * (w + 1) + 2),
+    })
+
+
+def embedding(rows, cols, image=None):
+    count = rows * (cols + 1) + 2
+    # A tensor double without CPU copy or serialization methods.
+    span = SimpleNamespace(shape=(count, 64), nbytes=count * 128)
+    return Embedding(span, rows, cols, image=image)
 
 
 class DirectRendererTests(unittest.IsolatedAsyncioTestCase):
@@ -21,11 +59,12 @@ class DirectRendererTests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(Image.Image, "save", side_effect=AssertionError("image encoded")))
         self.enterContext(patch("base64.b64encode", side_effect=AssertionError("base64 encoded")))
         self.engine = Engine.__new__(Engine)
+        self.engine.lease = SimpleNamespace(pool_id=23, publish=AsyncMock())
         self.template = Mock(side_effect=self.tokenize)
         self.engine.tokenizer = SimpleNamespace(
             apply_chat_template=self.template, bos_token_id=0, eos_token_id=1,
             convert_tokens_to_ids=lambda token: 8)
-        self.process = AsyncMock(side_effect=lambda prompt, arrival: prompt)
+        self.process = AsyncMock(side_effect=lambda prompt, arrival, skip_mm_cache: prompt)
         renderer = SimpleNamespace(process_for_engine_async=self.process)
         self.engine.renderer = SimpleNamespace(online_renderer=SimpleNamespace(renderer=renderer))
 
@@ -33,7 +72,7 @@ class DirectRendererTests(unittest.IsolatedAsyncioTestCase):
     def tokenize(messages, *, image_order, **kwargs):
         parts = messages[-1]["content"]
         image_order.extend(range(sum(part["type"] == "input_image" for part in parts)))
-        return [0, 8, 5, 7]
+        return [0, 8] + [SENTINEL] * len(image_order) + [5, 7]
 
     async def render(self, images, values, *, first=True):
         message = dict(system="rules", prefix="goal", prompt="now", images=images, vision=values)
@@ -56,7 +95,7 @@ class DirectRendererTests(unittest.IsolatedAsyncioTestCase):
             ]},
         ], tokenize=True, image_order=[0, 1], thinking=False, enable_thinking=False,
            reasoning_effort="none", add_generation_prompt=True)
-        self.assertEqual(prompt["prompt_token_ids"], [0, 8, 5, 7])
+        self.assertEqual(prompt["prompt_token_ids"], [0, 8, SENTINEL, SENTINEL, 5, 7])
         first, second = prompt["multi_modal_data"]["image"]
         self.assertIs(first, b.native)
         self.assertIs(second, a.native)
@@ -88,20 +127,56 @@ class DirectRendererTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(prompt["mm_placeholders"], original["mm_placeholders"])
         self.assertEqual(original["prompt_token_ids"][0], 0)
 
-    async def test_embedding_batch_matches_slot_order_and_uses_separate_cache_keys(self):
-        a = dict(image_embeds="A", llm_grid=(1, 3))
-        b = dict(image_embeds="B", llm_grid=(3, 4))
-        with patch.dict(sys.modules, torch=SimpleNamespace(cat=tuple)):
+    async def test_gpu_descriptors_preserve_slot_order_and_native_token_spans(self):
+        a, b = embedding(1, 3), embedding(3, 4)
+        self.engine.lease.publish.return_value = [0, 4096, 0]
+        with vllm_stubs():
             prompt = await self.render([None, "b", "a", "b"], [b, a, b], first=False)
+        self.engine.lease.publish.assert_awaited_once_with(["b", "a", "b"], [b, a, b])
+        self.process.assert_not_awaited()
         self.assertEqual([m["role"] for m in self.template.call_args.args[0]], ["user"])
-        self.assertEqual(prompt["prompt_token_ids"], [1, 8, 5, 7])
-        self.assertEqual(prompt["multi_modal_data"]["image"],
-                         dict(image_embeds=("B", "A", "B"), llm_grid=((3, 4), (1, 3), (3, 4))))
+        self.assertEqual(prompt["prompt_token_ids"], [1, 8] + [SENTINEL] * 40 + [5, 7])
+        self.assertEqual(prompt["mm_placeholders"]["image"], [Span(2, 17), Span(19, 6), Span(25, 17)])
+        self.assertEqual(prompt["mm_hashes"]["image"],
+                         ["freedive-ipc-b", "freedive-ipc-a", "freedive-ipc-b"])
+        self.assertTrue(prompt["skip_mm_cache"])
+        features = prompt["mm_kwargs"]["image"]
+        self.assertEqual([f["freedive_gpu"].data for f in features],
+                         [(23, 0, 17), (23, 4096, 6), (23, 0, 17)])
+        self.assertEqual([f["llm_grid"].data for f in features], [(3, 4), (1, 3), (3, 4)])
+        for feature in features:
+            self.assertEqual(set(feature), {"freedive_gpu", "llm_grid"})
+            for value in feature.values():
+                self.assertTrue(value.field.keep_on_cpu)
+                self.assertTrue(value.skip_mm_cache)
+        self.assertEqual(self.engine.transfer, {"gpu_embedding_bytes": 40 * 128,
+                                                "gpu_descriptor_bytes": 120})
+        await self.render([None], [], first=False)
+        self.assertEqual(self.engine.transfer, {})
+
+    async def test_full_pool_falls_back_to_original_pixels_for_every_image(self):
+        a, b = [embedding(1, 3, Image.new("RGB", (2, 1), color)) for color in ("red", "blue")]
+        self.engine.lease.publish.return_value = None
+        prompt = await self.render(["b", None, "a"], [b, a])
+        self.assertTrue(self.process.await_args.kwargs["skip_mm_cache"])
+        self.assertTrue(prompt["skip_mm_cache"])
+        first, second = prompt["multi_modal_data"]["image"]
+        self.assertIs(first, b.image)
+        self.assertIs(second, a.image)
         self.assertEqual(prompt["multi_modal_uuids"]["image"],
-                         ["freedive-embed-b", "freedive-embed-a", "freedive-embed-b"])
-        with patch.object(asyncio, "to_thread", side_effect=AssertionError("single image batched")):
-            single = await self.render(["a"], [a])
-        self.assertIs(single["multi_modal_data"]["image"], a)
+                         ["freedive-pixels-b", "freedive-pixels-a"])
+        self.assertEqual(self.engine.transfer, {
+            "vision_path": "pixels", "gpu_buffer_full": True, "vision_ready": 0,
+            "vision_encode_ms": 0, "vision_prepare_ms": 0, "vision_overlap_ms": 0,
+        })
+
+    async def test_gpu_span_must_match_grid(self):
+        bad = embedding(1, 3)
+        bad.span.shape = (5, 64)
+        self.engine.lease.publish.return_value = [0]
+        with vllm_stubs(), self.assertRaisesRegex(ValueError, "image grid"):
+            await self.render(["a"], [bad])
+        self.process.assert_not_awaited()
 
     async def test_reordered_or_dropped_image_markers_never_reach_engine(self):
         for order in ([1, 0], [0], [0, 0]):
@@ -121,26 +196,11 @@ class DirectRendererTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("multi_modal_uuids", prompt)
 
 
-@dataclass(frozen=True)
-class Span:
-    offset: int
-    length: int
-
-
 class PatchTests(unittest.IsolatedAsyncioTestCase):
-    sentinel = 129264
+    sentinel = SENTINEL
 
     def setUp(self):
-        def mm_input(tokens, features, hashes, positions):
-            return dict(prompt_token_ids=tokens, mm_kwargs=features,
-                        mm_hashes=hashes, mm_placeholders=positions)
-
-        self.enterContext(patch.dict(sys.modules, {
-            "vllm.inputs.engine": SimpleNamespace(mm_input=mm_input),
-            "vllm.multimodal.inputs": SimpleNamespace(MultiModalKwargsItems=dict),
-            "vllm.models.deepseek_v41.common.mm_preprocess": SimpleNamespace(
-                IMAGE_SENTINEL_BASE_ID=self.sentinel),
-        }))
+        self.enterContext(vllm_stubs())
 
     def prepared(self, length):
         return dict(prompt_token_ids=[self.sentinel] * length,
@@ -226,7 +286,7 @@ class BackendTests(unittest.IsolatedAsyncioTestCase):
     async def test_gpu_tower_receives_original_image_off_loop(self):
         thread = threading.get_ident()
         worker = []
-        result = {}
+        result = embedding(1, 3)
 
         def encode(image):
             worker.append((threading.get_ident(), image))
@@ -244,7 +304,8 @@ class BackendTests(unittest.IsolatedAsyncioTestCase):
         pipeline.finish(None)
         stats = {}
         item, = pipeline.select([self.card], stats)
-        self.assertIs(item, result)
+        self.assertIs(item.span, result.span)
+        self.assertIs(item.image, self.card.native)
         self.assertEqual(stats["vision_path"], "embed")
 
 
