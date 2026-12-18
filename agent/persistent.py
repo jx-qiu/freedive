@@ -176,8 +176,6 @@ class InferenceWindow:
                                         prefix_bytes=len(prefix.encode()), images_sent=len(images) - payload.count(None),
                                         text_bytes=len((prefix + prompt).encode()))
                 await self.channel.send(message)
-                if visual:
-                    visual.begin(images)
                 while True:
                     event = await self.channel.receive()
                     if event["type"] in {"delta", "end", "full"}:
@@ -188,6 +186,10 @@ class InferenceWindow:
                     if event["type"] == "delta":
                         if first_token is None:
                             first_token = monotonic()
+                        # A line can reach the desktop before EOS. Until then
+                        # leave the GPUs to prefill and the first command.
+                        if visual and not visual.generating and "\n" in event["text"]:
+                            visual.begin(images)
                         if request:
                             request.output.append(event["text"])
                         first = self.diagnostics.setdefault("ttft_ms", elapsed)

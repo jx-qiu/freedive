@@ -44,7 +44,7 @@ The first turn includes the operating instructions, current goal, text history, 
 
 If an image's number, display, crop, dimensions and RGB pixels match the previous turn, the agent sends an “unchanged” label to the model. The Mac continues streaming video. The agent includes full views after a pause, at the start of a new context and for explicitly recalled images.
 
-The [vision pipeline](vision.md) sends selected RGB images to vLLM on demand for Hy4 Flash. DeepSeek computes sequence-parallel embeddings while the model generates the preceding reply. Each session has a private cache. Missing images from all sessions share a queue. The encoder assigns one or more GPUs to each image based on the number of images ready together.
+The [vision pipeline](vision.md) sends selected RGB images to vLLM on demand for Hy4 Flash. DeepSeek computes sequence-parallel embeddings on demand. It can also encode new frames after a complete line has streamed and before the reply ends. Each session has a private cache. Missing images from all sessions share a queue. The encoder assigns one or more GPUs to each image based on the number of images ready together.
 
 ### 4. Act while the reply is arriving
 

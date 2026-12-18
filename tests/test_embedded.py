@@ -61,6 +61,39 @@ class EmbeddedTests(unittest.IsolatedAsyncioTestCase):
         self.model.vision.prepare.assert_awaited_once_with(self.frame)
         self.engines.assert_called_once()
 
+    async def test_only_speculate_after_a_complete_streamed_line(self):
+        vision = self.model.vision
+        gate = asyncio.Queue()
+        entered = asyncio.Queue()
+
+        async def controlled():
+            await self.engine.pending.get()
+            for text in ("click 1 ", "4 5\npress", " a"):
+                await entered.put(text)
+                await gate.get()
+                part = SimpleNamespace(text=text, token_ids=[1],
+                                       finish_reason="stop" if text == " a" else None)
+                yield SimpleNamespace(outputs=[part], finished=False)
+
+        self.engine.generate = controlled
+        reply = asyncio.create_task(self.ask())
+        async with asyncio.timeout(2):
+            for generating in (False, False, True):
+                await entered.get()
+                # Allow the embedded reader to consume the previous delta.
+                await asyncio.sleep(0)
+                self.assertEqual(vision.generating, generating)
+                gate.put_nowait(None)
+            self.assertEqual(await reply, "click 1 4 5\npress a")
+        self.assertFalse(vision.generating)
+
+    async def test_single_line_and_empty_turns_skip_speculation(self):
+        vision = self.model.vision
+        with patch.object(vision, "begin", wraps=vision.begin) as begin:
+            self.assertEqual(await self.ask(), "press a")
+            self.assertEqual(await self.ask(), "")
+            begin.assert_not_called()
+
     async def test_prepared_and_cold_images_both_pass_embedding_references(self):
         second = object()
         vision = self.model.vision
