@@ -8,6 +8,7 @@ from pathlib import Path
 import secrets
 import sys
 import termios
+from time import monotonic
 from urllib.parse import urlsplit
 
 import aiohttp
@@ -255,6 +256,26 @@ async def authenticated(args):
         yield client, config
 
 
+def pace_relay(transport):
+    """Spread large H.264 bursts across the TCP-to-UDP hop at the TURN relay."""
+    # aiortc 1.17.2 packetizes a whole keyframe in one loop without a pacing
+    # hook. All displays share the BUNDLE transport. SCTP uses a separate send.
+    send = transport._send_rtp
+    rate, burst = 8_000_000, 32_000
+    available, last = burst, monotonic()
+
+    async def paced(data):
+        nonlocal available, last
+        now = monotonic()
+        available = min(burst, available + (now - last) * rate) - len(data)
+        last = now
+        if available < 0:
+            await asyncio.sleep(-available / rate)
+        await send(data)
+
+    transport._send_rtp = paced
+
+
 @asynccontextmanager
 async def signaling(url, client, config):
     async with client.ws_connect(url, heartbeat=15) as ws:
@@ -263,6 +284,8 @@ async def signaling(url, client, config):
         if settings != config:
             raise RuntimeError("Server settings changed. Restart to review them.")
         async with aclosing(Link(relay)) as link:
+            if relay and "transport=tcp" in relay["urls"]:
+                pace_relay(link.pc.sctp.transport)
             yield ws, link
 
 

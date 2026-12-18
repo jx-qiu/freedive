@@ -54,6 +54,8 @@ Set any optional variables below **before launching vLLM**. The token grants acc
 
 Use this layout when only an SSH route into the model host is available. Run coturn on the agent host and bind the TCP listener to loopback. The Mac connects through SSH and the relay reaches the server's WebRTC socket over UDP on the same host. Each authenticated session gets temporary TURN credentials.
 
+For TURN over TCP, the Mac spaces out large video packets to reduce loss when the relay forwards an entire keyframe over UDP. The shared video transport can send 32 kB immediately and up to 8 MB/s after that. Input and control messages travel on the data channel and bypass this pacing. The client uses a private aiortc 1.17.2 send method, so check this path when upgrading aiortc.
+
 1. Install coturn on the server. Create a **separate** private shared secret with `umask 077` and `openssl rand -hex 32 >.state/turn-key`. Create a private `.state/turn.conf` with these settings. Replace both instances of `HOST_IP` with the same local, non-loopback IPv4 address advertised by the agent's ICE candidates. Replace `SHARED_SECRET` with the contents of `.state/turn-key`. The allowlist keeps relay traffic on the agent host.
 
    ```ini

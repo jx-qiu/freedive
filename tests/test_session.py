@@ -11,7 +11,7 @@ from agent.controller import read_line
 from agent.loop import Agent
 from agent.memory import Memory
 from agent.vision import RGB, Screen
-from rtc.client import Frontend, options
+from rtc.client import Frontend, options, pace_relay
 from tests.test_loop import Model, pixels
 
 
@@ -29,6 +29,18 @@ class FrontendTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(args.timeout, 5.5)
         self.assertTrue(args.plan)
         self.assertEqual(args.turns, 7)
+
+    async def test_relay_paces_large_video_bursts_and_replenishes_after_idle(self):
+        send = AsyncMock()
+        transport = SimpleNamespace(_send_rtp=send)
+        with (patch("rtc.client.monotonic", side_effect=[1, 1, 1, 1, 2]),
+              patch("rtc.client.asyncio.sleep") as sleep):
+            pace_relay(transport)
+            for _ in range(4):
+                await transport._send_rtp(bytes(16_000))
+        self.assertEqual(send.await_count, 4)
+        sleep.assert_awaited_once()
+        self.assertAlmostEqual(sleep.await_args.args[0], .002)
 
     async def test_terminal_paste_is_one_instruction_after_return(self):
         reader = asyncio.StreamReader()

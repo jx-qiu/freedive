@@ -1,14 +1,11 @@
 """One changing synthetic H.264 screen. All inputs terminate in this process."""
 import asyncio
-from contextlib import aclosing
 import secrets
 from time import monotonic
 
-import aiohttp
 from PIL import Image
 
-from rtc.client import options
-from rtc.link import Link
+from rtc.client import authenticated, negotiate, options, signaling
 from rtc.media import VideoTrack, add_video
 from .rtc_bench import encode, encoder
 
@@ -26,7 +23,6 @@ def keyframe(color):
 
 async def probe():
     args = options(["--fixture", "--task", TASK])
-    token = args.token_file.read_text().strip()
     target = secrets.choice(["blue", "yellow"])
     cards = [keyframe("red"), keyframe(target)]
     track = VideoTrack()
@@ -69,18 +65,14 @@ async def probe():
             elif event["op"] == "pause":
                 result = event["message"]
                 print(result)
-                if not changed or not result.startswith("Finished") or target not in result.lower():
+                if not changed or event["status"] != "finished" or target not in result.lower():
                     raise RuntimeError("The model did not verify the changed card")
                 break
 
-    async with aiohttp.ClientSession() as client, client.ws_connect(
-            args.url, headers={"Authorization": "Bearer " + token}) as ws:
-        config = await ws.receive_json()
-        async with aclosing(Link(config["relay"])) as link:
-            add_video(link.pc, track)
-            await link.signal(ws, offer=True)
-            await link.opened.wait()
-            await link.run(ws, video(), controls(link))
+    async with authenticated(args) as service, signaling(args.url, *service) as (ws, link):
+        add_video(link.pc, track)
+        await negotiate(link, ws)
+        await link.run(ws, video(), controls(link))
     if not metrics or any(m["backend"] != "embedded" for m in metrics):
         raise RuntimeError("Expected the embedded inference backend")
     # Exercise the server default when the client supplied no override.
