@@ -13,7 +13,7 @@ import aiohttp
 
 from agent.controller import controller, instruction, read_line
 from agent.native import CLIENT, ROOT, _launch, _reap
-from .link import Link, receive, run
+from .link import PROTOCOL_VERSION, WS_PROTOCOL, Link, receive, run
 
 
 def connection_options(p):
@@ -242,7 +242,23 @@ class ClientLink(Link):
 @asynccontextmanager
 async def connect(url):
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as client:
-        async with client.ws_connect(url, heartbeat=3, compress=0) as ws:
+        try:
+            ws = await client.ws_connect(url, protocols=(WS_PROTOCOL,), heartbeat=3, compress=0)
+        except aiohttp.WSServerHandshakeError as exc:
+            required = exc.headers.get("X-Freedive-Protocol", "")
+            if exc.status != 409 or not required.isdecimal():
+                raise
+            required = int(required)
+            if required > PROTOCOL_VERSION:
+                hint = "Run `git pull` and retry `make doctor`."
+            elif required < PROTOCOL_VERSION:
+                hint = "Ask the operator to update the Freedive server."
+            else:
+                raise RuntimeError("Check that the route preserves Sec-WebSocket-Protocol.") from exc
+            raise RuntimeError(f"Protocol mismatch (client {PROTOCOL_VERSION}, server {required}). {hint}") from exc
+        async with ws:
+            if ws.protocol != WS_PROTOCOL:
+                raise RuntimeError("Server did not confirm the Freedive protocol. Check the server version and route.")
             async with asyncio.timeout(10):
                 config = await receive(ws)
             yield ClientLink(ws), config

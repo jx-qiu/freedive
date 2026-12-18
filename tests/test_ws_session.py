@@ -11,11 +11,12 @@ import tempfile
 import unittest
 from unittest.mock import AsyncMock, patch
 
-from aiohttp import ClientSession, WSMsgType
+from aiohttp import ClientSession, WSMsgType, WSServerHandshakeError, web
 from aiohttp.test_utils import TestServer
 
 from agent.native import CLIENT, _launch
 from transport.client import header, native, options, session
+from transport.link import PROTOCOL_VERSION, WS_PROTOCOL
 from transport.media import pack
 from tests.test_ws_media import encode, sample
 from server.service import app_for, serve
@@ -45,11 +46,54 @@ class WebSocketSessionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_no_credentials_or_compression_and_no_browser_sessions(self):
         async with ClientSession() as client:
-            async with client.ws_connect(self.args.url, compress=15) as socket:
+            async with client.ws_connect(self.args.url, protocols=(WS_PROTOCOL,), compress=15) as socket:
+                self.assertEqual(socket.protocol, WS_PROTOCOL)
                 self.assertEqual(socket.compress, 0)
                 self.assertEqual(await socket.receive_json(), dict(model="scripted", trace=False, persistent=False))
             async with client.get(self.server.make_url("/"), headers={"Origin": "https://example.org"}) as response:
                 self.assertEqual(response.status, 403)
+
+    async def test_server_rejects_unversioned_and_unknown_clients_before_upgrade(self):
+        async with ClientSession() as client:
+            for offered in ((), ("unknown",), (f"freedive.v{PROTOCOL_VERSION + 1}",)):
+                with self.subTest(offered=offered):
+                    with self.assertRaises(WSServerHandshakeError) as caught:
+                        await client.ws_connect(self.args.url, protocols=offered)
+                    self.assertEqual(caught.exception.status, 409)
+                    self.assertEqual(caught.exception.headers["X-Freedive-Protocol"], str(PROTOCOL_VERSION))
+
+    async def test_doctor_recommends_pull_only_for_an_older_client(self):
+        local = AsyncMock()
+        local.wait.return_value = 0
+        for version, hint in ((PROTOCOL_VERSION - 1, "make doctor"),
+                              (PROTOCOL_VERSION + 1, "update the Freedive server"),
+                              (PROTOCOL_VERSION, "Sec-WebSocket-Protocol")):
+            offered = f"freedive.v{version}" if version != PROTOCOL_VERSION else "wrong"
+            with (self.subTest(version=version), patch.dict(os.environ, FREEDIVE_URL=self.args.url),
+                  patch("transport.doctor._launch", return_value=local),
+                  patch.multiple("transport.client", PROTOCOL_VERSION=version, WS_PROTOCOL=offered),
+                  patch("transport.client.native") as capture, redirect_stdout(StringIO())):
+                with self.assertRaises(SystemExit) as caught:
+                    await doctor()
+                capture.assert_not_called()
+                message = str(caught.exception)
+                self.assertIn(hint, message)
+                self.assertEqual("git pull" in message, version < PROTOCOL_VERSION)
+
+    async def test_client_stops_before_capture_if_server_accepts_without_a_protocol(self):
+        async def legacy(request):
+            ws = web.WebSocketResponse()
+            await ws.prepare(request)
+            await ws.send_json(dict(model="old", trace=False, persistent=False))
+            return ws
+
+        app = web.Application()
+        app.router.add_get("/", legacy)
+        async with TestServer(app) as server:
+            self.args.url = str(server.make_url("/").with_scheme("ws"))
+            with patch("transport.client.native") as capture, self.assertRaisesRegex(RuntimeError, "did not confirm"):
+                await session(self.args)
+            capture.assert_not_called()
 
     @requires_client
     async def test_doctor_checks_server_even_when_the_mac_needs_permissions(self):
@@ -80,7 +124,8 @@ class WebSocketSessionTests(unittest.IsolatedAsyncioTestCase):
         # Legal filler NAL pushes the desktop IDR past aiohttp's default 4 MiB.
         picture, = encode([32])
         filler = b"\x00\x00\x01\x0c" + b"\xff" * (4 << 20) + b"\x80"
-        async with asyncio.timeout(8), ClientSession() as client, client.ws_connect(self.args.url) as ws:
+        async with (asyncio.timeout(8), ClientSession() as client,
+                    client.ws_connect(self.args.url, protocols=(WS_PROTOCOL,)) as ws):
             await ws.receive_json()
             for epoch, ids in [(1, [11]), (2, [22, 11])]:
                 displays = [dict(id=d, shotWidth=192, shotHeight=128) for d in ids]
@@ -100,7 +145,8 @@ class WebSocketSessionTests(unittest.IsolatedAsyncioTestCase):
     async def test_more_turns_without_receipts_and_metrics_without_more_turns(self):
         self.model = Model(["press a"], ["press b"], ["done Checked"])
         self.model.model = "scripted"
-        async with asyncio.timeout(5), ClientSession() as client, client.ws_connect(self.args.url) as ws:
+        async with (asyncio.timeout(5), ClientSession() as client,
+                    client.ws_connect(self.args.url, protocols=(WS_PROTOCOL,)) as ws):
             await ws.receive_json()
             await ws.send_json(dict(op="start", epoch=1, task="check", goal="Type",
                                     displays=[dict(id=11, shotWidth=192, shotHeight=128)],
@@ -308,7 +354,7 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(host, "127.0.0.1")
                 self.assertEqual(self.mode, "pixels")
                 self.assertTrue(state.is_dir())
-                socket = await client.ws_connect(f"ws://{host}:{port}")
+                socket = await client.ws_connect(f"ws://{host}:{port}", protocols=(WS_PROTOCOL,))
                 config = await socket.receive_json()
                 self.assertEqual(config["model"], "scripted")
                 self.assertTrue(config["trace"])
@@ -327,7 +373,7 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
                 async with serve(self.factory):
                     self.fail("Second listener started on the same port")
             async with ClientSession() as client:
-                async with client.ws_connect(f"ws://{host}:{port}") as result:
+                async with client.ws_connect(f"ws://{host}:{port}", protocols=(WS_PROTOCOL,)) as result:
                     self.assertEqual(await result.receive_json(), dict(model="scripted", trace=False, persistent=False))
 
     @requires_client

@@ -13,7 +13,7 @@ import av
 from agent.loop import Agent
 from agent.memory import Memory
 from agent.trace import RunTrace
-from transport.link import Link, receive, run
+from transport.link import PROTOCOL_VERSION, WS_PROTOCOL, Link, receive, run
 from transport.media import Frames, unpack
 from .screen import RemoteScreen
 
@@ -171,7 +171,9 @@ def app_for(model_factory, *, vision="overlap", state_dir=None, trace=False):
         # from opening agent sessions through a colleague's browser.
         if "Origin" in request.headers:
             raise web.HTTPForbidden()
-        ws = web.WebSocketResponse(heartbeat=3, compress=False, max_msg_size=32 << 20)
+        if request.headers.get("Sec-WebSocket-Protocol") != WS_PROTOCOL:
+            raise web.HTTPConflict(headers={"X-Freedive-Protocol": str(PROTOCOL_VERSION)})
+        ws = web.WebSocketResponse(protocols=(WS_PROTOCOL,), heartbeat=3, compress=False, max_msg_size=32 << 20)
         await ws.prepare(request)
         handler = asyncio.current_task()
         active.add(handler)

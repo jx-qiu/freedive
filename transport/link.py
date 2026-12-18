@@ -7,6 +7,10 @@ from aiohttp import WSMsgType
 
 from .media import Frames, pack
 
+# Bump only when the client/server wire protocol changes.
+PROTOCOL_VERSION = 1
+WS_PROTOCOL = f"freedive.v{PROTOCOL_VERSION}"
+
 
 async def receive(ws):
     message = await ws.receive()

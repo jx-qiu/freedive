@@ -33,6 +33,12 @@ make doctor
 
 Look for `Ready. Run make live.` in Terminal. Hide private windows and notifications on every display. Run `make live` in the same terminal to [send your first instruction](usage.md#steer-a-live-session). Live mode streams your screens and controls your mouse and keyboard.
 
+## Protocol version
+
+The Mac offers one WebSocket subprotocol, `freedive.vN`. The server accepts only an exact match and otherwise returns HTTP 409 with its required version in `X-Freedive-Protocol`. The client checks the negotiated subprotocol before starting capture. This uses the existing WebSocket handshake.
+
+Only bump [`PROTOCOL_VERSION`](../transport/link.py) when the wire format or the meaning of messages changes. Internal client or server changes keep the same version.
+
 ## Wire format
 
 - The Mac opens `ws://HOST/`. The server sends its model name and retention settings before the Mac starts capture. Each text message holds one JSON object.
@@ -46,5 +52,7 @@ Look for `Ready. Run make live.` in Terminal. Hide private windows and notificat
 | --- | --- |
 | Connection refused or HTTP 502 | Verify the server address, listener permissions, port availability and WebSocket upgrade support on the route. |
 | HTTP 403 | Use the native client. The service rejects browser-originated requests. |
+| Older client or HTTP 409 | Run `git pull` and rerun `make doctor`. Clients from before protocol versioning may show only the HTTP error. |
+| Older server or unconfirmed protocol | Ask the operator to update the server and check that the route preserves `Sec-WebSocket-Protocol`. |
 | The connection closes mid-task | Check server logs and Mac capture. During active control the server stops if any display goes eight seconds without usable video. Inspect the desktop before starting another session. |
 | The connection works but inference fails | See [gateway troubleshooting](gateway.md#troubleshooting). |
