@@ -5,11 +5,11 @@ from PIL import Image
 
 from agent.vision import Frame
 from tests import live_workspace as suite
-from tests.rtc_bench import stream_pixels
+from tests.ws_bench import stream_pixels
 
 
 class MaskedSafari(suite.Safari):
-    # Never attach an unmasked video track.
+    # Never attach an unmasked video stream.
     decode = True
     stream = stream_pixels
 

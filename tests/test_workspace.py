@@ -8,7 +8,6 @@ from io import BytesIO, StringIO
 import json
 from pathlib import Path
 import re
-from tempfile import TemporaryDirectory
 from unittest import IsolatedAsyncioTestCase, TestCase
 from unittest.mock import AsyncMock, Mock, patch
 from urllib.error import HTTPError
@@ -21,10 +20,10 @@ from aiohttp.test_utils import TestServer
 from PIL import Image
 
 from agent.actions import Command, native_line
-from rtc.media import VideoTrack, decode_meta
+from transport.link import Link
 from server.service import app_for
 from tests.benchmark_desktop import Desktop
-from tests.rtc_bench import Progress, benchmark_runner, fixture_command
+from tests.ws_bench import Progress, benchmark_runner, fixture_command
 from tests.headless import WebKit
 from tests.latency import MaskedSafari
 from tests.live_workspace import Boundary, LEVELS, Safari, main, options, run_cases
@@ -41,14 +40,12 @@ def png(color, size=(1280, 800)):
 
 class HeadlessTests(IsolatedAsyncioTestCase):
     async def trial(self, *turns):
-        token = Path(self.enterContext(TemporaryDirectory())) / "token"
-        token.write_text("fixture")
         model = self.model = Model(*turns)
         model.model = "scripted"
-        server = TestServer(app_for("fixture", lambda mode: model))
+        server = TestServer(app_for(lambda mode: model))
         self.addAsyncCleanup(server.close)
         await server.start_server()
-        args = options(["--url", str(server.make_url("/rtc").with_scheme("ws")), "--token-file", str(token),
+        args = options(["--url", str(server.make_url("/").with_scheme("ws")),
                         "--timeout", "10", "--turns", str(len(turns))], headless=True)
         screen = WebKit(None)
         self.page = screen.page = Mock(screenshot=AsyncMock(return_value=png("red")),
@@ -56,20 +53,16 @@ class HeadlessTests(IsolatedAsyncioTestCase):
         async with benchmark_runner(args) as run:
             return await run(screen, "test", "Read the document", args)
 
-    async def test_native_setup_requires_successful_authentication(self):
-        token = Path(self.enterContext(TemporaryDirectory())) / "token"
-        token.write_text("wrong")
-        model = Model()
-        model.model = "scripted"
-        server = TestServer(app_for("fixture", lambda mode: model))
+    async def test_unavailable_agent_stops_before_opening_native_apps(self):
+        from aiohttp import web
+        server = TestServer(web.Application())
         self.addAsyncCleanup(server.close)
         await server.start_server()
-        args = options(["--url", str(server.make_url("/rtc").with_scheme("ws")),
-                        "--token-file", str(token), "--execute", "focus"])
+        args = options(["--url", str(server.make_url("/").with_scheme("ws")), "--execute", "focus"])
         desktop = Mock()
         with self.assertRaises(ClientResponseError) as error:
             await main(args, desktop)
-        self.assertEqual(error.exception.status, 401)
+        self.assertEqual(error.exception.status, 404)
         desktop.assert_not_called()
 
     async def test_assistance_is_not_an_accepted_answer(self):
@@ -97,13 +90,13 @@ class HeadlessTests(IsolatedAsyncioTestCase):
             self.assertEqual(result, ("turn_limit", 1, False, ""))
 
     def test_only_browser_cases_can_run_headless_and_live_requires_opt_in(self):
-        args = ["--url", "ws://localhost:8100/rtc"]
+        args = ["--url", "ws://agent.example.org"]
         web = options(args, headless=True)
         self.assertEqual(web.cases, list(CASES | studio.CASES | desk.CASES))
         self.assertEqual(options([*args, "--execute"]).cases, list(LEVELS))
         with redirect_stderr(StringIO()):
             with self.assertRaises(SystemExit):
-                options(["--url", "ws://example.org/rtc"], headless=True)
+                options(["--url", "wss://example.org"], headless=True)
             with self.assertRaises(SystemExit):
                 options(["--base-url", "http://localhost:8000/v1", "--model", "fixture"], headless=True)
             with self.assertRaises(SystemExit):
@@ -211,7 +204,7 @@ class LiveBoundaryTests(IsolatedAsyncioTestCase):
         screen.owned, screen.workspace = 37, Mock()
         screen.displays = self.screen.displays
         frames = tuple(self.screen.frames.values())
-        tracks = {d: VideoTrack() for d in screen.displays}
+        link = Link(None)
         progress = Progress(through=2, finished=15, cursor=[4, 25, 30])
         # A slow guard may see the same cached video twice before receiving a heartbeat.
         def sample(seq, confirmed):
@@ -220,12 +213,13 @@ class LiveBoundaryTests(IsolatedAsyncioTestCase):
                                        for d in screen.displays})
         states = [sample(7, 12), sample(7, 12), sample(10, 16), Boundary("page_changed")]
         with patch.object(Desktop, "observe", side_effect=states), self.assertRaises(Boundary):
-            await screen.stream(tracks, progress)
-        for d, track in tracks.items():
+            await screen.stream(link, progress)
+        self.assertEqual(link.video.keys(), screen.displays.keys())
+        for d, feed in link.video.items():
             decoder = av.CodecContext.create("h264", "r")
             for seq, confirmed, through in ((1, 12, 0), (2, 16, 2)):
-                picture, = decoder.decode(await asyncio.wait_for(track.recv(), 1))
-                meta = decode_meta(picture)
+                meta, packet = await asyncio.wait_for(feed.queue.get(), 1)
+                picture, = decoder.decode(av.Packet(packet))
                 self.assertEqual((meta["seq"], meta["captured"], meta["confirmed"], meta["through"]),
                                  (seq, 10, confirmed, through))
                 self.assertEqual(meta["cursor"], [9, 60, 85])
@@ -235,7 +229,6 @@ class LiveBoundaryTests(IsolatedAsyncioTestCase):
                     self.assertGreater(image.getpixel((100, 100))[2], 230)
                 else:
                     self.assertLess(image.getextrema()[0][1], 120)
-            track.stop()
 
     async def test_private_marker_and_focus_guard_never_appear_in_observations(self):
         frames = tuple(self.screen.frames.values())

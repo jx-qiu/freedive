@@ -1,6 +1,6 @@
-# Direct vision from WebRTC to vLLM
+# Direct vision from WebSocket to vLLM
 
-The Mac sends H.264 video to the [WebRTC service](../server/service.py) inside the vLLM API process. The agent decodes video and prepares the next observation while DeepSeek generates commands. The model receives images at turn boundaries. A frame arriving during a reply can change the next turn only.
+The Mac sends H.264 video to the [WebSocket service](../server/service.py) inside the vLLM API process. The agent decodes video and prepares the next observation while DeepSeek generates commands. The model receives images at turn boundaries. A frame arriving during a reply can change the next turn only.
 
 ## Choose a mode
 
@@ -24,7 +24,7 @@ The agent and vLLM renderer share references in the API process. Decoded RGB and
 
 ## Server requirements
 
-Follow the [gateway setup](gateway.md#add-the-gateway-to-vllm) for vLLM 0.35.0 with a single Python API frontend and the [WebRTC token](webrtc.md#run-the-agent-server) configured.
+Follow the [gateway setup](gateway.md#add-the-gateway-to-vllm) for vLLM 0.35.0 with a single Python API frontend and the [agent listener](websocket.md#run-the-agent-server) configured.
 
 The [GPU encoder](../gateway/tower.py) targets DeepSeek-V4.1-Flash-1214 on NVIDIA GPUs. It reads vision and projection weights from the local safetensors checkpoint on first use. It uses BF16, cuDNN attention and a single worker independent of the language workers' tensor-parallel group. The first GPU call can miss while the encoder loads.
 
@@ -40,14 +40,14 @@ Use `--worker-extension-cls gateway.worker.VisionWorker` for the default `overla
 ## Verify the path
 
 On the model host, run `python -m tests.gpu_ipc_probe 0 1` in the vLLM environment to check exact BF16 transfers to separate processes on GPUs 0 and 1. Omit the device list to check every visible GPU. This uses synthetic data and requires no model weights.
-Run `make rtc-motion` from a [connected Mac](webrtc.md). The probe changes a synthetic H.264 card after a simulated click and asks for a long note in the same reply, giving vision work time to overlap. It checks the new color, input sequence, embedded execution and selected vision path. The two background modes also require positive overlap.
+Run `make motion` from a [connected Mac](websocket.md). The probe changes a synthetic H.264 card after a simulated click and asks for a long note in the same reply, giving vision work time to overlap. It checks the new color, input sequence, embedded execution and selected vision path. The two background modes also require positive overlap.
 
 On the first run after a restart, the GPU encoder can still be loading when the card changes. A correct color answer with only `pixels` means the agent used the fresh RGB fallback. Repeat the probe to check warm GPU overlap. If the server uses a different default, specify the expected mode on the Mac.
 
 ```sh
-make rtc-motion
-make rtc-motion FREEDIVE_VISION=prepare
-make rtc-probe
+make motion
+make motion FREEDIVE_VISION=prepare
+make probe
 ```
 
 ## Historical Taiji results
@@ -63,14 +63,14 @@ The probe rotated the mode order, discarded one warm-up per mode and measured fi
 | CPU preparation | 552 ms | 107.40 ms | **659.73 ms** | 0.55 ms | 34.97 ms |
 | GPU encoding | 684 ms | **77.72 ms** | 761.73 ms | 1.59 ms | 276.23 ms |
 
-The prior stream spans the first and last text deltas. The next reply spans the turn boundary through the complete color answer, including any remaining image preparation. Combined time is the median of the two intervals summed per trial. The test excludes the prior prefill, WebRTC transport, display capture and native execution. Short replies and constantly changing video offer fewer opportunities for reuse. These timings describe the synthetic workload.
+The prior stream spans the first and last text deltas. The next reply spans the turn boundary through the complete color answer, including any remaining image preparation. Combined time is the median of the two intervals summed per trial. The test excludes the prior prefill, network transport, display capture and native execution. Short replies and constantly changing video offer fewer opportunities for reuse. These timings describe the synthetic workload.
 
 In a separate server test, preparing one decoded 2560 × 1600 H.264 frame as a 1568 × 980 view took a median **9.76 ms**, down from **77.61 ms** with the previous full-resolution conversion, resize and JPEG path. Both measurements used the same frame, two warm-ups and 25 fresh conversions. This excludes decoding and inference.
 
 ## Read the metrics
 
 - `gpu_embedding_bytes` counts the selected BF16 payload and `gpu_descriptor_bytes` counts the descriptor and grid fields. Both exclude other prompt data. Cache hits can reduce actual device traffic. `gpu_buffer_full` records a capacity fallback.
-- For WebRTC sessions, `backend` is `embedded`. `speculative_bytes` counts RGB bytes processed by completed background work.
+- For WebSocket sessions, `backend` is `embedded`. `speculative_bytes` counts RGB bytes processed by completed background work.
 - `capture.prepared_displays` counts display views ready when selected. `capture.prepare_ms` measures the remaining wait for those views.
 - `vision_path` identifies `pixels`, `patch`, `embed` or `unchanged`. `vision_ready` counts slots served by background preparation. `vision_wait_ms` measures foreground image selection.
 - `vision_prepare_ms` and `vision_encode_ms` describe the original preparation of the selected images. Reuse can report work from an earlier turn. `vision_overlap_ms` estimates how much of that work took place during the previous text stream using elapsed time, without CUDA profiling.

@@ -56,7 +56,7 @@ The [native adapter](../../tests/freefall_native.py) runs Freefall’s planner i
 
 ## Try the comparison today
 
-[Prepare your terminal](../benchmarks.md#prepare-your-terminal) and [install WebKit](../benchmarks.md#offscreen-webkit). Use the same model for both runners. Freedive connects to the [embedded agent](../gateway.md) over WebRTC. Freefall’s own provider sends Chat Completions requests to a loopback HTTP address ending in `/v1`. If vLLM runs remotely, forward its HTTP port separately for Freefall. Replace the example base URL and served model name below. If the HTTP service requires a key, pass `--api-key-env NAME` to the Freefall commands with the name of an exported variable that holds it. These commands produce new measurements.
+[Prepare your terminal](../benchmarks.md#prepare-your-terminal) and [install WebKit](../benchmarks.md#offscreen-webkit). Use the same model for both runners. Freedive connects to the [embedded agent](../gateway.md) over WebSocket. Freefall’s own provider sends Chat Completions requests to a loopback HTTP address ending in `/v1`. If vLLM runs remotely, forward its HTTP port separately for Freefall. Replace the example base URL and served model name below. If the HTTP service requires a key, pass `--api-key-env NAME` to the Freefall commands with the name of an exported variable that holds it. These commands produce new measurements.
 
 Run from the repository root. Skip the first three lines if the pinned Freefall source is already in `.build/upstream`.
 

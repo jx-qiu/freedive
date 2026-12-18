@@ -1,30 +1,30 @@
 # How freedive works
 
-The Mac captures displays and executes inputs. The [WebRTC service](../server/service.py) and [agent](../agent/loop.py) run inside the vLLM API process. They decode video, prepare observations, manage task history and check the model’s commands. One agent controls all displays.
+The Mac captures displays and executes inputs. The [WebSocket service](../server/service.py) and [agent](../agent/loop.py) run inside the vLLM API process. They decode video, prepare observations, manage task history and check the model’s commands. One agent controls all displays.
 
 ```text
-Mac (Swift + Python)      WebRTC                    vLLM API process
+Mac (Swift + Python)      WebSocket TCP 80          vLLM API process
 ScreenCaptureKit   ────── H.264 per display ──────▶ decoded frames ──▶ session cache
                                                           │                 │
                                                           ▼                 ▼
-panel, receipts    ────── data channel ───────────▶ agent loop ──────▶ model adapter
+panel, receipts    ────── JSON control ───────────▶ agent loop ──────▶ model adapter
                                                                             │
-Quartz executor    ◀───── data channel ──────────── parser ◀─ command text ─┘
+Quartz executor    ◀───── JSON control ──────────── parser ◀─ command text ─┘
 ```
 
 A **turn** pairs a desktop observation with one model reply. A **session** can span many turns and multiple user instructions.
 
-Use `make rtc-probe` to exercise WebRTC with synthetic displays. For an offline example, run `make demo`. In the [scripted search](../tests/demo_model.py), the agent types `Jev`, clicks Search and checks the results on a later turn. The [demo](../tests/demo.py) uses the same Python loop as live mode, with a local test window and scripted replies in place of the desktop and model server.
+Use `make probe` to exercise WebSocket with synthetic displays. For an offline example, run `make demo`. In the [scripted search](../tests/demo_model.py), the agent types `Jev`, clicks Search and checks the results on a later turn. The [demo](../tests/demo.py) uses the same Python loop as live mode, with a local test window and scripted replies in place of the desktop and model server.
 
 ## Follow a live instruction
 
 ### 1. Read the goal
 
-The [Mac client](../rtc/client.py) authenticates to the [signaling service](webrtc.md) with a token. It sends the instruction from the [panel](../native/Client/InstructionPanel.swift) or preview terminal and the display layout over an ordered WebRTC data channel. The panel hides before the agent starts work. [The agent loop](../agent/loop.py) normally asks the model for actions on the first observation. With `--plan`, it first requests a short text plan. Only the action stream can drive the desktop.
+The [Mac client](../transport/client.py) opens a [WebSocket](websocket.md) and displays the server’s model and retention settings. It sends the instruction from the [panel](../native/Client/InstructionPanel.swift) or preview terminal and the display layout as a JSON message. The panel hides before the agent starts work. [The agent loop](../agent/loop.py) normally asks the model for actions on the first observation. With `--plan`, it first requests a short text plan. Only the action stream can drive the desktop.
 
 ### 2. Capture the desktop
 
-[ScreenCaptureKit](../native/Client/Capture.swift) captures each active, unmirrored display at up to 30 frames per second. [VideoToolbox](../native/Client/VideoEncoder.swift) encodes H.264 in hardware. A [Python relay](../rtc/media.py) uses aiortc to send the encoded packets on one WebRTC track per display. Each frame carries the display ID, sequence number, capture time and sampled input state. On idle displays the Mac repeats frames and records when ScreenCaptureKit last confirmed unchanged pixels.
+[ScreenCaptureKit](../native/Client/Capture.swift) captures each active, unmirrored display at up to 30 frames per second. [VideoToolbox](../native/Client/VideoEncoder.swift) encodes H.264 in hardware. The [Mac sender](../transport/link.py) sends each encoded frame with its [metadata](../transport/media.py) in one binary WebSocket message. Each frame carries the display ID, sequence number, capture time and sampled input state. On idle displays the Mac repeats frames and records when ScreenCaptureKit last confirmed unchanged pixels.
 
 The server decodes video continuously. [RemoteScreen](../server/screen.py) scales each display to its model size during YUV-to-RGB conversion and makes a 128 × 80 grayscale thumbnail for change detection. Each display has its own worker. Idle repeats share the processed image. A close-up reads the full decoded frame on demand.
 
@@ -50,7 +50,7 @@ By default the [vision pipeline](vision.md) computes GPU embeddings while the mo
 
 The model can send up to six [action lines](actions.md) per reply. The [parser](../agent/actions.py) checks each line as it arrives. If a final line lacks a newline, the agent waits for the gateway to confirm success before using it. A connection failure stops the instruction without replaying earlier inputs.
 
-For a click, the [server](../agent/vision.py) converts the model’s image coordinates into capture pixels and sends the command with its source display, frame sequence and action ID over the data channel. [Swift](../native/Client/Display.swift) uses the display's scale and origin to convert those pixels into global macOS coordinates. The [input executor](../native/Client/InputExecutor.swift) posts tagged Quartz events in order. For typing, it uses the current keyboard layout with a Unicode fallback.
+For a click, the [server](../agent/vision.py) converts the model’s image coordinates into capture pixels and sends the command with its source display, frame sequence and action ID over the same WebSocket. [Swift](../native/Client/Display.swift) uses the display's scale and origin to convert those pixels into global macOS coordinates. The [input executor](../native/Client/InputExecutor.swift) posts tagged Quartz events in order. For typing, it uses the current keyboard layout with a Unicode fallback.
 
 The server allows up to 12 outstanding commands. After short actions it waits up to 200 ms for receipts and a frame captured or confirmed after execution. Idle displays send their first post-input confirmation immediately. If the deadline expires, the agent can observe the latest available frame and timing metrics record the gap. Observations can overlap holds and drags. A receipt reports the executor’s outcome on the Mac. Only a later observation can show how the app responded.
 
@@ -64,7 +64,7 @@ The [event tap](../native/Client/Takeover.swift) recognizes the agent's tagged e
 
 On resume, the Mac sends a fresh layout with a new sequence of frames. A counter (`epoch`) increments each time capture starts and lets both sides discard old frames, actions and receipts. The agent discards unsent commands and checks its inference window. It sends an interruption notice, recent dispatch records and fresh images, rebuilding context from task memory if the window expired.
 
-Loss of the WebRTC connection ends control. The Mac releases held inputs locally. The server also stops if a display delivers no usable video for eight seconds during active control. Check the desktop before [starting another session](usage.md).
+Loss of the WebSocket connection ends control. The Mac releases held inputs locally. The server also stops if a display delivers no usable video for eight seconds during active control. Check the desktop before [starting another session](usage.md).
 
 ## How long tasks fit in memory
 

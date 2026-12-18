@@ -2,7 +2,7 @@
 
 Start with **one offscreen task** to check that the agent can complete a goal. In `focus`, the agent turns on Focus mode in a sample dashboard. The test then asks the page whether Focus mode is on and whether the records are intact.
 
-Both freedive runners stream H.264 over WebRTC to the [agent inside vLLM](architecture.md). The Mac executes returned commands and grades the result. For a local demo without a model, run `make demo` from the repository root.
+Both freedive runners stream H.264 over WebSocket to the [agent inside vLLM](architecture.md). The Mac executes returned commands and grades the result. For a local demo without a model, run `make demo` from the repository root.
 
 | Runner | Tasks | What the model sees | Where actions go |
 | --- | ---: | --- | --- |
@@ -13,15 +13,14 @@ Both freedive runners stream H.264 over WebRTC to the [agent inside vLLM](archit
 
 ## Prepare your terminal
 
-[Connect to the agent server](webrtc.md#connect-the-mac) and open the repository root in Terminal. Use the same URL and token file as the live client. The commands below show the defaults. Use `make rtc-motion` to check the connection with synthetic video. If the GPU encoder is still loading, [repeat the probe](vision.md#verify-the-path) once it has warmed up.
+[Connect to the agent server](websocket.md#connect-the-mac) and open the repository root in Terminal. Use the same URL as the live client. Replace the example IP with your server’s internal address. Use `make motion` to check the connection with synthetic video. If the GPU encoder is still loading, [repeat the probe](vision.md#verify-the-path) once it has warmed up.
 
 ```sh
-export FREEDIVE_URL=ws://127.0.0.1:8100/rtc
-export FREEDIVE_TOKEN_FILE="$PWD/.state/rtc.token"
-make rtc-motion
+export FREEDIVE_URL=ws://192.0.2.10
+make motion
 ```
 
-Direct Python commands use your shell environment. Only Make reads `local.mk`. Both runners accept `--url`, `--token-file` and `--vision`. Set `FREEDIVE_VISION` or use `--vision pixels`, `--vision prepare` or `--vision overlap` to override the server’s [vision mode](vision.md#choose-a-mode). The server selects the model.
+Direct Python commands use your shell environment. Only Make reads `local.mk`. Both runners accept `--url` and `--vision`. Set `FREEDIVE_VISION` or use `--vision pixels`, `--vision prepare` or `--vision overlap` to override the server’s [vision mode](vision.md#choose-a-mode). The server selects the model.
 
 ## Offscreen WebKit
 
@@ -50,7 +49,7 @@ The [WebKit runner](../tests/headless.py) creates a fresh browser context for ea
 
 ## Native Mac
 
-**This runner controls your desktop and streams every active display to the agent server.** The server can be remote even if the signaling URL points to localhost. Use a dedicated account or a clean desktop, hide sensitive content and notifications on every display, and check the [macOS permissions](../README.md#2-check-permissions) first. Physical input interrupts the agent.
+**This runner controls your desktop and streams every active display to the agent server.** Use a dedicated account or a clean desktop, hide sensitive content and notifications on every display, and check the [macOS permissions](../README.md#2-check-permissions) first. Physical input interrupts the agent.
 
 After [preparing your terminal](#prepare-your-terminal), build the client and test helper. Check that Screen Recording, Accessibility and Input Monitoring are enabled.
 
@@ -90,15 +89,15 @@ Each case prints one JSON result. The last line totals the run. For example, if 
 | `success` | Both checks passed. |
 | `false_positive` | The agent claimed completion and the independent check failed. |
 | `turns` | Visual decisions, including the completion turn. Plans and summaries are separate. |
-| `seconds` | WebRTC connection, agent time and grading. Excludes opening the test page or document. |
+| `seconds` | WebSocket connection, agent time and grading. Excludes opening the test page or document. |
 
 A zero exit status means every requested case succeeded. On failure, check `status`, `skipped` and `ungraded`. A `boundary_*` status identifies an action blocked by the runner. A `fixture_error` means the runner could not establish a valid trial and stopped.
 
-Add `--trace` before the case names to print actions and [turn metrics](development.md#find-the-source-of-a-delay). The [benchmark client](../tests/rtc_bench.py) times an action from receipt through the local checks and execution. These timings include the cost of the test helper. Keep this output private and review the server’s [data retention settings](usage.md#privacy-and-saved-data).
+Add `--trace` before the case names to print actions and [turn metrics](development.md#find-the-source-of-a-delay). The [benchmark client](../tests/ws_bench.py) times an action from receipt through the local checks and execution. These timings include the cost of the test helper. Keep this output private and review the server’s [data retention settings](usage.md#privacy-and-saved-data).
 
 ## Choose tasks
 
-Pass one or more names after the options, for example `studio-pick desk-inbox`. Each task starts a fresh WebRTC session with its own task memory. The defaults are `--turns 24 --timeout 120 --seed 17`. The timeout limits agent work in seconds per case. Connection setup has its own deadline. A failed connection stops the suite. The seed changes generated layouts and data, while the 13 Harbor Desk tasks stay fixed.
+Pass one or more names after the options, for example `studio-pick desk-inbox`. Each task starts a fresh WebSocket session with its own task memory. The defaults are `--turns 24 --timeout 120 --seed 17`. The timeout limits agent work in seconds per case. Connection setup has its own deadline. A failed connection stops the suite. The seed changes generated layouts and data, while the 13 Harbor Desk tasks stay fixed.
 
 | Test and grader | What it checks | Case names |
 | --- | --- | --- |

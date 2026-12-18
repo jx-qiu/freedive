@@ -14,13 +14,13 @@ from .pool import Lease
 
 
 class Gateway:
-    """Run the WebRTC agent inside the vLLM application lifetime."""
+    """Run the WebSocket agent inside the vLLM application lifetime."""
 
     def __init__(self, app):
         self.app = app
 
     async def __call__(self, scope, receive, send):
-        if scope["type"] != "lifespan" or not os.getenv("FREEDIVE_TOKEN_FILE"):
+        if scope["type"] != "lifespan":
             return await self.app(scope, receive, send)
 
         from .embedded import with_agent

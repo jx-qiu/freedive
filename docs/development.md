@@ -7,10 +7,10 @@ Use the [Mac prerequisites](../README.md#try-the-demo) and run commands from the
 | Component | Owns |
 | --- | --- |
 | [`agent/`](../agent/) | Turn policy, task memory, action parsing, frame selection and the [inference interface](../agent/persistent.py) |
-| [`rtc/`](../rtc/) and [`server/`](../server/) | Mac frontend, media transport, WebRTC signaling and desktop sessions |
+| [`transport/`](../transport/) and [`server/`](../server/) | Mac frontend, WebSocket video and controls, desktop sessions |
 | [`gateway/`](../gateway/) | [vLLM lifecycle and adapter](../gateway/embedded.py), DeepSeek rendering, vision encoder and engine requests |
 
-The gateway supplies a model factory to the WebRTC service. Each session gets a model and its own visual cache. Each context window opens a `Channel` for ordered requests and events. The [embedded adapter](../gateway/embedded.py) passes object references. The [offline demo](../tests/demo_model.py) uses the same interface with scripted replies. [Dependency tests](../tests/test_embedded.py) keep vLLM, PyTorch and gateway imports out of the agent and WebRTC packages.
+The gateway supplies a model factory to the WebSocket service. Each session gets a model and its own visual cache. Each context window opens a `Channel` for ordered requests and events. The [embedded adapter](../gateway/embedded.py) passes object references. The [offline demo](../tests/demo_model.py) uses the same interface with scripted replies. [Dependency tests](../tests/test_embedded.py) keep vLLM, PyTorch and gateway imports out of the agent and WebSocket packages.
 
 ## Run the local checks
 
@@ -24,18 +24,18 @@ To narrow a failure, run one part at a time.
 
 | Command | What it checks |
 | --- | --- |
-| `make test` | Python command parsing, WebRTC media, observations, session control, memory, gateway behavior and benchmark graders |
+| `make test` | Python command parsing, WebSocket media, observations, session control, memory, gateway behavior and benchmark graders |
 | `make pointer-test` | Swift display mapping, keyboard and pointer events, takeover, video encoding and the instruction panel |
 | `make demo` | A scripted model searches a real AppKit test window and checks the result |
 | `make setup` followed by `.venv/bin/python -m tests.native_check` | Python decodes H.264 from Swift and checks simulated input ordering and cancellation on synthetic displays |
 
-The Python suite skips the optional [Freefall adapter tests](reports/freefall.md#try-the-comparison-today) unless its upstream source is on `PYTHONPATH`. To rerun just the agent loop and WebRTC tests after setup, use the standard library test runner.
+The Python suite skips the optional [Freefall adapter tests](reports/freefall.md#try-the-comparison-today) unless its upstream source is on `PYTHONPATH`. To rerun just the agent loop and WebSocket tests after setup, use the standard library test runner.
 
 ```sh
-.venv/bin/python -m unittest -v tests.test_loop tests.test_persistent tests.test_remote_screen tests.test_rtc_media tests.test_rtc_session tests.test_embedded
+.venv/bin/python -m unittest -v tests.test_loop tests.test_persistent tests.test_remote_screen tests.test_ws_media tests.test_ws_session tests.test_embedded
 ```
 
-For a real [WebRTC deployment](webrtc.md), run `make rtc-motion` to check that the model sees a changed frame after a simulated click. Use `make rtc-probe` to check a click on the second display and a final report of red then blue. Both use synthetic video. For a graded task, start with [offscreen WebKit](benchmarks.md#offscreen-webkit). The [Mac client](usage.md#command-line) and both benchmark runners use the same embedded agent.
+For a real [WebSocket deployment](websocket.md), run `make motion` to check that the model sees a changed frame after a simulated click. Use `make probe` to check a click on the second display and a final report of red then blue. Both use synthetic video. For a graded task, start with [offscreen WebKit](benchmarks.md#offscreen-webkit). The [Mac client](usage.md#command-line) and both benchmark runners use the same embedded agent.
 
 ## Read a run
 
@@ -50,7 +50,7 @@ A slot listed in `reused_slots` told the model that its image was unchanged. The
 
 ## Find the source of a delay
 
-The server sends metrics over the data channel as input receipts arrive and on pause. Start with these fields from [the agent loop](../agent/loop.py) and [RemoteScreen](../server/screen.py). Times ending in `_ms` are milliseconds.
+The server sends metrics over the WebSocket as input receipts arrive and on pause. Start with these fields from [the agent loop](../agent/loop.py) and [RemoteScreen](../server/screen.py). Times ending in `_ms` are milliseconds.
 
 | Question | Fields to inspect |
 | --- | --- |

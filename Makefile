@@ -4,30 +4,24 @@ CLIENT = .build/native/debug/SkydiveClient
 
 -include local.mk
 export SKYDIVE_TIMEOUT
-export FREEDIVE_URL FREEDIVE_TOKEN_FILE FREEDIVE_VISION
+export FREEDIVE_URL FREEDIVE_VISION
 
-.PHONY: live preview setup test demo client doctor check pointer-test rtc-probe rtc-tunnel rtc-motion
+.PHONY: live preview setup test demo client doctor check pointer-test probe motion
 .DEFAULT_GOAL := demo
 demo: .venv/.installed .build/fixture
 	$(PY) -m tests.demo
 
 live: setup
-	$(PY) -m rtc.client --execute
+	$(PY) -m transport.client --execute
 
 preview: setup
-	$(PY) -m rtc.client
+	$(PY) -m transport.client
 
-FREEDIVE_SSH_PORT ?= 22
-rtc-tunnel:
-	@test -n "$(FREEDIVE_SSH)" || { echo "Set FREEDIVE_SSH=user@host"; exit 1; }
-	ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -p "$(FREEDIVE_SSH_PORT)" \
-		-L 127.0.0.1:8100:127.0.0.1:8100 -L 127.0.0.1:3478:127.0.0.1:3478 "$(FREEDIVE_SSH)"
+probe: setup
+	$(PY) -m tests.ws_probe
 
-rtc-probe: setup
-	$(PY) -m tests.rtc_probe
-
-rtc-motion: .venv/.installed
-	$(PY) -m tests.rtc_motion
+motion: .venv/.installed
+	$(PY) -m tests.ws_motion
 
 setup: .venv/.installed client
 

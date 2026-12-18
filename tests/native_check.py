@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import av
 
-from rtc.client import header, native
+from transport.client import header, native
 
 
 class Fixture:

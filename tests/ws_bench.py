@@ -1,4 +1,4 @@
-"""One isolated WebRTC session per case. Guard and grade on the fixture host."""
+"""One isolated WebSocket session per case. Guard and grade on the fixture host."""
 
 import asyncio
 from contextlib import asynccontextmanager
@@ -13,8 +13,7 @@ import aiohttp
 import av
 
 from agent.actions import Command, parse
-from rtc.client import authenticated, layout_for, negotiate, signaling
-from rtc.media import VideoTrack, add_video
+from transport.client import connect, layout_for
 
 
 class Boundary(RuntimeError):
@@ -74,10 +73,10 @@ def encode(codec, pixels, seq):
     return packet.is_keyframe, bytes(packet)
 
 
-async def stream_pixels(screen, tracks, progress):
+async def stream_pixels(screen, link, progress):
     """Encode only synthetic or already masked pixels. Keep a contiguous video sequence."""
     codecs = {d: encoder((info["shotWidth"], info["shotHeight"])) for d, info in screen.displays.items()}
-    sequences = dict.fromkeys(tracks, 0)
+    sequences = dict.fromkeys(screen.displays, 0)
     last_native = {}
     while True:
         start = monotonic()
@@ -98,7 +97,7 @@ async def stream_pixels(screen, tracks, progress):
             sequences[display] += 1
             seq = sequences[display]
             key, data = await asyncio.to_thread(encode, codecs[display], frame.pixels, seq)
-            tracks[display].push(dict(meta, display=display, epoch=1, seq=seq, key=key, through=through), data)
+            link.push(dict(meta, display=display, epoch=1, seq=seq, key=key, through=through), data)
         await asyncio.sleep(max(0, .08 - (monotonic() - start)))
 
 
@@ -112,7 +111,7 @@ class Progress:
 
 async def controls(link, screen, progress, name, trace):
     while True:
-        event = await link.read()
+        event = await link.messages.get()
         if event["op"] == "metrics":
             row = event["metrics"]
             progress.turns = max(progress.turns, row["turn"])
@@ -147,38 +146,35 @@ async def controls(link, screen, progress, name, trace):
 
 @asynccontextmanager
 async def benchmark_runner(args):
-    """Authenticate before opening applications. Each case gets a fresh peer and task."""
-    async with authenticated(args) as service:
-        _, config = service
-        print(f"WebRTC · {args.url} · {config['model']}", flush=True)
+    """Check server settings before opening any fixture applications."""
+    async with connect(args.url) as (_, config):
+        print(f"WebSocket · {args.url} · {config['model']}", flush=True)
         if config["trace"]:
             print("Server saves model images and conversations.", flush=True)
         elif config["persistent"]:
             print("Server stores text history.", flush=True)
-        yield partial(run_skydive, service)
+    yield partial(run_skydive, config)
 
 
-async def run_skydive(service, screen, name, prompt, args):
+async def run_skydive(config, screen, name, prompt, args):
     progress = Progress()
     answer = ""
     try:
-        async with signaling(args.url, *service) as (ws, link):
-            tracks = {display: VideoTrack() for display in screen.displays}
-            for track in tracks.values():
-                add_video(link.pc, track)
-            await negotiate(link, ws)
+        async with connect(args.url) as (link, current):
+            if current != config:
+                raise RuntimeError("Agent settings changed during the benchmark")
             link.send(dict(op="start", epoch=1, task=secrets.token_hex(8), goal=prompt,
-                           displays=layout_for(screen.displays.values(), tracks),
+                           displays=layout_for(screen.displays.values()),
                            execute=True, fixture=screen.simulated, plan=False, budget=12000,
                            timeout=args.timeout, turns=args.turns, vision=args.vision))
             try:
                 async with asyncio.timeout(args.timeout):
-                    status, answer = await link.run(ws, screen.stream(tracks, progress),
+                    status, answer = await link.run(screen.stream(link, progress),
                                                     controls(link, screen, progress, name, args.trace))
             except TimeoutError:
                 status = "timeout"
     except Boundary as error:
         status = "boundary_" + str(error)
     except aiohttp.ClientError as error:
-        raise RuntimeError("Could not connect to the WebRTC agent") from error
+        raise RuntimeError("Could not connect to the WebSocket agent") from error
     return status, progress.turns, bool(answer), answer

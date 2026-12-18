@@ -16,9 +16,9 @@ from tempfile import mkdtemp
 from time import monotonic
 
 from agent.actions import parse
-from rtc.client import connection_options, validate_connection
+from transport.client import connection_options, validate_connection
 from .benchmark_desktop import Desktop
-from .rtc_bench import Boundary, benchmark_runner
+from .ws_bench import Boundary, benchmark_runner
 from . import desk, file_tasks, studio, workspace
 from .workspace import TASKS, Workspace
 
@@ -113,9 +113,9 @@ class Safari(Desktop):
             raise Boundary("window_changed")
         return fixture
 
-    async def stream(self, tracks, progress):
+    async def stream(self, link, progress):
         await self.check()
-        await super().stream(tracks, progress)
+        await super().stream(link, progress)
 
     async def observe(self):
         frames, state = await super().observe()

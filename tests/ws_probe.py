@@ -7,7 +7,7 @@ import sys
 
 import aiohttp
 
-from rtc.client import options, session
+from transport.client import options, session
 
 TASK = ("Click the center of the blue display exactly once. Then report both colors in display order. "
         "The cards stay the same color when clicked.")
@@ -46,4 +46,4 @@ if __name__ == "__main__":
     try:
         asyncio.run(probe())
     except (OSError, RuntimeError, ValueError, aiohttp.ClientError) as exc:
-        sys.exit(f"WebRTC probe failed · {exc}")
+        sys.exit(f"WebSocket probe failed · {exc}")

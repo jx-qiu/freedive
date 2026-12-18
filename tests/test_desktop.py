@@ -4,23 +4,20 @@ import asyncio
 from contextlib import asynccontextmanager
 from dataclasses import replace
 import json
-from pathlib import Path
-import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, patch
 
-import av
 from aiohttp.test_utils import TestServer
 
 from agent.actions import Command, parse
 from agent.native import CLIENT
-from rtc.media import VideoTrack, decode_meta
+from transport.link import Link
 from server.screen import RemoteScreen
 from server.service import app_for
 from tests.benchmark_desktop import Desktop
 from tests.test_loop import Model
-from tests.test_rtc_media import encode, sample
+from tests.test_ws_media import encode, sample
 
 
 class Pipe:
@@ -68,7 +65,7 @@ async def connected(cls=Desktop, *, fixture=True):
     # The secondary display happens to finish encoding first.
     pipe.video(22, 4, next(encode([220])))
     pipe.video(11, 3, next(encode([50])))
-    with patch("rtc.client._launch", return_value=pipe) as launch:
+    with patch("transport.client._launch", return_value=pipe) as launch:
         async with cls(execute=not fixture, fixture=fixture) as screen:
             assert launch.call_args.args[1:] == ("--stream-fixture" if fixture else "--stream",)
             yield screen, pipe
@@ -79,7 +76,7 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
     @unittest.skipUnless(CLIENT.is_file(), "Build the Mac fixture with make client")
     async def test_benchmark_trial_uses_native_video_and_simulated_receipts(self):
         from tests.live_workspace import options
-        from tests.rtc_bench import benchmark_runner
+        from tests.ws_bench import benchmark_runner
 
         receipts = []
 
@@ -93,13 +90,11 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
 
         model = Model(["click 2 400 300"], ["done Checked both displays"])
         model.model = "scripted"
-        token = Path(self.enterContext(tempfile.TemporaryDirectory())) / "rtc.token"
-        token.write_text("fixture-only\n")
-        server = TestServer(app_for("fixture-only", lambda mode: model))
+        server = TestServer(app_for(lambda mode: model))
         self.addAsyncCleanup(server.close)
         await server.start_server()
-        url = str(server.make_url("/rtc").with_scheme("ws"))
-        args = options(["--url", url, "--token-file", str(token), "--timeout", "15"], headless=True)
+        url = str(server.make_url("/").with_scheme("ws"))
+        args = options(["--url", url, "--timeout", "15"], headless=True)
         with patch.object(RemoteScreen, "post_input_timeout", 2):
             async with asyncio.timeout(20), Fixture(execute=False, fixture=True) as screen:
                 # Setup consumes native serial 1 before the benchmark starts.
@@ -119,17 +114,17 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
         async with connected(fixture=False) as (screen, pipe):
             self.assertEqual(screen.displays[22]["x"], -96)
             self.assertEqual(screen.frames[22].size, (192, 128))
-            tracks = {d: VideoTrack() for d in screen.displays}
+            link = Link(None)
             progress = SimpleNamespace(through=0, finished=0)
-            stream = asyncio.create_task(screen.stream(tracks, progress))
+            stream = asyncio.create_task(screen.stream(link, progress))
             await asyncio.sleep(0)
             initial, dependent, idle = encode([30, 60, 60])
             pipe.video(22, 5, dependent)
             pipe.video(22, 6, initial)
-            packet = await asyncio.wait_for(tracks[22].recv(), 1)
-            self.assertTrue(bytes(packet).endswith(bytes(initial)))
-            decoder = av.CodecContext.create("h264", "r")
-            meta = decode_meta(decoder.decode(packet)[0])
+            await asyncio.wait_for(link.ready.wait(), 1)
+            feed = link.video[22].queue
+            meta, packet = await asyncio.wait_for(feed.get(), 1)
+            self.assertEqual(packet, bytes(initial))
             self.assertEqual((meta["display"], meta["epoch"], meta["seq"], meta["through"]), (22, 1, 6, 0))
             progress.through = 1
             progress.finished = meta["captured"] + .2
@@ -137,18 +132,16 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
             # confirmation at the action boundary can acknowledge the action.
             pipe.video(22, 7, dependent, captured=meta["captured"], confirmed=progress.finished - .01)
             pipe.video(22, 8, idle, captured=meta["captured"], confirmed=progress.finished)
-            packet = await asyncio.wait_for(tracks[22].recv(), 1)
-            self.assertEqual(decode_meta(decoder.decode(packet)[0])["through"], 0)
-            packet = await asyncio.wait_for(tracks[22].recv(), 1)
-            self.assertEqual(decode_meta(decoder.decode(packet)[0])["through"], 1)
+            for expected in (0, 1):
+                meta, _ = await asyncio.wait_for(feed.get(), 1)
+                self.assertEqual(meta["through"], expected)
             stream.cancel()
             with self.assertRaises(asyncio.CancelledError):
                 await stream
             screen.updated.clear()
             pipe.video(11, 4, initial)
             await asyncio.wait_for(screen.updated.wait(), 1)
-            with self.assertRaises(TimeoutError):
-                await asyncio.wait_for(tracks[11].recv(), .05)
+            self.assertNotIn(11, link.video)
 
     async def test_decoding_preserves_native_pixels_and_disables_raw_stream(self):
         async with connected(Decoded) as (screen, pipe):

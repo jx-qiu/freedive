@@ -1,9 +1,8 @@
 import Foundation
 import VideoToolbox
 
-/// One H.264 access unit. WebRTC expects Annex B rather than VideoToolbox's
-/// length-prefixed NAL units. Repeat the parameter sets at every sync sample
-/// so a receiver can join an already-running capture.
+/// Convert VideoToolbox’s length-prefixed NAL units to Annex B. Repeat the
+/// parameter sets at every sync sample so a decoder can join mid-capture.
 struct AccessUnit {
     let bytes: Data
     let key: Bool

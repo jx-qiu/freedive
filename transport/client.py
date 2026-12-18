@@ -1,27 +1,23 @@
-"""Stream the Mac to an authenticated freedive agent over WebRTC."""
+"""Stream the Mac to the freedive agent over a plain WebSocket."""
 import argparse
 import asyncio
-from contextlib import aclosing, asynccontextmanager
+from contextlib import asynccontextmanager
 import json
 import os
-from pathlib import Path
 import secrets
 import sys
 import termios
-from time import monotonic
 from urllib.parse import urlsplit
 
 import aiohttp
 
 from agent.controller import controller, instruction, read_line
 from agent.native import CLIENT, ROOT, _launch, _reap
-from .link import Link
-from .media import VideoTrack, add_video
+from .link import Link, receive, run
 
 
 def connection_options(p):
-    p.add_argument("--url", default=os.getenv("FREEDIVE_URL") or "ws://127.0.0.1:8100/rtc")
-    p.add_argument("--token-file", type=Path, default=Path(os.getenv("FREEDIVE_TOKEN_FILE") or ".state/rtc.token"))
+    p.add_argument("--url", default=os.getenv("FREEDIVE_URL") or "ws://127.0.0.1")
     p.add_argument("--vision", choices=("pixels", "prepare", "overlap"),
                    default=os.getenv("FREEDIVE_VISION") or None,
                    help="select direct RGB, background CPU preprocessing, or concurrent GPU encoding")
@@ -29,13 +25,13 @@ def connection_options(p):
 
 def validate_connection(p, args):
     url = urlsplit(args.url)
-    if url.scheme != "ws" or url.hostname not in ("localhost", "127.0.0.1", "::1") or url.username:
-        p.error("Use the loopback WebSocket address of an authenticated local or SSH-forwarded service")
+    if (url.scheme != "ws" or not url.hostname or url.username is not None
+            or url.path not in ("", "/") or url.query or url.fragment):
+        p.error("Use a plain WebSocket URL such as ws://agent-host")
 
 
-def layout_for(displays, tracks):
-    return [dict(id=d["id"], shotWidth=d["shotWidth"], shotHeight=d["shotHeight"], track=tracks[d["id"]].id)
-            for d in displays]
+def layout_for(displays):
+    return [dict(id=d["id"], shotWidth=d["shotWidth"], shotHeight=d["shotHeight"]) for d in displays]
 
 
 def options(argv=None):
@@ -91,8 +87,7 @@ class Frontend:
         self.panel = panel
         self.reader = reader
         self.metrics = metrics
-        self.tracks = []
-        self.mapping = {}
+        self.displays = []
         self.epoch = 0
         self.last_input = 0
         self.active = False
@@ -106,14 +101,12 @@ class Frontend:
         self.proc.stdin.write(json.dumps(request).encode() + b"\n")
 
     def start(self, displays, goal):
-        if len(displays) > len(self.tracks):
-            raise RuntimeError("Display count increased. Restart the session to negotiate additional tracks.")
         self.epoch += 1
         self.active = True
         self.finished = False
         self.can_resume = True
-        self.mapping = {d["id"]: track for d, track in zip(displays, self.tracks)}
-        layout = layout_for(displays, self.mapping)
+        self.displays = [d["id"] for d in displays]
+        layout = layout_for(displays)
         self.link.send(dict(op="start", epoch=self.epoch, displays=layout, task=self.task,
                             goal=goal, execute=self.args.execute or self.args.fixture, fixture=self.args.fixture,
                             turns=self.args.turns, timeout=self.args.timeout,
@@ -133,7 +126,7 @@ class Frontend:
             if kind == "video":
                 data = await self.proc.stdout.readexactly(event.pop("bytes"))
                 if self.active:
-                    self.mapping[event["display"]].push(dict(event, epoch=self.epoch), data)
+                    self.link.push(dict(event, epoch=self.epoch), data)
             elif kind == "result" and self.active:
                 self.link.send(dict(event, epoch=self.epoch, op="result"))
             elif kind == "layout":
@@ -141,8 +134,7 @@ class Frontend:
                 self.next_goal = None
             elif kind == "paused":
                 self.active = False
-                for track in self.tracks:
-                    track.clear()
+                self.link.video.clear()
                 reason = event.get("reason")
                 self.link.send(dict(op="paused", epoch=self.epoch, reason=reason))
                 if reason is None:
@@ -165,7 +157,7 @@ class Frontend:
 
     async def commands(self):
         while True:
-            message = await self.link.read()
+            message = await self.link.messages.get()
             op = message["op"]
             if op == "metrics":
                 entry = message["metrics"]
@@ -184,7 +176,7 @@ class Frontend:
                     continue
                 self.last_input = message["id"]
                 if not self.args.execute:
-                    index = list(self.mapping).index(message["sourceDisplay"]) + 1
+                    index = self.displays.index(message["sourceDisplay"]) + 1
                     print(f"  → simulated {message['line']!r} from display {index}", flush=True)
                 self.write(op=op, id=message["id"], line=message["line"], display=message["display"],
                            seq=message["seq"], sourceDisplay=message["sourceDisplay"])
@@ -222,113 +214,77 @@ class Frontend:
                     if self.active:
                         self.write(op="pause", message="New instruction.")
 
-    async def run(self, ws, first, goal):
-        for _ in first:
-            track = VideoTrack()
-            self.tracks.append(track)
-            add_video(self.link.pc, track)
-        await negotiate(self.link, ws)
+    async def run(self, first, goal):
         self.start(first, goal)
         jobs = [self.events(), self.commands()]
         if self.panel or self.reader:
             jobs.append(self.controls())
-        return await self.link.run(ws, *jobs)
+        return await run(*jobs)
 
 
-async def negotiate(link, ws):
-    try:
-        async with asyncio.timeout(35):
-            await link.signal(ws, offer=True)
-            await link.opened.wait()
-    except TimeoutError:
-        raise ConnectionError("WebRTC negotiation timed out. Check the TURN and signaling forwards.") from None
+class ClientLink(Link):
+    def __init__(self, ws):
+        super().__init__(ws)
+        self.messages = asyncio.Queue(maxsize=128)
 
+    async def listen(self):
+        # Keep reading even at the instruction panel so ping and close work.
+        while True:
+            message = await receive(self.ws)
+            if not isinstance(message, dict):
+                raise ValueError("Expected a control message")
+            await self.messages.put(message)
 
-@asynccontextmanager
-async def authenticated(args):
-    """Check server identity and retention settings before starting any capture."""
-    token = args.token_file.read_text().strip()
-    info = urlsplit(args.url)._replace(scheme="http", path="/info", query="", fragment="").geturl()
-    async with aiohttp.ClientSession(headers={"Authorization": "Bearer " + token}) as client:
-        async with client.get(info, allow_redirects=False, timeout=10) as response:
-            response.raise_for_status()
-            config = await response.json()
-        yield client, config
-
-
-def pace_relay(transport):
-    """Spread large H.264 bursts across the TCP-to-UDP hop at the TURN relay."""
-    # aiortc 1.17.2 packetizes a whole keyframe in one loop without a pacing
-    # hook. All displays share the BUNDLE transport. SCTP uses a separate send.
-    send = transport._send_rtp
-    rate, burst = 8_000_000, 32_000
-    available, last = burst, monotonic()
-
-    async def paced(data):
-        nonlocal available, last
-        now = monotonic()
-        available = min(burst, available + (now - last) * rate) - len(data)
-        last = now
-        if available < 0:
-            await asyncio.sleep(-available / rate)
-        await send(data)
-
-    transport._send_rtp = paced
+    async def run(self, *jobs):
+        return await run(*jobs, self.listen(), self.write())
 
 
 @asynccontextmanager
-async def signaling(url, client, config):
-    async with client.ws_connect(url, heartbeat=15) as ws:
-        settings = await ws.receive_json(timeout=10)
-        relay = settings.pop("relay")
-        if settings != config:
-            raise RuntimeError("Server settings changed. Restart to review them.")
-        async with aclosing(Link(relay)) as link:
-            if relay and "transport=tcp" in relay["urls"]:
-                pace_relay(link.pc.sctp.transport)
-            yield ws, link
+async def connect(url):
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as client:
+        async with client.ws_connect(url, heartbeat=3, compress=0) as ws:
+            async with asyncio.timeout(10):
+                config = await receive(ws)
+            yield ClientLink(ws), config
 
 
 async def session(args, *, panel=None, reader=None, metrics=None):
+    async with connect(args.url) as (link, config):
+        return await link.run(interact(args, link, config, panel, reader, metrics))
+
+
+async def interact(args, link, config, panel, reader, metrics):
     task = args.task_id or secrets.token_hex(8)
-    # The user can spend arbitrarily long at the panel or on the lock screen.
-    # Start signaling only after an instruction and an available desktop.
-    async with authenticated(args) as (client, config):
-        description = ("Two synthetic displays" if args.fixture else "All active displays") + (
-            f" → {args.url} · {config['model']}\n" +
-            ("Server saves model images and conversations." if config["trace"] else
-             "Server stores text history." if config["persistent"] else "Session memory only."))
-        print(description, flush=True)
-        if args.task_id and not config["persistent"]:
-            raise ValueError("Resuming saved tasks requires --state-dir on the server")
-        goal = args.task
-        while not goal or goal in ("/resume", "/stop"):
-            if panel:
-                goal = await instruction(panel, task, description + "\nMove the mouse or press a key to pause.",
-                                         initial=True, can_resume=False)
-            elif reader:
-                print("Ready for an instruction", flush=True)
-                goal = await read_line(reader)
-            else:
-                raise ValueError("Supply an initial instruction")
-        if goal == "/quit":
-            return 0
-        async with native(args) as proc:
+    description = ("Two synthetic displays" if args.fixture else "All active displays") + (
+        f" → {args.url} · {config['model']}\n" +
+        ("Server saves model images and conversations." if config["trace"] else
+         "Server stores text history." if config["persistent"] else "Session memory only."))
+    print(description, flush=True)
+    if args.task_id and not config["persistent"]:
+        raise ValueError("Resuming saved tasks requires FREEDIVE_STATE_DIR on the server")
+    goal = args.task
+    while not goal or goal in ("/resume", "/stop"):
+        if panel:
+            goal = await instruction(panel, task, description + "\nMove the mouse or press a key to pause.",
+                                     initial=True, can_resume=False)
+        elif reader:
+            print("Ready for an instruction", flush=True)
+            goal = await read_line(reader)
+        else:
+            raise ValueError("Supply an initial instruction")
+    if goal == "/quit":
+        return 0
+    async with native(args) as proc:
+        first = await header(proc)
+        while first["event"] == "paused" and not first.get("reason"):
+            if (await header(proc))["event"] != "unlocked":
+                raise RuntimeError("Desktop unavailable")
+            proc.stdin.write(b'{"op":"resume"}\n')
             first = await header(proc)
-            while first["event"] == "paused" and not first.get("reason"):
-                if (await header(proc))["event"] != "unlocked":
-                    raise RuntimeError("Desktop unavailable")
-                proc.stdin.write(b'{"op":"resume"}\n')
-                first = await header(proc)
-            if first["event"] != "layout":
-                raise RuntimeError(first.get("reason", "Expected a display layout"))
-            async with signaling(args.url, client, config) as (ws, link):
-                frontend = Frontend(args, task, link, proc, panel=panel, reader=reader, metrics=metrics)
-                try:
-                    return await frontend.run(ws, first["displays"], goal)
-                finally:
-                    # Swift releases held inputs on EOF, before network teardown.
-                    proc.stdin.close()
+        if first["event"] != "layout":
+            raise RuntimeError(first.get("reason", "Expected a display layout"))
+        frontend = Frontend(args, task, link, proc, panel=panel, reader=reader, metrics=metrics)
+        return await frontend.run(first["displays"], goal)
 
 
 async def main(args):

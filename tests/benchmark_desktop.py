@@ -9,7 +9,7 @@ import av
 
 from agent.actions import native_line
 from agent.vision import Frame, Screen
-from rtc.client import header, native
+from transport.client import header, native
 
 
 @dataclass(frozen=True)
@@ -104,18 +104,18 @@ class Desktop(Screen):
                 raise RuntimeError("Native display dimensions changed")
             self._images[display] = picture, meta
         elif self._forward:
-            tracks, progress = self._forward
+            link, progress = self._forward
             # A sample can finish encoding after an action it predates.
             through = progress.through if meta["confirmed"] >= progress.finished else 0
-            tracks[display].push(dict(meta, epoch=1, through=through), data)
+            link.push(dict(meta, epoch=1, through=through), data)
         self.frames[display] = VideoRef(display, size, meta["seq"])
         if len(self.frames) == len(self.displays):
             self.updated.set()
 
-    async def stream(self, tracks, progress):
+    async def stream(self, link, progress):
         if self.decode:
             raise RuntimeError("Decoded benchmarks must provide their own masked stream")
-        self._forward = tracks, progress
+        self._forward = link, progress
         try:
             await self.stopped.wait()
             raise RuntimeError(self.reason)

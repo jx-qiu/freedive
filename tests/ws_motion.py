@@ -5,9 +5,8 @@ from time import monotonic
 
 from PIL import Image
 
-from rtc.client import authenticated, negotiate, options, signaling
-from rtc.media import VideoTrack, add_video
-from .rtc_bench import encode, encoder
+from transport.client import connect, options
+from .ws_bench import encode, encoder
 
 TASK = ("This test card changes color once when clicked. Click its center exactly once. "
         "In that same batch, immediately after the click on a new command line, store a note "
@@ -25,16 +24,15 @@ async def probe():
     args = options(["--fixture", "--task", TASK])
     target = secrets.choice(["blue", "yellow"])
     cards = [keyframe("red"), keyframe(target)]
-    track = VideoTrack()
     changed, through = False, 0
     captured = monotonic()
     metrics = []
 
-    async def video():
+    async def video(link):
         seq = 0
         while True:
             seq += 1
-            track.push(dict(display=11, epoch=1, seq=seq, captured=captured, confirmed=monotonic(),
+            link.push(dict(display=11, epoch=1, seq=seq, captured=captured, confirmed=monotonic(),
                             through=through, held=[], pending=0, key=True, cursor=[11, 400, 300]),
                        cards[int(changed)])
             await asyncio.sleep(.05)
@@ -42,11 +40,11 @@ async def probe():
     async def controls(link):
         nonlocal changed, captured, through
         link.send(dict(op="start", epoch=1, task=secrets.token_hex(8), goal=TASK,
-                       displays=[dict(id=11, track=track.id, shotWidth=800, shotHeight=600)],
+                       displays=[dict(id=11, shotWidth=800, shotHeight=600)],
                        execute=True, fixture=True, turns=6, plan=False, budget=12000,
                        timeout=30, vision=args.vision))
         while True:
-            event = await link.read()
+            event = await link.messages.get()
             if event["op"] == "input":
                 line = event["line"]
                 if line == "click 400 300" and not changed:
@@ -69,10 +67,8 @@ async def probe():
                     raise RuntimeError("The model did not verify the changed card")
                 break
 
-    async with authenticated(args) as service, signaling(args.url, *service) as (ws, link):
-        add_video(link.pc, track)
-        await negotiate(link, ws)
-        await link.run(ws, video(), controls(link))
+    async with connect(args.url) as (link, _):
+        await link.run(controls(link), video(link))
     if not metrics or any(m["backend"] != "embedded" for m in metrics):
         raise RuntimeError("Expected the embedded inference backend")
     # Exercise the server default when the client supplied no override.

@@ -11,7 +11,7 @@ from .visual import pipeline
 
 
 def with_agent(lifespan):
-    """Start signaling after vLLM is ready and stop all agents before engine shutdown."""
+    """Accept WebSocket sessions after vLLM is ready and stop all agents before engine shutdown."""
     @asynccontextmanager
     async def run(app):
         async with lifespan(app) as state:

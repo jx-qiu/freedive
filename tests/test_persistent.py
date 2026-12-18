@@ -620,8 +620,7 @@ class BoundaryTests(unittest.IsolatedAsyncioTestCase):
             self.assertIs(router.lifespan_context, embedded)
             self.assertEqual(router.routes, [])
 
-        with (patch.dict("os.environ", FREEDIVE_TOKEN_FILE="fixture"),
-              patch("gateway.embedded.with_agent", return_value=embedded) as bind):
+        with patch("gateway.embedded.with_agent", return_value=embedded) as bind:
             await Gateway(app)(scope, None, None)
         bind.assert_called_once_with(original)
         self.assertIs(router.lifespan_context, original)

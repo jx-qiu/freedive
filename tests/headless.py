@@ -11,7 +11,7 @@ from PIL import Image
 
 from agent.vision import Screen
 from .live_workspace import options, run_cases
-from .rtc_bench import Boundary, benchmark_runner, stream_pixels
+from .ws_bench import Boundary, benchmark_runner, stream_pixels
 
 
 KEYS = dict(tab="Tab", enter="Enter", space="Space", escape="Escape", backspace="Backspace",

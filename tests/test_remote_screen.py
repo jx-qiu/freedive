@@ -1,4 +1,4 @@
-"""Exercise the WebRTC desktop adapter with decoded video, without desktop access."""
+"""Exercise the WebSocket desktop adapter with decoded video, without desktop access."""
 
 import asyncio
 from contextlib import closing
@@ -311,7 +311,7 @@ class RemoteTests(unittest.IsolatedAsyncioTestCase):
 
     @staticmethod
     def disconnected(message):
-        raise ConnectionError("WebRTC control channel closed")
+        raise ConnectionError("WebSocket control channel closed")
 
     async def test_disconnect_during_cleanup_resolves_receipts(self):
         frame = await self.start()

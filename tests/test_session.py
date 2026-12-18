@@ -11,7 +11,7 @@ from agent.controller import read_line
 from agent.loop import Agent
 from agent.memory import Memory
 from agent.vision import RGB, Screen
-from rtc.client import Frontend, options, pace_relay
+from transport.client import Frontend, options
 from tests.test_loop import Model, pixels
 
 
@@ -30,18 +30,6 @@ class FrontendTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(args.plan)
         self.assertEqual(args.turns, 7)
 
-    async def test_relay_paces_large_video_bursts_and_replenishes_after_idle(self):
-        send = AsyncMock()
-        transport = SimpleNamespace(_send_rtp=send)
-        with (patch("rtc.client.monotonic", side_effect=[1, 1, 1, 1, 2]),
-              patch("rtc.client.asyncio.sleep") as sleep):
-            pace_relay(transport)
-            for _ in range(4):
-                await transport._send_rtp(bytes(16_000))
-        self.assertEqual(send.await_count, 4)
-        sleep.assert_awaited_once()
-        self.assertAlmostEqual(sleep.await_args.args[0], .002)
-
     async def test_terminal_paste_is_one_instruction_after_return(self):
         reader = asyncio.StreamReader()
         reader.feed_data(b"Start: \x1b[200~first\r\n\n/stop\n")
@@ -58,7 +46,6 @@ class FrontendTests(unittest.IsolatedAsyncioTestCase):
         link = Mock()
         args = options(["--fixture", "--task", "Check the cards."])
         client = Frontend(args, "task", link, proc, panel=object())
-        client.tracks = [Mock(id="track1")]
 
         def display(number):
             return dict(id=number, shotWidth=320, shotHeight=200)
@@ -74,7 +61,7 @@ class FrontendTests(unittest.IsolatedAsyncioTestCase):
             feed(dict(event="paused"), dict(event="unlocked"))
             await asyncio.sleep(0)
             self.assertFalse(client.active)
-            client.tracks[0].clear.assert_called_once()
+            link.video.clear.assert_called_once()
             self.assertEqual(link.send.call_args.args[0], dict(op="paused", epoch=1, reason=None))
             self.assertEqual(json.loads(proc.stdin.write.call_args.args[0]), {"op": "resume"})
             proc.stdin.write.reset_mock()
@@ -87,11 +74,11 @@ class FrontendTests(unittest.IsolatedAsyncioTestCase):
             proc.stdin.write.assert_not_called()
             client.resume("Read the new display.")
             proc.stdin.write.assert_called_once()
-            feed(dict(event="layout", displays=[display(3)]))
+            feed(dict(event="layout", displays=[display(3), display(4)]))
             await asyncio.sleep(0)
             sent = link.send.call_args.args[0]
             self.assertEqual((sent["epoch"], sent["goal"]), (3, "Read the new display."))
-            self.assertEqual(sent["displays"], [dict(display(3), track="track1")])
+            self.assertEqual(sent["displays"], [display(3), display(4)])
         finally:
             task.cancel()
             with self.assertRaises(asyncio.CancelledError):

@@ -1,23 +1,19 @@
-"""Host one agent per authenticated WebRTC session on the caller's event loop."""
+"""Host one agent per WebSocket inside the vLLM API process."""
 import asyncio
-import base64
-from contextlib import aclosing, asynccontextmanager, closing
-import hashlib
-import hmac
+from contextlib import asynccontextmanager, closing
 import logging
 import os
 from pathlib import Path
 import secrets
-import time
 
 from aiohttp import web
-from aiortc import MediaStreamError
+import av
 
 from agent.loop import Agent
 from agent.memory import Memory
 from agent.trace import RunTrace
-from rtc.link import Link
-from rtc.media import decode_meta
+from transport.link import Link, receive, run
+from transport.media import Frames, unpack
 from .screen import RemoteScreen
 
 VISION_MODES = ("pixels", "prepare", "overlap")
@@ -26,23 +22,35 @@ VISION_MODES = ("pixels", "prepare", "overlap")
 class Session:
     def __init__(self, link, state_dir, trace):
         self.link = link
-        self.model = None
         self.state_dir = state_dir
         self.trace = trace
-        self.screen = self.agent = None
-        self.media = {}
-        self.views = {}
+        self.feeds = {}
+        self.workers = []
 
-    async def video(self, track):
-        while True:
-            frame = await track.recv()
-            try:
-                meta = decode_meta(frame)
-            except ValueError:
-                # Never guess which capture a damaged or untagged picture represents.
-                continue
-            if self.screen and self.views.get(track.id) == meta["display"]:
+    def layout(self, data):
+        self.screen.layout(data["epoch"], data["displays"])
+        self.feeds = {display: Frames() for display in self.screen.displays}
+        self.workers = [asyncio.create_task(self.decode(feed)) for feed in self.feeds.values()]
+
+    async def clear_video(self):
+        self.feeds.clear()
+        for worker in self.workers:
+            worker.cancel()
+        await asyncio.gather(*self.workers, return_exceptions=True)
+        self.workers.clear()
+
+    async def decode(self, feed):
+        # Keep each display's H.264 reference frames in order without blocking
+        # control receipts, other displays or inference on the API event loop.
+        try:
+            decoder = av.CodecContext.create("h264", "r")
+            decoder.thread_count = 1
+            while True:
+                meta, data = await feed.queue.get()
+                frame, = await asyncio.to_thread(decoder.decode, av.Packet(data))
                 self.screen.video(meta, frame)
+        except Exception as error:
+            self.screen.stop(f"Video decode failed ({type(error).__name__})")
 
     def send(self, msg):
         # Input can precede the turn metrics, which wait for executor receipts.
@@ -52,17 +60,15 @@ class Session:
             msg.update(canResume=not self.agent.idle, turn=self.agent.next_turn - 1)
         self.link.send(msg)
 
-    def layout(self, data):
-        displays = data["displays"]
-        self.views = {d["track"]: d["id"] for d in displays}
-        if len(self.views) != len(displays) or not self.views.keys() <= self.media.keys():
-            raise ValueError("Display missing a video track")
-        self.screen.layout(data["epoch"], displays)
-
     async def controls(self):
+        screen = self.screen
         while True:
-            msg = await self.link.read()
-            screen = self.screen
+            msg = await receive(self.link.ws)
+            if isinstance(msg, bytes):
+                meta, data = unpack(msg)
+                if meta["epoch"] == screen.epoch and meta["display"] in self.feeds:
+                    self.feeds[meta["display"]].push(meta, data)
+                continue
             if msg["op"] == "start":
                 if not screen.paused.is_set() or msg["epoch"] <= screen.epoch:
                     raise ValueError("Unexpected resume")
@@ -79,11 +85,10 @@ class Session:
                     screen.suspend(msg.get("reason"))
                     if self.model.vision:
                         self.model.vision.finish(None)
-                elif msg["op"] == "quit":
-                    return
+                    await self.clear_video()
 
     async def run(self, model_factory, default_vision):
-        start = await self.link.read()
+        start = await receive(self.link.ws)
         if start["op"] != "start" or not start["goal"]:
             raise ValueError("Missing initial instruction")
         mode = start.get("vision") or default_vision
@@ -93,7 +98,6 @@ class Session:
         vision = self.model.vision
         self.screen = RemoteScreen(self.send, execute=start["execute"], fixture=start.get("fixture", False),
                                    on_frame=vision.offer if vision else None)
-        self.layout(start)
         task = start["task"]
         session = secrets.token_hex(8)
         if self.trace:
@@ -104,30 +108,22 @@ class Session:
                                plan=start["plan"], log=lambda _: None,
                                on_metrics=lambda data: self.link.send(
                                    dict(op="metrics", task=task, session=session, metrics=data)))
-            tasks = [asyncio.create_task(self.controls()), asyncio.create_task(
-                self.agent.run(timeout=start.get("timeout"), interactive=True))]
+            self.layout(start)
             try:
-                done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-                for t in done:
-                    t.result()
+                await run(self.controls(), self.agent.run(timeout=start.get("timeout"), interactive=True),
+                          self.link.write())
             finally:
-                self.screen.stop("WebRTC session ended")
-                for t in tasks:
-                    t.cancel()
-                await asyncio.gather(*tasks, return_exceptions=True)
+                self.screen.stop("WebSocket session ended")
+                await self.clear_video()
                 if vision:
                     await vision.clear()
                 if self.model.trace:
                     self.model.trace.flush_metrics(self.agent.metrics)
 
 
-def app_for(token, model_factory, *, vision="overlap", state_dir=None, trace=False, turn=None, turn_key=None):
-    if not token:
-        raise ValueError("An RTC access token is required")
+def app_for(model_factory, *, vision="overlap", state_dir=None, trace=False):
     if vision not in VISION_MODES:
         raise ValueError("FREEDIVE_VISION must be pixels, prepare or overlap")
-    if bool(turn) != bool(turn_key):
-        raise ValueError("Supply FREEDIVE_TURN and FREEDIVE_TURN_KEY_FILE together")
     if trace and not state_dir:
         raise ValueError("FREEDIVE_TRACE requires FREEDIVE_STATE_DIR")
     app = web.Application()
@@ -135,67 +131,40 @@ def app_for(token, model_factory, *, vision="overlap", state_dir=None, trace=Fal
     active = set()
 
     async def shutdown(app):
-        # Stop even a peer still negotiating or waiting on its first frame.
         for task in active:
             task.cancel()
         await asyncio.gather(*active, return_exceptions=True)
 
-    def authenticate(request):
-        if "Origin" in request.headers or not hmac.compare_digest(
-                request.headers.get("Authorization", ""), "Bearer " + token):
-            raise web.HTTPUnauthorized()
-
-    async def info(request):
-        authenticate(request)
-        return web.json_response(settings)
-
     async def connect(request):
-        authenticate(request)
+        # The native client never supplies Origin. Keep arbitrary web pages
+        # from opening agent sessions through a colleague's browser.
+        if "Origin" in request.headers:
+            raise web.HTTPForbidden()
+        ws = web.WebSocketResponse(heartbeat=3, compress=False, max_msg_size=32 << 20)
+        await ws.prepare(request)
         handler = asyncio.current_task()
         active.add(handler)
         try:
-            return await negotiate(request)
+            await ws.send_json(settings)
+            await Session(Link(ws), state_dir, trace).run(model_factory, vision)
+        except ConnectionError:
+            pass
+        except Exception as error:
+            logging.warning("WebSocket session failed (%s)", type(error).__name__)
         finally:
             active.discard(handler)
-
-    async def negotiate(request):
-        ws = web.WebSocketResponse(heartbeat=15)
-        await ws.prepare(request)
-        relay = None
-        if turn:
-            user = f"{int(time.time()) + 86400}:{secrets.token_hex(8)}"
-            password = hmac.digest(turn_key.encode(), user.encode(), hashlib.sha1)
-            relay = dict(urls=turn, username=user, credential=base64.b64encode(password).decode())
-        await ws.send_json(dict(relay=relay, **settings))
-        async with aclosing(Link()) as link:
-            session = Session(link, state_dir, trace)
-
-            @link.pc.on("track")
-            def track_added(track):
-                session.media[track.id] = track
-
-            try:
-                async with asyncio.timeout(30):
-                    await link.signal(ws, offer=False)
-                await link.run(ws, session.run(model_factory, vision),
-                               *(session.video(t) for t in session.media.values()))
-            except (ConnectionError, MediaStreamError):
-                pass
-            except Exception as error:
-                logging.warning("RTC session failed (%s)", type(error).__name__)
         return ws
 
     app.on_shutdown.append(shutdown)
-    app.router.add_get("/info", info)
-    app.router.add_get("/rtc", connect)
+    app.router.add_get("/", connect)
     return app
 
 
 @asynccontextmanager
 async def serve(model_factory):
-    """Start and stop signaling without installing process-wide signal handlers."""
-    token = Path(os.environ["FREEDIVE_TOKEN_FILE"]).read_text().strip()
-    port = int(os.getenv("FREEDIVE_PORT", "8100"))
+    """Bind only the agent socket to the selected interface, independently of vLLM."""
+    host = os.getenv("FREEDIVE_HOST") or "127.0.0.1"
+    port = int(os.getenv("FREEDIVE_PORT", "80"))
     if not 0 <= port <= 65535:
         raise ValueError("Invalid FREEDIVE_PORT")
     trace = os.getenv("FREEDIVE_TRACE", "0")
@@ -203,16 +172,14 @@ async def serve(model_factory):
         raise ValueError("FREEDIVE_TRACE must be 0 or 1")
     state = os.getenv("FREEDIVE_STATE_DIR")
     state_dir = Path(state) if state else None
-    key = os.getenv("FREEDIVE_TURN_KEY_FILE")
-    app = app_for(token, model_factory, vision=os.getenv("FREEDIVE_VISION") or "overlap",
-                  state_dir=state_dir, trace=trace == "1", turn=os.getenv("FREEDIVE_TURN"),
-                  turn_key=Path(key).read_text().strip() if key else None)
+    app = app_for(model_factory, vision=os.getenv("FREEDIVE_VISION") or "overlap",
+                  state_dir=state_dir, trace=trace == "1")
     if state_dir:
         state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     runner = web.AppRunner(app, access_log=None, handler_cancellation=True)
     try:
         await runner.setup()
-        await web.TCPSite(runner, "127.0.0.1", port).start()
+        await web.TCPSite(runner, host, port).start()
         yield runner
     finally:
         await runner.cleanup()

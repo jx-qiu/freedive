@@ -140,9 +140,9 @@ class EmbeddedTests(unittest.IsolatedAsyncioTestCase):
 
 
 class PackageTests(unittest.TestCase):
-    def test_agent_and_rtc_never_import_the_model_backend(self):
+    def test_agent_and_transport_never_import_the_model_backend(self):
         root = Path(__file__).resolve().parents[1]
-        for directory in ("agent", "rtc", "server"):
+        for directory in ("agent", "transport", "server"):
             for file in (root / directory).glob("*.py"):
                 imports = set()
                 for node in ast.walk(ast.parse(file.read_text())):

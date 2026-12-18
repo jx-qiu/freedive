@@ -1,4 +1,4 @@
-"""The agent's desktop, backed by WebRTC media and an ordered control channel."""
+"""The agent's desktop, backed by a WebSocket carrying video and control messages."""
 
 import asyncio
 from collections.abc import Callable

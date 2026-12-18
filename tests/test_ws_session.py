@@ -1,4 +1,4 @@
-"""Exercise the Mac fixture and a scripted agent over an ephemeral WebRTC service."""
+"""Exercise the Mac fixture and a scripted agent over an ephemeral WebSocket service."""
 
 import asyncio
 from contextlib import redirect_stdout
@@ -9,25 +9,25 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from aiohttp import ClientSession, WSMsgType
 from aiohttp.test_utils import TestServer
 
 from agent.native import CLIENT, _launch
-from rtc.client import header, native, options, session
+from transport.client import header, native, options, session
+from transport.media import pack
+from tests.test_ws_media import encode, sample
 from server.service import app_for, serve
 from server.screen import RemoteScreen
-from tests.rtc_probe import check_inputs
+from tests.ws_probe import check_inputs
 from tests.test_loop import Model
 
 requires_client = unittest.skipUnless(CLIENT.is_file(), "Build the Mac fixture with make client")
 
 
-class RTCSessionTests(unittest.IsolatedAsyncioTestCase):
+class WebSocketSessionTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        token = Path(self.enterContext(tempfile.TemporaryDirectory())) / "rtc.token"
-        token.write_text("fixture-only\n")
         self.modes = []
         self.model = Model()
         self.model.model = "scripted"
@@ -36,21 +36,44 @@ class RTCSessionTests(unittest.IsolatedAsyncioTestCase):
             self.modes.append(mode)
             return self.model
 
-        self.server = TestServer(app_for("fixture-only", factory))
+        self.server = TestServer(app_for(factory))
         self.addAsyncCleanup(self.server.close)
         await self.server.start_server()
-        url = str(self.server.make_url("/rtc").with_scheme("ws"))
-        self.args = options(["--fixture", "--url", url, "--token-file", str(token),
+        url = str(self.server.make_url("/").with_scheme("ws"))
+        self.args = options(["--fixture", "--url", url,
                              "--task", "Check the cards.", "--timeout", "10"])
         self.args.vision = None
 
-    async def test_reject_missing_wrong_and_browser_credentials(self):
+    async def test_no_credentials_or_compression_and_no_browser_sessions(self):
         async with ClientSession() as client:
-            for headers in ({}, {"Authorization": "Bearer wrong"},
-                            {"Authorization": "Bearer fixture-only", "Origin": "https://example.org"}):
-                for path in ("/info", "/rtc"):
-                    async with client.get(self.server.make_url(path), headers=headers) as response:
-                        self.assertEqual(response.status, 401)
+            async with client.ws_connect(self.args.url, compress=15) as socket:
+                self.assertEqual(socket.compress, 0)
+                self.assertEqual(await socket.receive_json(), dict(model="scripted", trace=False, persistent=False))
+            async with client.get(self.server.make_url("/"), headers={"Origin": "https://example.org"}) as response:
+                self.assertEqual(response.status, 403)
+
+    async def test_large_keyframe_and_new_layout_share_one_socket(self):
+        self.model = Model(["done First"], ["done Second"])
+        self.model.model = "scripted"
+        # Legal filler NAL pushes the desktop IDR past aiohttp's default 4 MiB.
+        picture, = encode([32])
+        filler = b"\x00\x00\x01\x0c" + b"\xff" * (4 << 20) + b"\x80"
+        async with asyncio.timeout(8), ClientSession() as client, client.ws_connect(self.args.url) as ws:
+            await ws.receive_json()
+            for epoch, ids in [(1, [11]), (2, [22, 11])]:
+                displays = [dict(id=d, shotWidth=192, shotHeight=128) for d in ids]
+                await ws.send_json(dict(op="start", epoch=epoch, task="check", goal="Read", displays=displays,
+                                        execute=False, fixture=True, plan=False, budget=12000, turns=3))
+                if epoch == 2:
+                    await ws.send_bytes(pack(sample(11), b"obsolete"))
+                    await ws.send_bytes(pack(sample(22, epoch=2, key=False), b"dependent"))
+                for d in ids:
+                    data = bytes(picture) + (filler if epoch == 1 else b"")
+                    await ws.send_bytes(pack(sample(d, epoch=epoch), data))
+                metrics = await ws.receive_json()
+                self.assertEqual([d["display_id"] for d in metrics["metrics"]["displays"]], ids)
+                self.assertEqual((await ws.receive_json())["status"], "finished")
+                await ws.send_json(dict(op="paused", epoch=epoch, reason="Finished"))
 
     async def run_fixture(self, *turns, panel=None, reader=None, exit_code=0):
         self.model = Model(*turns)
@@ -63,19 +86,19 @@ class RTCSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result, exit_code, self.out.getvalue())
         return [json.loads(line) for line in self.metrics.getvalue().splitlines()]
 
-    async def test_initial_prompt_precedes_signaling_and_capture(self):
+    async def test_initial_prompt_shows_settings_before_capture(self):
         self.args.task = None
-        with (patch("rtc.client.instruction", return_value="/quit") as ask,
-              patch.object(ClientSession, "ws_connect") as connect, patch("rtc.client.native") as capture):
+        with (patch("transport.client.instruction", return_value="/quit") as ask,
+              patch("transport.client.native") as capture):
             await self.run_fixture(panel=object())
         self.assertIn("scripted", ask.await_args.args[2])
-        connect.assert_not_called()
+        self.assertEqual(self.modes, ["overlap"])
         capture.assert_not_called()
 
     @requires_client
-    async def test_shutdown_drains_video_buffered_while_negotiating(self):
+    async def test_shutdown_drains_video_buffered_before_sending(self):
         # Make the first keyframes fill the reader before the sender starts.
-        with patch("rtc.client._launch", partial(_launch, limit=1024)):
+        with patch("transport.client._launch", partial(_launch, limit=1024)):
             async with asyncio.timeout(5), native(self.args) as proc:
                 self.assertEqual((await header(proc))["event"], "layout")
                 while not proc.stdout._paused:
@@ -121,7 +144,7 @@ class RTCSessionTests(unittest.IsolatedAsyncioTestCase):
 
     @requires_client
     async def test_pause_and_new_instruction_keep_the_session_but_replace_the_layout(self):
-        with patch("rtc.client.instruction", side_effect=["/resume", "Check again.", "/quit"]) as ask:
+        with patch("transport.client.instruction", side_effect=["/resume", "Check again.", "/quit"]) as ask:
             turns = await self.run_fixture(["stop Need help"], ["done Checked"], ["done Rechecked"],
                                            panel=object())
         self.assertEqual([call.args[2] for call in ask.await_args_list],
@@ -192,11 +215,7 @@ class RTCSessionTests(unittest.IsolatedAsyncioTestCase):
 class ServiceTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        token = self.root / "rtc.token"
-        token.write_text("fixture-only\n")
-        self.enterContext(patch.dict(os.environ, FREEDIVE_TOKEN_FILE=str(token),
-                                     FREEDIVE_PORT="0", clear=True))
-        self.auth = {"Authorization": "Bearer fixture-only"}
+        self.enterContext(patch.dict(os.environ, FREEDIVE_PORT="0", clear=True))
         self.model = Model()
         self.model.model = "scripted"
 
@@ -204,22 +223,27 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         self.mode = mode
         return self.model
 
-    async def test_host_shutdown_closes_negotiating_peer_and_releases_port(self):
+    async def test_default_port_and_selected_interface(self):
+        del os.environ["FREEDIVE_PORT"]
+        os.environ["FREEDIVE_HOST"] = "192.0.2.10"
+        with patch("server.service.web.TCPSite") as site:
+            site.return_value.start = AsyncMock()
+            async with serve(self.factory) as runner:
+                site.assert_called_once_with(runner, "192.0.2.10", 80)
+                site.return_value.start.assert_awaited_once()
+
+    async def test_host_shutdown_closes_idle_peer_and_releases_port(self):
         state = self.root / "state"
-        key = self.root / "turn"
-        key.write_text("test-shared-key")
-        os.environ.update(FREEDIVE_STATE_DIR=str(state), FREEDIVE_TRACE="1",
-                          FREEDIVE_VISION="pixels", FREEDIVE_TURN="turn:127.0.0.1:3478?transport=tcp",
-                          FREEDIVE_TURN_KEY_FILE=str(key))
-        async with asyncio.timeout(5), ClientSession(headers=self.auth) as client:
+        os.environ.update(FREEDIVE_STATE_DIR=str(state), FREEDIVE_TRACE="1", FREEDIVE_VISION="pixels")
+        async with asyncio.timeout(5), ClientSession() as client:
             async with serve(self.factory) as runner:
                 (host, port), = runner.addresses
                 self.assertEqual(host, "127.0.0.1")
                 self.assertEqual(self.mode, "pixels")
                 self.assertTrue(state.is_dir())
-                socket = await client.ws_connect(f"ws://{host}:{port}/rtc")
+                socket = await client.ws_connect(f"ws://{host}:{port}")
                 config = await socket.receive_json()
-                self.assertEqual(config["relay"]["urls"], os.environ["FREEDIVE_TURN"])
+                self.assertEqual(config["model"], "scripted")
                 self.assertTrue(config["trace"])
                 self.assertTrue(config["persistent"])
             self.assertIn((await socket.receive()).type, (WSMsgType.CLOSED, WSMsgType.CLOSE))
@@ -235,9 +259,9 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(OSError):
                 async with serve(self.factory):
                     self.fail("Second listener started on the same port")
-            async with ClientSession(headers=self.auth) as client:
-                async with client.get(f"http://{host}:{port}/info") as result:
-                    self.assertEqual(await result.json(), dict(model="scripted", trace=False, persistent=False))
+            async with ClientSession() as client:
+                async with client.ws_connect(f"ws://{host}:{port}") as result:
+                    self.assertEqual(await result.receive_json(), dict(model="scripted", trace=False, persistent=False))
 
     @requires_client
     async def test_shutdown_cancels_active_generation(self):
@@ -255,7 +279,7 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
             async with asyncio.timeout(8):
                 async with serve(self.factory) as runner:
                     (host, port), = runner.addresses
-                    args = options(["--fixture", "--url", f"ws://{host}:{port}/rtc", "--task", "Test"])
+                    args = options(["--fixture", "--url", f"ws://{host}:{port}", "--task", "Test"])
                     client = asyncio.create_task(session(args, metrics=StringIO()))
                     await generating.wait()
                 self.assertTrue(closed.is_set())
@@ -265,8 +289,7 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_invalid_configuration_fails_before_listening(self):
         for key, value in (("FREEDIVE_PORT", "65536"), ("FREEDIVE_VISION", "unknown"),
-                           ("FREEDIVE_TRACE", "1"), ("FREEDIVE_TRACE", "typo"),
-                           ("FREEDIVE_TURN", "turn:127.0.0.1:3478")):
+                           ("FREEDIVE_TRACE", "1"), ("FREEDIVE_TRACE", "typo")):
             with self.subTest(key=key), patch.dict(os.environ, {key: value}), self.assertRaisesRegex(ValueError, key):
                 async with serve(self.factory):
                     self.fail("Invalid settings allowed")

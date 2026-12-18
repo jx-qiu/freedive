@@ -4,7 +4,7 @@
 
 Tell freedive what you want to do in plain language. It looks at your screens, opens apps, clicks and types. You can interrupt it mid-task, correct an instruction or ask a follow-up.
 
-During a task, your Mac streams each display over WebRTC. The server [prepares new frames while the model writes commands](docs/vision.md) and sends back each command as it arrives. Your Mac can act on the first command while the model is still writing the next one.
+During a task, your Mac streams all displays through one WebSocket. The server [prepares new frames while the model writes commands](docs/vision.md) and sends back each command as it arrives. Your Mac can act on the first command while the model is still writing the next one.
 
 [Try the demo](#try-the-demo) · [Use your own desktop](#use-your-own-desktop) · [How it works](docs/architecture.md) · [Benchmarks](docs/benchmarks.md) · [All docs](docs/README.md)
 
@@ -45,8 +45,8 @@ Directory readback · 'Results for Jev'
 | Command | Displays sent to the server | What happens on your Mac |
 | --- | --- | --- |
 | `make demo` | None | A local script searches the sample directory |
-| `make rtc-probe` | Two synthetic displays | Test the WebRTC connection and model without sharing your desktop |
-| `make rtc-motion` | One changing synthetic display | Verify concurrent GPU encoding and the next observation after a simulated click |
+| `make probe` | Two synthetic displays | Test the WebSocket connection and model without sharing your desktop |
+| `make motion` | One changing synthetic display | Verify concurrent GPU encoding and the next observation after a simulated click |
 | `make preview` | All active displays | Terminal shows the first proposed actions |
 | `make live` | All active displays | The agent uses your real mouse and keyboard |
 
@@ -54,15 +54,16 @@ Directory readback · 'Results for Jev'
 
 ### 1. Connect to the agent server
 
-The agent runs inside the vLLM API process. Follow the [WebRTC setup](docs/webrtc.md) to enable it, or get the signaling URL and token file from your server operator. The Mac uses a loopback URL (default `ws://127.0.0.1:8100/rtc`) and requires a matching token in `.state/rtc.token`. [Override these settings](docs/usage.md#configuration) if needed.
+The agent runs inside the vLLM API process. Follow the [server setup](docs/websocket.md) or get its internal address from the operator. Use a trusted network. Video, instructions and input commands travel over a plain WebSocket without encryption or authentication.
 
-Test the connection from the Mac first.
+Replace the example address with your server’s address. The default port is 80.
 
 ```sh
-make rtc-probe
+export FREEDIVE_URL=ws://192.0.2.10
+make probe
 ```
 
-This sends two color cards through the video and inference path. If the peers cannot connect directly, configure a [TURN relay](docs/webrtc.md#use-a-turn-relay-over-ssh) in addition to the signaling tunnel. Both [benchmark runners](docs/benchmarks.md) use the same WebRTC connection. Start with offscreen WebKit to test a graded task without sharing your desktop.
+This sends two color cards through the video and inference path. Both [benchmark runners](docs/benchmarks.md) use the same WebSocket connection. Start with offscreen WebKit to test a graded task without sharing your desktop.
 
 ### 2. Check permissions
 
