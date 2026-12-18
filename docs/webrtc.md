@@ -19,7 +19,7 @@ This starts a loopback listener on port 8100. Make creates `.venv` with uv and i
 
 By default the agent keeps task history in session memory. To save text memory between sessions, add `--state-dir .state` to the Python command. Adding `--trace` also saves screenshots and model exchanges. The token grants access to this service and its task store. Use a separate server, token and state directory per trusted user.
 
-The server defaults to `--vision prepare`. Each client may select a [vision mode](vision.md) at session start. Keep the agent and gateway on the same host so binary RGB traffic stays on loopback. Run `make rtc-motion FREEDIVE_VISION=prepare` on the Mac to test the default path on a changing synthetic display, or `make rtc-motion` for the GPU encoder.
+The server defaults to `--vision overlap` for concurrent GPU encoding. Each client may select a [vision mode](vision.md) at session start. Keep the agent and gateway on the same host so binary RGB traffic stays on loopback. Run `make rtc-motion` on the Mac to test the default path on a changing synthetic display, or `make rtc-motion FREEDIVE_VISION=prepare` to test CPU preprocessing.
 
 ## Connect the Mac
 

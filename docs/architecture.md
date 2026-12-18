@@ -41,7 +41,7 @@ The first turn includes the operating instructions, current goal, text history, 
 
 If an image's number, display, crop, dimensions and RGB pixels match the previous turn, the agent sends an “unchanged” label to the model. The Mac continues streaming video. The agent includes full views after a pause, at the start of a new context and for explicitly recalled images.
 
-The [vision pipeline](vision.md) sends binary pixels over loopback, then references them by digest in the prompt. By default the gateway prepares image patches during the preceding reply. The GPU mode also computes visual embeddings ahead of time. A turn consumes prepared results only when every required image matches the selected observation.
+The [vision pipeline](vision.md) sends binary pixels over loopback, then references them by digest in the prompt. By default a GPU encoder computes visual embeddings while the model generates the preceding reply. The optional `prepare` mode prepares image patches on the CPU. A turn consumes prepared results only when every required image matches the selected observation.
 
 ### 4. Act while the reply is arriving
 

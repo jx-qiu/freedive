@@ -177,8 +177,8 @@ def main():
     parser.add_argument("--model", default=os.getenv("SKYDIVE_MODEL") or "DeepSeek-V4.1-Flash-1214")
     parser.add_argument("--state-dir", type=Path, help="persist task memory here, otherwise keep it in RAM")
     parser.add_argument("--trace", action="store_true", help="save server-side images and requests in --state-dir")
-    parser.add_argument("--vision", choices=("pixels", "prepare", "overlap"), default="prepare",
-                        help="direct RGB, background CPU patches (default), or concurrent GPU vision encoding")
+    parser.add_argument("--vision", choices=("pixels", "prepare", "overlap"), default="overlap",
+                        help="direct RGB, background CPU patches, or concurrent GPU vision encoding (default: %(default)s)")
     parser.add_argument("--turn", help="client TURN URI, e.g. turn:127.0.0.1:3478?transport=tcp")
     parser.add_argument("--turn-key-file", type=Path, help="TURN REST shared secret, server only")
     args = parser.parse_args()

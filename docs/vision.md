@@ -6,13 +6,13 @@ The Mac sends H.264 video. The agent server decodes it and prepares the next obs
 
 | Command on the Mac | Work done ahead of the next turn |
 | --- | --- |
+| `make live` | The default `overlap` mode uses an independent GPU vision encoder to prepare embeddings during language generation. |
+| `make live FREEDIVE_VISION=prepare` | Run vLLM's image processor on the CPU during language generation. The language workers encode the selected patches. |
 | `make live FREEDIVE_VISION=pixels` | Decode and scale on the server. vLLM processes selected RGB views on demand. |
-| `make live` | The default `prepare` mode also runs vLLM's image processor on CPU. The language workers encode the selected patches. |
-| `make live FREEDIVE_VISION=overlap` | An independent GPU vision encoder prepares embeddings during language generation. |
 
 All three modes use the same action protocol, image numbering, coordinate mapping and persistent language session. The client can override the server's `--vision` setting for a session. These commands control the desktop. Use the [synthetic probes](#verify-the-path) to measure the pipeline without sharing a screen.
 
-**Use `prepare` on a fully occupied machine.** On our eight-GPU host it had the lowest combined time. GPU encoding reduced the wait after a turn but competed with decoding on GPU 0. Test `overlap` if that wait matters most, or if you have a spare GPU.
+In the [Taiji benchmark](#taiji-results), `overlap` gave the fastest next reply. The vision encoder shared GPU 0 with the language workers, which slowed the preceding reply. The `prepare` mode had the lowest combined time on that host.
 
 ## Follow one frame
 
@@ -36,8 +36,8 @@ Run these from a [connected Mac](webrtc.md). The first command uses the native e
 
 ```sh
 make rtc-probe
+make rtc-motion
 make rtc-motion FREEDIVE_VISION=prepare
-make rtc-motion FREEDIVE_VISION=overlap
 ```
 
 Run the [comparison probe](../tests/vision_probe.py) in the agent environment on the model host with an otherwise idle gateway.

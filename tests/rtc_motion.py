@@ -40,7 +40,6 @@ async def probe():
     changed, through = False, 0
     captured = monotonic()
     metrics = []
-    mode = args.vision or "overlap"
 
     async def video():
         seq = 0
@@ -56,7 +55,7 @@ async def probe():
         link.send(dict(op="start", epoch=1, task=secrets.token_hex(8), goal=TASK,
                        displays=[dict(id=11, track=track.id, shotWidth=800, shotHeight=600)],
                        execute=True, fixture=True, turns=6, plan=False, budget=12000,
-                       timeout=30, vision=mode))
+                       timeout=30, vision=args.vision))
         while True:
             event = await link.read()
             if event["op"] == "input":
@@ -91,6 +90,8 @@ async def probe():
             await link.run(ws, video(), controls(link))
     if not metrics or any(m["jpeg_bytes_sent"] or m["jpeg_bytes"] for m in metrics):
         raise RuntimeError("Expected direct observations throughout")
+    # Exercise the server default when the client supplied no override.
+    mode = args.vision or "overlap"
     if mode != "pixels":
         path = "embed" if mode == "overlap" else "patch"
         if not any(m.get("vision_path") == path and m["vision_overlap_ms"] > 0

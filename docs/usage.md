@@ -64,7 +64,7 @@ To save settings for Make, create a git-ignored `local.mk` beside the `Makefile`
 
 Run `make live SKYDIVE_TIMEOUT=300` to limit each instruction to five minutes of active work.
 
-By default the server prepares image patches on CPU while the model generates. Try `make live FREEDIVE_VISION=overlap` for concurrent GPU encoding or `make live FREEDIVE_VISION=pixels` for on-demand RGB input. See [the measurements and tradeoffs](vision.md).
+By default the server encodes new frames on the GPU while the model generates commands. Use `make live FREEDIVE_VISION=prepare` for background CPU preprocessing or `make live FREEDIVE_VISION=pixels` for on-demand RGB input. See [the measurements and tradeoffs](vision.md).
 
 Configure `SKYDIVE_BASE_URL` and `SKYDIVE_MODEL` on the agent server for the [vLLM gateway](gateway.md). If that gateway requires a key, export `SKYDIVE_API_KEY` there or set `SKYDIVE_API_KEY_ENV` to the variable holding the key. The WebRTC token is a separate credential.
 
