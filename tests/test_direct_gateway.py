@@ -13,7 +13,7 @@ from PIL import Image
 from agent.persistent import WindowFull
 from agent.vision import RGB
 from agent.visual import VisualPipeline
-from gateway import visual
+from gateway import deepseek, visual
 from gateway.pool import Embedding
 from gateway.skydive_gateway import Engine
 
@@ -60,6 +60,7 @@ class DirectRendererTests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(Image.Image, "save", side_effect=AssertionError("image encoded")))
         self.enterContext(patch("base64.b64encode", side_effect=AssertionError("base64 encoded")))
         self.engine = Engine.__new__(Engine)
+        self.engine.adapter = deepseek
         self.engine.lease = SimpleNamespace(pool_id=23, publish=AsyncMock())
         self.template = Mock(side_effect=self.tokenize)
         self.engine.tokenizer = SimpleNamespace(

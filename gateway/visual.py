@@ -143,35 +143,27 @@ def assemble(ids, images):
     return result
 
 
-async def render(engine, message, content, first):
-    """Use DeepSeek's own template, image-span expansion and multimodal cache."""
-    engine.transfer = {}
-    keys = [key for key in message["images"] if key is not None]
-    items = message["vision"]
-    messages = []
-    if first and message["system"]:
-        messages.append({"role": "system", "content": message["system"]})
-    messages.append({"role": "user", "content": content})
-    order = []
-    ids = engine.tokenizer.apply_chat_template(
-        messages, tokenize=True, image_order=order, thinking=False, enable_thinking=False,
-        reasoning_effort="none", add_generation_prompt=True)
-    if len(items) != len(keys) or order != list(range(len(keys))):
-        raise ValueError("DeepSeek changed image order")
+async def render(engine, ids, keys, items):
+    """Expand prepared DeepSeek spans or render a cold RGB observation."""
     if items and isinstance(items[0], Patches):
         return assemble(ids, items)
+    if items and isinstance(items[0], Embedding):
+        offsets = await engine.lease.publish(keys, items)
+        if offsets is None:
+            raise WindowFull()
+        patches = [Patches.from_gpu(item, key, engine.lease.pool_id, offset)
+                   for item, key, offset in zip(items, keys, offsets, strict=True)]
+        engine.transfer = {"vision_devices": [item.device for item in items],
+                           "gpu_embedding_bytes": sum(item.nbytes for item in items),
+                           "gpu_descriptor_bytes": 40 * len(items)}
+        return assemble(ids, patches)
+    return await render_pixels(engine, ids, keys, items)
+
+
+async def render_pixels(engine, ids, keys, items):
+    """Let vLLM process raw RGB inputs with the checkpoint's own image processor."""
     prompt = {"prompt_token_ids": ids}
     if items:
-        if isinstance(items[0], Embedding):
-            offsets = await engine.lease.publish(keys, items)
-            if offsets is None:
-                raise WindowFull()
-            patches = [Patches.from_gpu(item, key, engine.lease.pool_id, offset)
-                       for item, key, offset in zip(items, keys, offsets, strict=True)]
-            engine.transfer = {"vision_devices": [item.device for item in items],
-                               "gpu_embedding_bytes": sum(item.nbytes for item in items),
-                               "gpu_descriptor_bytes": 40 * len(items)}
-            return assemble(ids, patches)
         images = [item.native for item in items]
         prompt["multi_modal_data"] = {"image": images}
         prompt["multi_modal_uuids"] = {"image": ["freedive-pixels-" + key for key in keys]}

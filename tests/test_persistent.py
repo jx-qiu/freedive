@@ -14,7 +14,7 @@ from agent.persistent import ActionSession, GatewayError, InferenceModel
 from agent.trace import RunTrace
 from agent.vision import RGB, Screen
 from gateway.embedded import EmbeddedModel
-from gateway.skydive_gateway import Engine, Gateway, serve_session
+from gateway.skydive_gateway import Engine, Gateway, adapter_for, serve_session
 from tests.test_loop import pixels
 
 
@@ -580,17 +580,19 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
 
 
 class BoundaryTests(unittest.IsolatedAsyncioTestCase):
-    def test_gateway_uses_deepseek_sampling_for_streamed_actions(self):
-        state = Mock()
+    def test_gateway_uses_model_sampling_for_streamed_actions(self):
         with patch.dict("sys.modules", {
             "vllm.engine.protocol": Mock(),
             "vllm.sampling_params": Mock(SamplingParams=SimpleNamespace),
         }):
-            Engine(state).generate()
-        params = state.engine_client.generate.call_args.args[1]
-        self.assertEqual(params.temperature, 1.0)
-        self.assertEqual(params.top_p, 1.0)
-        self.assertEqual(params.max_tokens, 4096)
+            for model_type, temperature in (("deepseek_v41", 1.0), ("hy_v4_flash", 0.9)):
+                with self.subTest(model_type=model_type):
+                    state = Mock(freedive_adapter=adapter_for(model_type))
+                    Engine(state).generate()
+                    params = state.engine_client.generate.call_args.args[1]
+                    self.assertEqual(params.temperature, temperature)
+                    self.assertEqual(params.top_p, 1.0)
+                    self.assertEqual(params.max_tokens, 4096)
 
     async def test_gateway_idle_timeout_releases_the_request(self):
         engine = FakeEngine(["press a"])

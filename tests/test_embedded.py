@@ -15,8 +15,8 @@ from gateway.embedded import EmbeddedModel, with_agent
 from tests.test_persistent import FakeEngine
 
 
-def state():
-    config = SimpleNamespace(served_model_name="test")
+def state(model_type="deepseek_v41"):
+    config = SimpleNamespace(served_model_name="test", hf_config=SimpleNamespace(model_type=model_type))
     parallel = SimpleNamespace(worker_extension_cls="")
     return SimpleNamespace(engine_client=SimpleNamespace(model_config=config),
                            vllm_config=SimpleNamespace(parallel_config=parallel),
@@ -158,7 +158,8 @@ class EmbeddedTests(unittest.IsolatedAsyncioTestCase):
             order.append("model down")
 
         @asynccontextmanager
-        async def agent(factory):
+        async def agent(factory, *, default_vision):
+            self.assertEqual(default_vision, "overlap")
             self.assertEqual(factory("pixels").model, "test")
             order.append("agent ready")
             yield
@@ -168,6 +169,30 @@ class EmbeddedTests(unittest.IsolatedAsyncioTestCase):
             async with with_agent(original)(SimpleNamespace()) as values:
                 self.assertEqual(values, {"retained": True})
         self.assertEqual(order, ["model ready", "agent ready", "agent down", "model down"])
+
+    async def test_hy4_defaults_to_pixels_and_rejects_deepseek_vision_modes(self):
+        app = SimpleNamespace(state=state("hy_v4_flash"))
+
+        @asynccontextmanager
+        async def original(app):
+            yield
+
+        @asynccontextmanager
+        async def agent(factory, *, default_vision):
+            self.assertEqual(default_vision, "pixels")
+            self.assertEqual(factory(default_vision).vision.mode, "pixels")
+            for mode in ("prepare", "overlap"):
+                with self.assertRaisesRegex(ValueError, mode):
+                    factory(mode)
+            yield
+
+        with patch("gateway.embedded.serve", agent):
+            async with with_agent(original)(app):
+                self.assertEqual(app.state.freedive_adapter.MODEL_TYPE, "hy_v4_flash")
+            app.state.vllm_config.parallel_config.worker_extension_cls = "gateway.worker.VisionWorker"
+            with self.assertRaisesRegex(ValueError, "VisionWorker"):
+                async with with_agent(original)(app):
+                    self.fail("Unexpected GPU worker startup")
 
 
 class PackageTests(unittest.TestCase):

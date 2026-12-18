@@ -61,7 +61,7 @@ To save settings for Make, create a git-ignored `local.mk` beside the `Makefile`
 
 Run `make live SKYDIVE_TIMEOUT=300` to limit each instruction to five minutes of active work.
 
-By default the server encodes new frames on the GPU while the model generates commands. Use `make live FREEDIVE_VISION=prepare` for background CPU preprocessing or `make live FREEDIVE_VISION=pixels` for on-demand RGB input. See [the measurements and tradeoffs](vision.md).
+DeepSeek defaults to GPU encoding while the model generates commands. Use `make live FREEDIVE_VISION=prepare` for background CPU preprocessing or `make live FREEDIVE_VISION=pixels` for on-demand RGB input. Hy4 Flash automatically uses `pixels`, its only supported mode. See [the measurements and tradeoffs](vision.md).
 
 The WebSocket service reads the model name from vLLM. The [freedive benchmarks](benchmarks.md#prepare-your-terminal) use the same WebSocket URL and vision settings as live sessions.
 

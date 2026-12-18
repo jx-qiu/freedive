@@ -8,7 +8,7 @@ Use the [Mac prerequisites](../README.md#prerequisites) and run commands from th
 | --- | --- |
 | [`agent/`](../agent/) | Turn policy, task memory, action parsing, frame selection and the [inference interface](../agent/persistent.py) |
 | [`transport/`](../transport/) and [`server/`](../server/) | Mac frontend, WebSocket video and controls, desktop sessions |
-| [`gateway/`](../gateway/) | [vLLM lifecycle and adapter](../gateway/embedded.py), DeepSeek rendering, vision encoder and engine requests |
+| [`gateway/`](../gateway/) | [vLLM lifecycle](../gateway/embedded.py), [DeepSeek](../gateway/deepseek.py) and [Hy4 Flash](../gateway/hy4.py) adapters, vision encoder and engine requests |
 
 The gateway supplies a model factory to the WebSocket service. Each session gets a model and its own visual cache. Each context window opens a `Channel` for ordered requests and events. The [embedded adapter](../gateway/embedded.py) passes object references. [Dependency tests](../tests/test_embedded.py) keep vLLM, PyTorch and gateway imports out of the agent and WebSocket packages.
 

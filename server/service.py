@@ -192,7 +192,7 @@ def app_for(model_factory, *, vision="overlap", state_dir=None, trace=False):
 
 
 @asynccontextmanager
-async def serve(model_factory):
+async def serve(model_factory, *, default_vision="overlap"):
     """Bind only the agent socket to the selected interface, independently of vLLM."""
     host = os.getenv("FREEDIVE_HOST") or "127.0.0.1"
     port = int(os.getenv("FREEDIVE_PORT", "80"))
@@ -203,7 +203,7 @@ async def serve(model_factory):
         raise ValueError("FREEDIVE_TRACE must be 0 or 1")
     state = os.getenv("FREEDIVE_STATE_DIR")
     state_dir = Path(state) if state else None
-    app = app_for(model_factory, vision=os.getenv("FREEDIVE_VISION") or "overlap",
+    app = app_for(model_factory, vision=os.getenv("FREEDIVE_VISION") or default_vision,
                   state_dir=state_dir, trace=trace == "1")
     if state_dir:
         state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)

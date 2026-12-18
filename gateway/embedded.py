@@ -6,7 +6,7 @@ import logging
 from agent.persistent import GatewayError, InferenceModel
 from server.service import serve
 from .pool import gpu_pool
-from .skydive_gateway import Engine, serve_session
+from .skydive_gateway import Engine, adapter_for, serve_session
 from .visual import encoder_pool, pipeline
 
 
@@ -20,8 +20,21 @@ def with_agent(lifespan):
     @asynccontextmanager
     async def run(app):
         async with lifespan(app) as state:
+            config = app.state.engine_client.model_config
+            adapter = adapter_for(config.hf_config.model_type)
+            app.state.freedive_adapter = adapter
+            modes = adapter.VISION_MODES  # The adapter lists its default first.
+            worker = app.state.vllm_config.parallel_config.worker_extension_cls
+            if "overlap" not in modes and worker == "gateway.worker.VisionWorker":
+                raise ValueError(f"{adapter.MODEL_TYPE} does not support {worker}")
+
+            def model(mode):
+                if mode not in modes:
+                    raise ValueError(f"{adapter.MODEL_TYPE} does not support vision mode {mode!r}")
+                return EmbeddedModel(app.state, mode)
+
             async with (gpu_pool(app.state), encoder_pool(app.state),
-                        serve(lambda mode: EmbeddedModel(app.state, mode))):
+                        serve(model, default_vision=modes[0])):
                 yield state
 
     return run

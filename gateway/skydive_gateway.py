@@ -1,4 +1,4 @@
-"""In-process vLLM 0.35.0 extension for DeepSeek action sessions.
+"""In-process vLLM 0.35.0 extension for persistent action sessions.
 
 Use --middleware gateway.skydive_gateway.Gateway to run the embedded agent.
 Each context window owns a resumable engine request.
@@ -9,8 +9,15 @@ from time import monotonic
 from uuid import uuid4
 
 from agent.persistent import WindowFull, image_label
-from . import visual
+from . import deepseek, hy4
 from .pool import Lease
+
+
+def adapter_for(model_type):
+    for adapter in (deepseek, hy4):
+        if model_type == adapter.MODEL_TYPE:
+            return adapter
+    raise ValueError(f"Unsupported Freedive model type: {model_type}")
 
 
 class Gateway:
@@ -40,6 +47,7 @@ class Engine:
         from vllm.sampling_params import RequestOutputKind, SamplingParams
 
         self.client = state.engine_client
+        self.adapter = state.freedive_adapter
         self.lease = Lease(state.freedive_pool)
         self.transfer = {}
         self.renderer = state.openai_serving_responses
@@ -47,31 +55,30 @@ class Engine:
         self.slots = state.vllm_config.scheduler_config.max_num_seqs
         self.tokenizer = self.client.get_tokenizer()
         self.chunk = StreamingInput
-        self.params = SamplingParams(temperature=1.0, top_p=1.0, max_tokens=4096,
+        self.params = SamplingParams(temperature=self.adapter.TEMPERATURE, top_p=1.0, max_tokens=4096,
                                      output_kind=RequestOutputKind.DELTA)
         self.pending = asyncio.Queue(maxsize=1)
 
     async def render(self, message, first):
+        self.transfer = {}
+        adapter = self.adapter
         content = []
+        keys = []
         if message["prefix"]:
-            content.append({"type": "input_text", "text": message["prefix"]})
+            content.append({"type": adapter.TEXT, "text": message["prefix"]})
         for slot, image in enumerate(message["images"], 1):
-            content.append({"type": "input_text", "text": image_label(slot, image is None)})
+            content.append({"type": adapter.TEXT, "text": image_label(slot, image is None)})
             if image is not None:
-                content.append({"type": "input_image"})
-        content.append({"type": "input_text", "text": message["prompt"]})
-        prompt = await visual.render(self, message, content, first)
-        if not first:
-            # vLLM discards the previous chunk's sampled EOS. Each fresh DeepSeek
-            # user message renders as BOS, User, ..., Assistant, /think. Replace
-            # just BOS, keeping all multimodal placeholder offsets unchanged.
-            ids = prompt["prompt_token_ids"]
-            tokenizer = self.tokenizer
-            if (ids[:2] != [tokenizer.bos_token_id, tokenizer.convert_tokens_to_ids("<｜User｜>")]
-                    or tokenizer.eos_token_id is None):
-                raise ValueError("Expected the DeepSeek turn template")
-            prompt = dict(prompt, prompt_token_ids=[tokenizer.eos_token_id, *ids[1:]])
-        return prompt
+                keys.append(image)
+                content.append({"type": adapter.IMAGE})
+        content.append({"type": adapter.TEXT, "text": message["prompt"]})
+        if len(keys) != len(message["vision"]):
+            raise ValueError("Mismatched image order or count")
+        messages = []
+        if first and message["system"]:
+            messages.append({"role": "system", "content": message["system"]})
+        messages.append({"role": "user", "content": content})
+        return await adapter.render(self, messages, keys, message["vision"], first)
 
     async def inputs(self):
         while True:

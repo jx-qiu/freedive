@@ -1,12 +1,12 @@
 # Direct vision from WebSocket to vLLM
 
-The Mac sends H.264 video to the [WebSocket service](../server/service.py) inside the vLLM API process. The agent decodes video and prepares the next observation while DeepSeek generates commands. The model receives images at turn boundaries. A frame arriving during a reply can change the next turn only.
+The Mac sends H.264 video to the [WebSocket service](../server/service.py) inside the vLLM API process. The model receives images at turn boundaries. A frame arriving during a reply can change the next turn only. Hy4 Flash supports `pixels` only. DeepSeek supports all three modes below.
 
 ## Choose a mode
 
 | Command on the Mac | Work done ahead of the next turn |
 | --- | --- |
-| `make live` | The default `overlap` mode uses NVDEC and CUDA from decode through projected embeddings. A shared pool of GPU encoders can work during language generation. |
+| `make live FREEDIVE_VISION=overlap` | DeepSeek's default uses NVDEC and CUDA from decode through projected embeddings. A shared pool of GPU encoders can work during language generation. |
 | `make live FREEDIVE_VISION=prepare` | Decode and prepare image patches on the CPU during language generation. The language workers encode the selected patches. |
 | `make live FREEDIVE_VISION=pixels` | Decode and scale on the CPU. vLLM processes selected RGB views on demand. |
 
@@ -19,7 +19,7 @@ All three modes use the same action protocol, image numbering, coordinate mappin
 3. [RemoteScreen](../server/screen.py) keeps the latest arrival and any selected snapshot for each display. A separate CUDA stream per display resizes the model view, makes inspection crops and computes change-detection thumbnails. It can run while an earlier frame is in the vision transformer. The display publishes completed views to other streams. A heartbeat can reuse the prepared view. For fresh captures, exact GPU comparison allows the previous view identity to be reused when the scaled pixels match. The latest native pixels remain available for inspection. Only scalar equality and change measurements return to the CPU.
 4. The [image processor](../gateway/preprocess.py) implements the checkpoint's resize rules, bicubic filtering, padding, normalization and patch layout on CUDA. The [vision tower](../gateway/tower.py) projects the BF16 patches into language-model embeddings.
 5. During generation the [agent](../agent/visual.py) queues at most one new candidate per display and caches up to 16 prepared results per session. At selection it reuses matching entries and joins matching work in progress. At most one image per session is encoded speculatively at a time. The first observation and later misses submit all distinct required images together. A shared queue assigns each image to an idle GPU, including across concurrent sessions. The prompt keeps display order even when encodes finish out of order. Each session owns its own cache.
-6. The [gateway](../gateway/visual.py) applies the DeepSeek template and hands the workers a descriptor for each selected image. Tokenization, scheduling and actions still run on the CPU. With `FREEDIVE_TRACE=1` the diagnostic writer also downloads model views to create JPEGs. Tracing is off by default.
+6. The [DeepSeek adapter](../gateway/deepseek.py) applies the chat template and the [gateway](../gateway/visual.py) hands the workers a descriptor for each selected image. Tokenization, scheduling and actions still run on the CPU. With `FREEDIVE_TRACE=1` the diagnostic writer also downloads model views to create JPEGs. Tracing is off by default.
 
 ## Server requirements
 

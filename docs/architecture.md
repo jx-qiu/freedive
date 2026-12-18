@@ -44,7 +44,7 @@ The first turn includes the operating instructions, current goal, text history, 
 
 If an image's number, display, crop, dimensions and RGB pixels match the previous turn, the agent sends an “unchanged” label to the model. The Mac continues streaming video. The agent includes full views after a pause, at the start of a new context and for explicitly recalled images.
 
-By default the [vision pipeline](vision.md) computes GPU embeddings while the model generates the preceding reply. The optional `prepare` mode prepares image patches on the CPU. Each session caches its own results. The default mode keeps ready results and submits missing images in parallel to an encoder pool shared by all sessions, with one replica per local vLLM GPU.
+The [vision pipeline](vision.md) sends selected RGB images to vLLM on demand for Hy4 Flash. DeepSeek defaults to computing GPU embeddings while the model generates the preceding reply. Its optional `prepare` mode prepares image patches on the CPU. Each session caches its own results. DeepSeek's default mode submits missing images in parallel to an encoder pool shared by all sessions, with one replica per local vLLM GPU.
 
 ### 4. Act while the reply is arriving
 
