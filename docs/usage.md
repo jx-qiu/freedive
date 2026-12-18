@@ -61,7 +61,7 @@ To save settings for Make, create a git-ignored `local.mk` beside the `Makefile`
 
 Run `make live SKYDIVE_TIMEOUT=300` to limit each instruction to five minutes of active work.
 
-DeepSeek defaults to GPU encoding while the model generates commands. Use `make live FREEDIVE_VISION=prepare` for background CPU preprocessing or `make live FREEDIVE_VISION=pixels` for on-demand RGB input. Hy4 Flash automatically uses `pixels`, its only supported mode. See [the measurements and tradeoffs](vision.md).
+Leave `FREEDIVE_VISION` unset. The server uses [sequence-parallel GPU encoding](vision.md) for DeepSeek and `pixels` for Hy4 Flash.
 
 The WebSocket service reads the model name from vLLM. The [freedive benchmarks](benchmarks.md#prepare-your-terminal) use the same WebSocket URL and vision settings as live sessions.
 
@@ -86,7 +86,7 @@ Enter a new instruction. The agent reads saved text memory and looks at the curr
 | Option | Behavior |
 | --- | --- |
 | `--url URL` | Override `FREEDIVE_URL`. |
-| `--vision MODE` | Select `pixels`, `prepare` or `overlap`. Defaults to `FREEDIVE_VISION` if set, otherwise the server setting. |
+| `--vision MODE` | Require `overlap` for DeepSeek or `pixels` for Hy4 Flash. Defaults to `FREEDIVE_VISION` if set, otherwise the server setting. |
 | `--execute` | Allow real input. Omitting this flag selects preview. |
 | `--fixture` | Use two synthetic displays for a single instruction. Supply `--task` and omit `--execute`. |
 | `--task TEXT` | Start immediately with this instruction. In a terminal, the session stays open for follow-ups. |

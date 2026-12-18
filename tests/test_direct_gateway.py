@@ -52,7 +52,7 @@ def embedding(rows, cols):
     count = rows * (cols + 1) + 2
     # A tensor double without CPU copy or serialization methods.
     span = SimpleNamespace(shape=(count, 64), nbytes=count * 128)
-    return Embedding(span, rows, cols, device=rows)
+    return Embedding(span, rows, cols, devices=(rows, rows + 4))
 
 
 class DirectRendererTests(unittest.IsolatedAsyncioTestCase):
@@ -80,10 +80,10 @@ class DirectRendererTests(unittest.IsolatedAsyncioTestCase):
         message = dict(system="rules", prefix="goal", prompt="now", images=images, vision=values)
         return await self.engine.render(message, first)
 
-    async def test_template_gets_only_placeholders_but_renderer_gets_original_images(self):
-        a, b = [RGB(Image.new("RGB", (2, 1), color)) for color in ("red", "blue")]
-        with patch.object(Image, "frombytes", side_effect=AssertionError("reconstructed pixels")):
-            prompt = await self.render([b.digest, None, a.digest], [b, a])
+    async def test_template_gets_only_placeholders_for_the_gpu_embeddings(self):
+        self.engine.lease.publish.return_value = [0, 4096]
+        with vllm_stubs():
+            prompt = await self.render(["b", None, "a"], [embedding(1, 1), embedding(1, 1)])
         self.template.assert_called_once_with([
             {"role": "system", "content": "rules"},
             {"role": "user", "content": [
@@ -97,12 +97,9 @@ class DirectRendererTests(unittest.IsolatedAsyncioTestCase):
             ]},
         ], tokenize=True, image_order=[0, 1], thinking=False, enable_thinking=False,
            reasoning_effort="none", add_generation_prompt=True)
-        self.assertEqual(prompt["prompt_token_ids"], [0, 8, SENTINEL, SENTINEL, 5, 7])
-        first, second = prompt["multi_modal_data"]["image"]
-        self.assertIs(first, b.native)
-        self.assertIs(second, a.native)
-        self.assertEqual(prompt["multi_modal_uuids"]["image"],
-                         ["freedive-pixels-" + b.digest, "freedive-pixels-" + a.digest])
+        self.assertEqual(prompt["prompt_token_ids"], [0, 8] + [SENTINEL] * 8 + [5, 7])
+        self.assertNotIn("multi_modal_data", prompt)
+        self.assertEqual(prompt["mm_hashes"]["image"], ["freedive-ipc-b", "freedive-ipc-a"])
 
     async def test_plan_and_summary_use_native_text_only_template(self):
         prompt = await self.engine.render(dict(system="rules", prefix="", prompt="goal",
@@ -116,11 +113,10 @@ class DirectRendererTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_replace_bos_without_moving_visual_placeholders(self):
         original = {"prompt_token_ids": [0, 8, 5, 7], "mm_placeholders": {"image": [2]}}
-        self.process.side_effect = None
-        self.process.return_value = original
+        self.engine.lease.publish.return_value = [0] * 4
         # Three displays (one unchanged), a detail and a historical image.
-        image = RGB(Image.new("RGB", (2, 2)))
-        prompt = await self.render([None] + [image.digest] * 4, [image] * 4, first=False)
+        with vllm_stubs(), patch.object(visual, "assemble", return_value=original):
+            prompt = await self.render([None] + ["a"] * 4, [embedding(1, 1)] * 4, first=False)
         parts = self.template.call_args.args[0][0]["content"]
         self.assertIn("Image 1 unchanged", parts[1]["text"])
         self.assertEqual([part["type"] for part in parts].count("input_image"), 4)
@@ -151,7 +147,7 @@ class DirectRendererTests(unittest.IsolatedAsyncioTestCase):
             for value in feature.values():
                 self.assertTrue(value.field.keep_on_cpu)
                 self.assertTrue(value.skip_mm_cache)
-        self.assertEqual(self.engine.transfer, {"vision_devices": [3, 1, 3],
+        self.assertEqual(self.engine.transfer, {"vision_devices": [(3, 7), (1, 5), (3, 7)],
                                                 "gpu_embedding_bytes": 40 * 128,
                                                 "gpu_descriptor_bytes": 120})
         await self.render([None], [], first=False)
@@ -195,38 +191,6 @@ class PatchTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.enterContext(vllm_stubs())
 
-    def prepared(self, length):
-        return dict(prompt_token_ids=[self.sentinel] * length,
-                    mm_kwargs={"image": [object()]}, mm_hashes={"image": ["native-hash"]},
-                    mm_placeholders={"image": [Span(0, length)]})
-
-    async def test_prepare_and_relocate_single_span_without_polluting_sender_cache(self):
-        original = self.prepared(4)
-        process = AsyncMock(return_value=original)
-        image = Image.new("RGB", (2, 2))
-        item = await visual.Patches.create(SimpleNamespace(process_for_engine_async=process), image, "a")
-        self.assertEqual(process.await_args.args[0], {
-            "prompt_token_ids": [self.sentinel],
-            "multi_modal_data": {"image": [image]},
-            "multi_modal_uuids": {"image": ["freedive-patches-a"]},
-        })
-        self.assertTrue(process.await_args.kwargs["skip_mm_cache"])
-        result = visual.assemble([0, 8, self.sentinel, 7], [item])
-        self.assertEqual(result["prompt_token_ids"], [0, 8, *item.tokens, 7])
-        self.assertEqual(result["mm_placeholders"]["image"], [Span(2, 4)])
-        self.assertEqual(item.position, Span(0, 4))
-        self.assertIs(result["mm_kwargs"]["image"][0], original["mm_kwargs"]["image"][0])
-        self.assertEqual(result["mm_hashes"]["image"], ["native-hash"])
-        self.assertTrue(result["skip_mm_cache"])
-
-    async def test_invalid_standalone_spans_are_rejected(self):
-        for span in (Span(1, 4), Span(0, 3)):
-            prepared = self.prepared(4)
-            prepared["mm_placeholders"]["image"] = [span]
-            renderer = SimpleNamespace(process_for_engine_async=AsyncMock(return_value=prepared))
-            with self.subTest(span=span), self.assertRaises(ValueError):
-                await visual.Patches.create(renderer, Image.new("RGB", (2, 2)), "a")
-
     def test_second_span_offset_includes_first_expansion_and_intervening_text(self):
         a = visual.Patches([self.sentinel] * 4, "first", Span(0, 4), "a")
         b = visual.Patches([self.sentinel] * 6, "second", Span(0, 6), "b")
@@ -247,7 +211,7 @@ def device_state(count):
     return SimpleNamespace(
         engine_client=SimpleNamespace(model_config=SimpleNamespace(model="checkpoint")),
         vllm_config=SimpleNamespace(parallel_config=SimpleNamespace(world_size=count)),
-        freedive_pool=object())
+        freedive_pool=SimpleNamespace(width=5120))
 
 
 class BackendTests(unittest.IsolatedAsyncioTestCase):
@@ -267,115 +231,103 @@ class BackendTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await vision.select([None], stats), [])
         self.assertEqual(stats["vision_path"], "unchanged")
 
-    async def test_cpu_pipeline_uses_native_renderer_and_image(self):
-        renderer = object()
-        service = SimpleNamespace(online_renderer=SimpleNamespace(renderer=renderer))
-        pipeline = visual.pipeline(SimpleNamespace(openai_serving_responses=service), "prepare")
-        pipeline.begin([])
-        with patch.object(visual.Patches, "create", new_callable=AsyncMock) as create:
-            pipeline.offer(1, self.card)
-            await pipeline.task
-        create.assert_awaited_once_with(renderer, self.card.native, self.card.digest)
-        pipeline.finish(None)
-        stats = {}
-        item, = await pipeline.select([self.card], stats)
-        self.assertIs(item, create.return_value)
-        self.assertEqual(stats["vision_path"], "patch")
-        self.assertEqual(stats["vision_encode_ms"], 0)
-        fresh = RGB(Image.new("RGB", (2, 1), "red"))
-        first, second = await pipeline.select([self.card, None, fresh], stats)
-        self.assertIs(first, self.card)
-        self.assertIs(second, fresh)
-        self.assertEqual(stats["vision_path"], "pixels")
-        self.assertEqual(stats["vision_ready"], 0)
-
-    async def test_gpu_tower_receives_original_image_off_loop(self):
-        thread = threading.get_ident()
-        worker = []
+    async def test_encoder_lifetime_and_transfers_stay_on_one_background_thread(self):
+        events = []
         result = embedding(1, 3)
 
-        def encode(image):
-            worker.append((threading.get_ident(), image))
-            return result
+        class Encoder:
+            def __init__(self, model, count, hub, hidden):
+                events.append((threading.get_ident(), model, count, hub, hidden))
 
-        state = device_state(1)
-        tower = Mock(return_value=SimpleNamespace(encode=encode))
-        with (patch.dict(sys.modules, {"gateway.tower": SimpleNamespace(Tower=tower)}),
-              patch.dict("os.environ", FREEDIVE_VISION_DEVICE="0")):
+            def encode(self, images):
+                events.append((threading.get_ident(), *images))
+                return [(result, 3)]
+
+            def close(self):
+                events.append((threading.get_ident(), "closed"))
+
+        state = device_state(8)
+        with (patch.object(visual, "Encoder", Encoder),
+              patch.dict("os.environ", FREEDIVE_VISION_DEVICE="3")):
             async with visual.encoder_pool(state):
+                submit = state.freedive_encode
                 pipeline = visual.pipeline(state, "overlap")
                 pipeline.begin([])
                 pipeline.offer(1, self.card)
                 await asyncio.wait_for(pipeline.task, 2)
-        tower.assert_called_once_with("checkpoint", 0, 0)
-        self.assertNotEqual(worker[0][0], thread)
-        self.assertIs(worker[0][1], self.card.native)
+        worker = events[0][0]
+        self.assertNotEqual(worker, threading.get_ident())
+        self.assertEqual(events, [(worker, "checkpoint", 8, 3, 5120),
+                                  (worker, self.card.native), (worker, "closed")])
+        self.assertIsNone(state.freedive_encode)
+        with self.assertRaisesRegex(RuntimeError, "closed"):
+            await submit(self.card.native)
         pipeline.finish(None)
         stats = {}
         item, = await pipeline.select([self.card], stats)
         self.assertIs(item.span, result.span)
         self.assertEqual(stats["vision_path"], "embed")
 
-    async def test_all_replicas_shared_across_sessions_with_ordered_results(self):
+    async def test_multiple_sessions_share_ordered_waves_without_sharing_results(self):
+        batches = []
         state = device_state(8)
-        gate = threading.Barrier(8, timeout=3)
-        loaded = []
 
-        class Replica:
-            def __init__(self, model, device, hub):
-                self.device = device
-                self.thread = threading.get_ident()
-                loaded.append((device, hub))
+        def encode(images):
+            batches.append(images)
+            return [(image, 1) for image in images]
 
-            def encode(self, value):
-                if self.thread != threading.get_ident():
-                    raise AssertionError("Replica moved to a different worker thread")
-                gate.wait()
-                return self.device, value
-
-        with (patch.dict(sys.modules, {"gateway.tower": SimpleNamespace(Tower=Replica)}),
-              patch.dict("os.environ", FREEDIVE_VISION_DEVICE="3")):
+        with patch.object(visual, "Encoder", return_value=Mock(encode=encode)):
             async with visual.encoder_pool(state):
                 clients = [visual.pipeline(state, "overlap") for _ in range(4)]
-                # Equal image identities in different sessions must not share results.
                 frames = [SimpleNamespace(native=i, digest=str(i % 4)) for i in range(16)]
                 groups = await asyncio.gather(*(client.select(frames[i * 4:i * 4 + 4], {})
                                                 for i, client in enumerate(clients)))
-                items = [item for group in groups for item in group]
-                self.assertEqual([v for _, v in items], list(range(16)))
-                self.assertEqual(sorted(d for d, _ in items), sorted(list(range(8)) * 2))
-        self.assertEqual(sorted(loaded), [(i, 3) for i in range(8)])
-        self.assertIsNone(state.freedive_encode)
+        self.assertEqual([v for group in groups for v in group], list(range(16)))
+        self.assertEqual(batches, [tuple(range(8)), tuple(range(8, 16))])
 
-    async def test_cancelled_request_releases_worker_only_on_completion(self):
+    async def test_cancelled_request_holds_group_until_completion_and_skips_queued_work(self):
         state = device_state(2)
         start = threading.Event()
         release = threading.Event()
+        batches = []
 
-        def replica(model, device, hub):
-            def encode(value):
-                if value == "block":
-                    start.set()
-                    release.wait(3)
-                if value == "fail":
-                    raise ValueError("test error")
-                return device
-            return SimpleNamespace(encode=encode)
+        def encode(images):
+            batches.append(images)
+            if "block" in images:
+                start.set()
+                release.wait(3)
+            return [(image, 1) for image in images]
 
-        with patch.dict(sys.modules, {"gateway.tower": SimpleNamespace(Tower=replica)}):
+        with patch.object(visual, "Encoder", return_value=Mock(encode=encode)):
             async with visual.encoder_pool(state):
                 task = asyncio.create_task(state.freedive_encode("block"))
+                peer = asyncio.create_task(state.freedive_encode("peer"))
                 try:
                     self.assertTrue(await asyncio.to_thread(start.wait, 2))
+                    queued = asyncio.create_task(state.freedive_encode("skip"))
+                    last = asyncio.create_task(state.freedive_encode("next"))
+                    await asyncio.sleep(0)
+                    queued.cancel()
                     task.cancel()
-                    with self.assertRaises(asyncio.CancelledError):
-                        await task
-                    with self.assertRaises(ValueError):
-                        await state.freedive_encode("fail")
-                    next_device, _ = await asyncio.wait_for(state.freedive_encode("next"), 1)
-                    self.assertEqual(next_device, 1)
+                    await asyncio.gather(queued, task, return_exceptions=True)
+                    self.assertEqual(batches, [("block", "peer")])
+                    self.assertFalse(peer.done())
                 finally:
                     release.set()
+                self.assertEqual(await peer, ("peer", 1))
+                self.assertEqual(await last, ("next", 1))
+        self.assertEqual(batches, [("block", "peer"), ("next",)])
+
+    async def test_batch_failure_reaches_every_waiter(self):
+        state = device_state(4)
+        encoder = Mock()
+        encoder.encode.side_effect = ValueError("bad batch")
+        with patch.object(visual, "Encoder", return_value=encoder):
+            async with visual.encoder_pool(state):
+                results = await asyncio.gather(*(state.freedive_encode(i) for i in range(3)),
+                                               return_exceptions=True)
+                self.assertEqual([type(r) for r in results], [ValueError] * 3)
+        encoder.close.assert_called_once_with()
 
 
 class OverlapTests(unittest.IsolatedAsyncioTestCase):

@@ -20,7 +20,7 @@ export FREEDIVE_URL=ws://192.0.2.10
 make doctor
 ```
 
-Direct Python commands use your shell environment. Only Make reads `local.mk`. Both runners accept `--url` and `--vision`. Set `FREEDIVE_VISION` or use `--vision pixels`, `--vision prepare` or `--vision overlap` to override the server’s [vision mode](vision.md#choose-a-mode). The server selects the model.
+Direct Python commands use your shell environment. Only Make reads `local.mk`. Both runners accept `--url` and `--vision`. Leave `FREEDIVE_VISION` unset to follow the server. To require a specific [vision mode](vision.md#choose-a-mode), use `--vision pixels` for Hy4 Flash or `--vision overlap` for DeepSeek.
 
 ## Offscreen WebKit
 

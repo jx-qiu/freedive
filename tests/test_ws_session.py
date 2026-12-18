@@ -199,10 +199,10 @@ class WebSocketSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(proc.stdout.at_eof())
 
     @requires_client
-    async def test_client_can_override_server_vision(self):
-        self.args.vision = "prepare"
+    async def test_client_can_specify_vision_mode(self):
+        self.args.vision = "pixels"
         await self.run_fixture(["done Checked"])
-        self.assertEqual(self.modes, ["overlap", "prepare"])
+        self.assertEqual(self.modes, ["overlap", "pixels"])
 
     @requires_client
     async def test_two_displays_preserve_receipt_even_when_video_lags(self):

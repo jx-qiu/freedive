@@ -1,7 +1,7 @@
 """Exercise the complete in-memory session boundary without vLLM or a GPU."""
 import ast
 import asyncio
-from contextlib import aclosing, asynccontextmanager
+from contextlib import aclosing, asynccontextmanager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
@@ -153,6 +153,7 @@ class EmbeddedTests(unittest.IsolatedAsyncioTestCase):
         @asynccontextmanager
         async def original(app):
             app.state = state()
+            app.state.vllm_config.parallel_config.worker_extension_cls = "gateway.worker.VisionWorker"
             order.append("model ready")
             yield {"retained": True}
             order.append("model down")
@@ -160,15 +161,29 @@ class EmbeddedTests(unittest.IsolatedAsyncioTestCase):
         @asynccontextmanager
         async def agent(factory, *, default_vision):
             self.assertEqual(default_vision, "overlap")
-            self.assertEqual(factory("pixels").model, "test")
+            self.assertEqual(factory(default_vision).model, "test")
+            for mode in ("pixels", "prepare"):
+                with self.assertRaisesRegex(ValueError, mode):
+                    factory(mode)
             order.append("agent ready")
             yield
             order.append("agent down")
 
-        with patch("gateway.embedded.serve", agent):
+        with (patch("gateway.embedded.serve", agent),
+              patch("gateway.embedded.gpu_pool", return_value=nullcontext()),
+              patch("gateway.embedded.encoder_pool", return_value=nullcontext())):
             async with with_agent(original)(SimpleNamespace()) as values:
                 self.assertEqual(values, {"retained": True})
         self.assertEqual(order, ["model ready", "agent ready", "agent down", "model down"])
+
+    async def test_deepseek_requires_worker_extension_before_starting_server(self):
+        @asynccontextmanager
+        async def original(app):
+            yield
+
+        with self.assertRaisesRegex(ValueError, "worker-extension"):
+            async with with_agent(original)(SimpleNamespace(state=state())):
+                self.fail("Unexpected server startup")
 
     async def test_hy4_defaults_to_pixels_and_rejects_deepseek_vision_modes(self):
         app = SimpleNamespace(state=state("hy_v4_flash_vl"))

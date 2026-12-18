@@ -25,6 +25,8 @@ def with_agent(lifespan):
             app.state.freedive_adapter = adapter
             modes = adapter.VISION_MODES  # The adapter lists its default first.
             worker = app.state.vllm_config.parallel_config.worker_extension_cls
+            if "overlap" in modes and worker != "gateway.worker.VisionWorker":
+                raise ValueError(f"{adapter.MODEL_TYPE} requires --worker-extension-cls gateway.worker.VisionWorker")
             if "overlap" not in modes and worker == "gateway.worker.VisionWorker":
                 raise ValueError(f"{adapter.MODEL_TYPE} does not support {worker}")
 

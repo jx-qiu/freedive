@@ -71,11 +71,9 @@ async def probe():
         await link.run(controls(link), video(link))
     if not metrics or any(m["backend"] != "embedded" for m in metrics):
         raise RuntimeError("Expected the embedded inference backend")
-    # Exercise the server default when the client supplied no override.
-    mode = args.vision or "overlap"
-    if mode != "pixels":
-        path = "embed" if mode == "overlap" else "patch"
-        if not any(m.get("vision_path") == path and m["vision_overlap_ms"] > 0
+    mode = args.vision or ("pixels" if metrics[0]["vision_path"] == "pixels" else "overlap")
+    if mode == "overlap":
+        if not any(m.get("vision_path") == "embed" and m["vision_overlap_ms"] > 0
                    and m["capture"]["through"]["11"] >= through for m in metrics):
             raise RuntimeError("No matching post-click frame was prepared during token generation")
     print(f"Verified red → {target} through embedded {mode}.")

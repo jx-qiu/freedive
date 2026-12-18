@@ -52,8 +52,14 @@ def verify(rows, click, change_seq):
         if count != sum(current[d] != previous.get(d) for d in SIZES):
             raise RuntimeError(f"Turn {row['turn']} sent the wrong number of changed images")
         previous = current
-        if len(row.get("vision_devices", [])) != count:
-            raise RuntimeError("Missing the encoder GPU for a submitted image")
+        groups = row.get("vision_devices", [])
+        if not isinstance(groups, list) or len(groups) != count:
+            raise RuntimeError("Expected one GPU group per submitted image")
+        for group in groups:
+            if (not isinstance(group, list) or not group
+                    or any(type(device) is not int or device < 0 for device in group)
+                    or len(set(group)) != len(group)):
+                raise RuntimeError(f"Invalid encoder GPU group {group!r}")
         if not count:
             if (row["vision_path"] != "unchanged" or row.get("gpu_descriptor_bytes")
                     or row.get("gpu_embedding_bytes")):

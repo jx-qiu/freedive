@@ -37,9 +37,42 @@ class _Buffer:
         key = stream.cuda_stream
         if key not in self._events:
             self._events[key] = self._cuda.Event()
-        # cudaMemcpyDeviceToDevice on the importing rank's own stream.
+        # cudaMemcpyDeviceToDevice on the local rank's own stream.
         self._rt.CUDART_CHECK(self._memcpy(dst, src, size, 3, key))
         self._events[key].record(stream)
+
+    def write(self, offset: int, tensor):
+        """Queue a copy. Synchronize the current stream before publishing it."""
+        import torch
+
+        if (not tensor.is_cuda or tensor.device.index != self._device
+                or tensor.dtype not in (torch.bfloat16, torch.uint8) or not tensor.is_contiguous()):
+            raise ValueError("Expected contiguous RGB bytes or BF16 on the local CUDA device")
+        dst = self._address(offset, tensor.nbytes)
+        with self._cuda.device(self._device):
+            self._copy(dst, tensor.data_ptr(), tensor.nbytes)
+            tensor.record_stream(self._cuda.current_stream())
+
+    def read_rgb(self, offset, height, width):
+        import torch
+        return self._read(offset, (height, width, 3), torch.uint8, height * width * 3)
+
+    def read(self, offset: int, rows: int, width: int):
+        """Queue a copy into worker-local BF16 storage on the current stream."""
+        import torch
+
+        if rows <= 0 or width <= 0 or offset % (width * 2):
+            raise ValueError("Invalid embedding dimensions or offset")
+        return self._read(offset, (rows, width), torch.bfloat16, rows * width * 2)
+
+    def _read(self, offset, shape, dtype, size):
+        import torch
+
+        src = self._address(offset, size)
+        with self._cuda.device(self._device):
+            result = torch.empty(shape, dtype=dtype, device=self._device)
+            self._copy(result.data_ptr(), src, size)
+            return result
 
     def fence(self):
         """Wait for the last copy on each stream before reusing the storage."""
@@ -69,18 +102,6 @@ class ExportedBuffer(_Buffer):
                 self.close()
                 raise
 
-    def write(self, offset: int, tensor):
-        """Queue a copy. Synchronize the current stream before publishing it."""
-        import torch
-
-        if (not tensor.is_cuda or tensor.device.index != self._device
-                or tensor.dtype != torch.bfloat16 or not tensor.is_contiguous()):
-            raise ValueError("Expected contiguous BF16 on the exporting CUDA device")
-        dst = self._address(offset, tensor.nbytes)
-        with self._cuda.device(self._device):
-            self._copy(dst, tensor.data_ptr(), tensor.nbytes)
-            tensor.record_stream(self._cuda.current_stream())
-
 
 class ImportedBuffer(_Buffer):
     """Map the producer allocation directly into the current worker GPU."""
@@ -94,16 +115,3 @@ class ImportedBuffer(_Buffer):
             raise ValueError("Invalid CUDA IPC handle length")
         self._release = self._rt.cudaIpcCloseMemHandle
         self._ptr = self._rt.cudaIpcOpenMemHandle(cudaIpcMemHandle_t.from_buffer_copy(handle))
-
-    def read(self, offset: int, rows: int, width: int):
-        """Queue a copy into worker-local BF16 storage on the current stream."""
-        import torch
-
-        if rows <= 0 or width <= 0 or offset % (width * 2):
-            raise ValueError("Invalid embedding dimensions or offset")
-        size = rows * width * 2
-        src = self._address(offset, size)
-        with self._cuda.device(self._device):
-            result = torch.empty((rows, width), dtype=torch.bfloat16, device=self._device)
-            self._copy(result.data_ptr(), src, size)
-            return result

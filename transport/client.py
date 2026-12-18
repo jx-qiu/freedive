@@ -18,9 +18,9 @@ from .link import PROTOCOL_VERSION, WS_PROTOCOL, Link, receive, run
 
 def connection_options(p):
     p.add_argument("--url", default=os.getenv("FREEDIVE_URL") or "ws://127.0.0.1")
-    p.add_argument("--vision", choices=("pixels", "prepare", "overlap"),
+    p.add_argument("--vision", choices=("pixels", "overlap"),
                    default=os.getenv("FREEDIVE_VISION") or None,
-                   help="select direct RGB, background CPU preprocessing, or concurrent GPU encoding")
+                   help="require Hy4 pixel input or DeepSeek GPU encoding (default: server selection)")
 
 
 def validate_connection(p, args):

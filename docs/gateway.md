@@ -32,7 +32,7 @@ The [freedive gateway](../gateway/skydive_gateway.py) hosts the [WebSocket servi
    ```
 
 3. Add `--middleware gateway.skydive_gateway.Gateway` to your existing `vllm serve` command. Use one API frontend process and bind the vLLM API to `127.0.0.1`. The separate agent socket listens on TCP port 80 at `FREEDIVE_HOST`.
-   - **DeepSeek** uses `--worker-extension-cls gateway.worker.VisionWorker` for `overlap`. The [GPU encoder](vision.md) requires local workers with CUDA peer access, a local checkpoint, room for one vision replica per rank and space for the shared GPU buffer on the decode device.
+   - **DeepSeek** requires `--worker-extension-cls gateway.worker.VisionWorker`. The [sequence-parallel encoder](vision.md) starts one additional process per local GPU. Provide a local checkpoint, CUDA peer access, NCCL, and memory for vision weights, activations, communication buffers and the shared GPU buffer on the decode device.
    - **Hy4 Flash** uses vLLM's own image processor. Omit the worker extension and leave `FREEDIVE_VISION` unset or set it to `pixels` on both hosts.
 4. Check capacity using the table below. Restart vLLM with the new launcher when it is idle, then [connect the Mac](websocket.md#connect-the-mac) and run `make doctor` to check the connection and model.
 
@@ -53,7 +53,7 @@ Both adapters use `top_p=1.0`, disable reasoning and cap each reply at 4,096 tok
 | --- | --- |
 | `make doctor` | The Mac reports its permissions and displays. The model sees synthetic red and blue displays and sends a simulated click to the center of display 2. |
 | `make gpu-probe` | DeepSeek only. Two displays reach the model through NVDEC and GPU embedding descriptors. |
-| `make motion` | After a simulated click, the agent sees a new color. Use `make motion FREEDIVE_VISION=pixels` on Hy4 Flash to skip the DeepSeek overlap check. |
+| `make motion` | After a simulated click, the agent sees a new color. On DeepSeek this also verifies GPU overlap. |
 | `make check` | Local tests cover context continuation and compaction with scripted replies. They run without a model server. |
 
 ## Troubleshooting

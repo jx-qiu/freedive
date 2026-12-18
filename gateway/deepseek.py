@@ -2,7 +2,7 @@
 from . import visual
 
 MODEL_TYPE = "deepseek_v41"
-VISION_MODES = ("overlap", "prepare", "pixels")
+VISION_MODES = ("overlap",)
 TEMPERATURE = 1.0
 TEXT = "input_text"
 IMAGE = "input_image"

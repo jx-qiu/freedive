@@ -118,18 +118,13 @@ class VisualPipeline:
                 await asyncio.gather(*work.values(), return_exceptions=True)
                 raise GatewayError(f"Visual encoding failed ({type(error).__name__})") from None
             path = "embed"
-        elif keys and self.mode == "prepare" and all(key in self.prepared for key in keys):
-            records = {key: self.prepared[key] for key in keys}
-            ready = len(keys)
-            path = "patch"
         overlap = 0
         if self.last_decode:
             lo, hi = self.last_decode
             for entry in records.values():
                 # Count only work guaranteed to fit inside the previous text stream.
                 outside_ms = (max(0, lo - entry.start) + max(0, entry.end - hi)) * 1000
-                duration = entry.prepare_ms if path == "patch" else entry.encode_ms
-                overlap += max(0, min(duration, entry.prepare_ms) - outside_ms)
+                overlap += max(0, min(entry.encode_ms, entry.prepare_ms) - outside_ms)
         stats.update(vision_path=path, speculative_bytes=self.background_bytes,
                      vision_wait_ms=round((monotonic() - start) * 1000, 2),
                      vision_encode_ms=round(sum(r.encode_ms for r in records.values()), 2),

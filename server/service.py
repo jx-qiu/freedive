@@ -17,11 +17,11 @@ from transport.link import PROTOCOL_VERSION, WS_PROTOCOL, Link, receive, run
 from transport.media import Frames, unpack
 from .screen import RemoteScreen
 
-VISION_MODES = ("pixels", "prepare", "overlap")
+VISION_MODES = ("pixels", "overlap")
 
 
 class SoftwareDecoder:
-    """CPU baseline for pixels, prepare and scripted fixtures."""
+    """Decode frames for pixel input and scripted fixtures."""
 
     def __init__(self):
         self.codec = av.CodecContext.create("h264", "r")
@@ -154,7 +154,7 @@ class Session:
 
 def app_for(model_factory, *, vision="overlap", state_dir=None, trace=False):
     if vision not in VISION_MODES:
-        raise ValueError("FREEDIVE_VISION must be pixels, prepare or overlap")
+        raise ValueError("FREEDIVE_VISION must be pixels or overlap")
     if trace and not state_dir:
         raise ValueError("FREEDIVE_TRACE requires FREEDIVE_STATE_DIR")
     app = web.Application()

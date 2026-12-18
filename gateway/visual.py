@@ -1,69 +1,95 @@
-"""Adapt in-process RGB views, patches and projected embeddings to vLLM."""
+"""Adapt GPU embeddings and Hy4 RGB views to the in-process vLLM engine."""
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, asynccontextmanager
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 import logging
 import os
-from time import monotonic, time
+from time import time
 
 from agent.persistent import WindowFull
 from agent.visual import VisualPipeline
 from .pool import Embedding
-
-
-def _encode(tower, image):
-    start = monotonic()
-    embedding = tower.encode(image)
-    return embedding, (monotonic() - start) * 1000
+from .sequence import Encoder
 
 
 @asynccontextmanager
 async def encoder_pool(state):
-    """One persistent executor and tower per local rank, shared by all sessions."""
+    """Dispatch one FIFO wave per set of ready images, shared across sessions."""
     if state.freedive_pool is None:
         yield
         return
-
-    from .tower import Tower
 
     model = state.engine_client.model_config.model
     count = state.vllm_config.parallel_config.world_size
     hub = int(os.getenv("FREEDIVE_VISION_DEVICE", "0"))
     loop = asyncio.get_running_loop()
-    idle = asyncio.Queue()
+    queue = asyncio.Queue()
 
     async def encode(image):
-        worker = await idle.get()
-        executor, tower = worker
-        job = loop.run_in_executor(executor, _encode, tower, image)
-        # Cancelling a turn cannot stop a running CUDA call. Return its worker
-        # to the shared queue only when that call actually finishes.
-        job.add_done_callback(lambda _: idle.put_nowait(worker))
-        return await asyncio.shield(job)
+        if state.freedive_encode is not encode:
+            raise RuntimeError("Vision encoder is closed")
+        result = loop.create_future()
+        queue.put_nowait((image, result))
+        return await result
 
-    with ExitStack() as stack:
-        executors = [stack.enter_context(ThreadPoolExecutor(
-            1, thread_name_prefix=f"freedive-vision-{device}")) for device in range(count)]
-        towers = await asyncio.gather(*(
-            loop.run_in_executor(executor, Tower, model, device, hub)
-            for device, executor in enumerate(executors)))
-        for pair in zip(executors, towers):
-            idle.put_nowait(pair)
+    async def dispatch_wave():
+        request = await queue.get()
+        wave = []
+        while request is not None:
+            if not request[1].cancelled():
+                wave.append(request)
+            if len(wave) == count or queue.empty():
+                break
+            request = queue.get_nowait()
+        if wave:
+            # Caller cancellation only cancels its own future. The entire
+            # collective finishes before any rank or slot is reassigned.
+            images, futures = zip(*wave)
+            try:
+                values = await loop.run_in_executor(executor, encoder.encode, images)
+            except Exception as error:
+                for future in futures:
+                    if not future.done():
+                        future.set_exception(error)
+            else:
+                for future, value in zip(futures, values, strict=True):
+                    if not future.done():
+                        future.set_result(value)
+        return request is None
+
+    async def dispatch():
+        # Drop all references to the wave before blocking on the next image.
+        while True:
+            if await dispatch_wave():
+                return
+
+    with ThreadPoolExecutor(1, thread_name_prefix="freedive-vision") as executor:
+        startup = loop.run_in_executor(executor, Encoder, model, count, hub, state.freedive_pool.width)
+        try:
+            encoder = await asyncio.shield(startup)
+        except asyncio.CancelledError:
+            # Construction spawns processes and keeps their GPU allocation alive.
+            encoder = await startup
+            await loop.run_in_executor(executor, encoder.close)
+            raise
         logging.getLogger("vllm.freedive").info(
-            "Ready with %d vision replicas and CUDA IPC on GPU %d", count, hub)
+            "Sequence-parallel vision ready on %d GPUs with CUDA IPC on GPU %d", count, hub)
+        task = asyncio.create_task(dispatch())
         state.freedive_encode = encode
         try:
             yield
         finally:
             state.freedive_encode = None
+            queue.put_nowait(None)
+            try:
+                await asyncio.shield(task)
+            finally:
+                await loop.run_in_executor(executor, encoder.close)
 
 
 def pipeline(state, mode):
     async def prepare(image):
-        if mode == "prepare":
-            renderer = state.openai_serving_responses.online_renderer.renderer
-            return await Patches.create(renderer, image.native, image.digest), 0
         return await state.freedive_encode(image.native)
 
     return VisualPipeline(mode, prepare)
@@ -71,30 +97,11 @@ def pipeline(state, mode):
 
 @dataclass(frozen=True)
 class Patches:
-    """An independently prepared image with its native token span."""
+    """The GPU descriptor and token span of a projected image."""
     tokens: list
     features: object
     position: object
     key: str
-
-    @classmethod
-    async def create(cls, renderer, image, key):
-        from vllm.models.deepseek_v41.common.mm_preprocess import IMAGE_SENTINEL_BASE_ID
-
-        # This speculative render may never reach the engine. Using its normal
-        # sender cache would tell vLLM to omit tensors it has never received.
-        prepared = await renderer.process_for_engine_async({
-            "prompt_token_ids": [IMAGE_SENTINEL_BASE_ID],
-            "multi_modal_data": {"image": [image]},
-            "multi_modal_uuids": {"image": ["freedive-patches-" + key]},
-        }, time(), skip_mm_cache=True)
-        item, = prepared["mm_kwargs"]["image"]
-        position, = prepared["mm_placeholders"]["image"]
-        digest, = prepared["mm_hashes"]["image"]
-        tokens = prepared["prompt_token_ids"]
-        if item is None or position.offset or position.length != len(tokens):
-            raise ValueError("Unexpected image span")
-        return cls(tokens, item, position, digest)
 
     @classmethod
     def from_gpu(cls, item, key, pool_id, offset):
@@ -143,17 +150,15 @@ def assemble(ids, images):
     return result
 
 
-async def render(engine, ids, keys, items):
-    """Expand prepared DeepSeek spans or render a cold RGB observation."""
-    if items and isinstance(items[0], Patches):
-        return assemble(ids, items)
-    if items and isinstance(items[0], Embedding):
+async def render(engine, ids, keys, items: list[Embedding]):
+    """Publish the DeepSeek embeddings in prompt order."""
+    if items:
         offsets = await engine.lease.publish(keys, items)
         if offsets is None:
             raise WindowFull()
         patches = [Patches.from_gpu(item, key, engine.lease.pool_id, offset)
                    for item, key, offset in zip(items, keys, offsets, strict=True)]
-        engine.transfer = {"vision_devices": [item.device for item in items],
+        engine.transfer = {"vision_devices": [item.devices for item in items],
                            "gpu_embedding_bytes": sum(item.nbytes for item in items),
                            "gpu_descriptor_bytes": 40 * len(items)}
         return assemble(ids, patches)

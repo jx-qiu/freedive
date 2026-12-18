@@ -15,7 +15,7 @@ class Embedding:
     span: object
     rows: int
     cols: int
-    device: int
+    devices: tuple[int, ...]
 
     @property
     def nbytes(self):

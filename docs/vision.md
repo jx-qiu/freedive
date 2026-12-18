@@ -1,16 +1,10 @@
 # Direct vision from WebSocket to vLLM
 
-The Mac sends H.264 video to the [WebSocket service](../server/service.py) inside the vLLM API process. The model receives images at turn boundaries. A frame arriving during a reply can change the next turn only. Hy4 Flash supports `pixels` only. DeepSeek supports all three modes below.
+The Mac sends H.264 video to the [WebSocket service](../server/service.py) inside the vLLM API process. The model receives images at turn boundaries. A frame arriving during a reply can change the next turn only.
 
 ## Choose a mode
 
-| Command on the Mac | Work done ahead of the next turn |
-| --- | --- |
-| `make live FREEDIVE_VISION=overlap` | DeepSeek's default uses NVDEC and CUDA from decode through projected embeddings. A shared pool of GPU encoders can work during language generation. |
-| `make live FREEDIVE_VISION=prepare` | Decode and prepare image patches on the CPU during language generation. The language workers encode the selected patches. |
-| `make live FREEDIVE_VISION=pixels` | Decode and scale on the CPU. vLLM processes selected RGB views on demand. |
-
-All three modes use the same action protocol, image numbering, coordinate mapping and persistent language session. The client can override the server's `FREEDIVE_VISION` setting for a session. These commands control the desktop. Use the [synthetic probes](#verify-the-path) to measure the pipeline without sharing a screen.
+Run `make live` with `FREEDIVE_VISION` unset. The server selects the path from the checkpoint. DeepSeek uses `overlap` with NVDEC and sequence-parallel vision inference. Hy4 Flash uses `pixels` with CPU decoding and vLLM's native image processor. An explicit setting must match the server's model. Both use the same action protocol, image numbering and coordinates. The [synthetic probes](#verify-the-path) use simulated inputs.
 
 ## Follow one frame in overlap mode
 
@@ -18,40 +12,60 @@ All three modes use the same action protocol, image numbering, coordinate mappin
 2. DLPack exposes the surface to PyTorch. A Triton kernel converts the Mac's video-range input to RGB in separate GPU storage before the decoder recycles its surface. The conversion uses BT.601 for the untagged VideoToolbox and test streams. Alternative color matrices, HDR and streams with B-frames are outside this input format.
 3. [RemoteScreen](../server/screen.py) keeps the latest arrival and any selected snapshot for each display. A separate CUDA stream per display resizes the model view, makes inspection crops and computes change-detection thumbnails. It can run while an earlier frame is in the vision transformer. The display publishes completed views to other streams. A heartbeat can reuse the prepared view. For fresh captures, exact GPU comparison allows the previous view identity to be reused when the scaled pixels match. The latest native pixels remain available for inspection. Only scalar equality and change measurements return to the CPU.
 4. The [image processor](../gateway/preprocess.py) implements the checkpoint's resize rules, bicubic filtering, padding, normalization and patch layout on CUDA. The [vision tower](../gateway/tower.py) projects the BF16 patches into language-model embeddings.
-5. During generation the [agent](../agent/visual.py) queues at most one new candidate per display and caches up to 16 prepared results per session. At selection it reuses matching entries and joins matching work in progress. At most one image per session is encoded speculatively at a time. The first observation and later misses submit all distinct required images together. A shared queue assigns each image to an idle GPU, including across concurrent sessions. The prompt keeps display order even when encodes finish out of order. Each session owns its own cache.
+5. During generation the [agent](../agent/visual.py) queues at most one new candidate per display and caches up to 16 prepared results per session. At selection it reuses matching entries and joins matching work in progress. At most one image per session is encoded speculatively at a time. The first observation and later misses submit all distinct required images together. A shared queue schedules images from all sessions together. The prompt keeps display order even when encodes finish out of order. Each session owns its own cache.
 6. The [DeepSeek adapter](../gateway/deepseek.py) applies the chat template and the [gateway](../gateway/visual.py) hands the workers a descriptor for each selected image. Tokenization, scheduling and actions still run on the CPU. With `FREEDIVE_TRACE=1` the diagnostic writer also downloads model views to create JPEGs. Tracing is off by default.
 
 ## Server requirements
 
 Follow the [gateway setup](gateway.md#add-the-gateway-to-vllm) for vLLM 0.35.0 with a single Python API frontend and the [agent listener](websocket.md#run-the-agent-server) configured.
 
-The [encoder pool](../gateway/visual.py) loads a complete [DeepSeek-V4.1-Flash-1214 vision tower](../gateway/tower.py) from the local safetensors checkpoint on each local vLLM rank's GPU before the WebSocket listener starts. Eight local ranks give eight concurrent image encodes across all sessions. One image uses one GPU. The language workers keep their existing tensor-parallel group. Allow memory for vision weights and activations on each device. The first observation can still incur NVDEC initialization and kernel compilation.
+The [encoder pool](../gateway/visual.py) uses one [vision process](../gateway/sequence.py) per local vLLM GPU. Each process loads a complete vision tower from the DeepSeek-V4.1-Flash-1214 checkpoint. All ranks create the same private NCCL groups at startup and warm them with a synthetic image. The language workers retain their own tensor-parallel groups. Allow GPU memory for both sets of workers and NCCL. New input sizes can still trigger kernel selection or compilation.
 
-Each replica uses BF16 and selects PyTorch's cuDNN attention operator directly to avoid modifying global backend settings during concurrent forwards. The replica probe below tests this operator against serial PyTorch attention on the installed runtime. Install `PyNvVideoCodec==3.0.0` in the model environment and expose NVDEC and `libnvcuvid.so.1` to the process. The runtime must support H.264 decoding at each native capture size. The two CPU benchmark modes use PyAV.
+Use the same visible GPU ordering throughout the local deployment. The GPU path requires PyTorch with cuDNN attention and NCCL, `PyNvVideoCodec==3.0.0`, NVDEC, `libnvcuvid.so.1` and H.264 support at every native capture size.
+
+### How each image uses the GPUs
+
+The coordinator takes up to one image per GPU from the shared FIFO at a time. It selects the largest power-of-two group size that fits those images simultaneously. Groups use contiguous GPU IDs and remain fixed until the whole batch finishes. The queue has no batching timer. Late arrivals wait for the current batch, even when one group finishes early. Cancelling a caller drops its pending work or discards its in-flight result. It never interrupts a shared collective.
+
+Each rank projects the entire patch grid before slicing its rows. This preserves the matrix shape that determines BF16 rounding. Each rank keeps the global rotary positions for its own queries, gathers all ranks' keys and values at every layer, and removes any trailing padding before attention. After the final feature gather, the leader merges the grid, projects the features and adds delimiters. Width one uses this same forward pass with the collectives elided.
 
 ### GPU transfer between processes
 
-Use `--worker-extension-cls gateway.worker.VisionWorker` for the default `overlap` mode. The API process and all vLLM GPU workers must run on the same host in separate processes with CUDA IPC and peer access to the encoder device. The extension targets the vLLM 0.35.0 GPU encoder runner. A deployment using only `prepare` or `pixels` can omit the extension.
+Use `--worker-extension-cls gateway.worker.VisionWorker` for DeepSeek. The API process and all vLLM GPU workers must run on the same host in separate processes with CUDA IPC and peer access to the encoder device. The extension targets the vLLM 0.35.0 GPU encoder runner.
 
 - The [pool](../gateway/pool.py) allocates a dedicated CUDA buffer on `FREEDIVE_VISION_DEVICE` (default `0`). Budget `FREEDIVE_GPU_BUFFER_MIB` (default `1024`) on that GPU in addition to encoder weights, activations and cached predictions. Each [worker](../gateway/worker.py) opens the allocation once at startup.
-- Decode, preview caches and the IPC pool live on the same device. Other replicas use independent CUDA streams for peer copies of RGB inputs and completed projected embeddings back to that device. Only selected spans are copied into the pool. Each image adds 40 bytes of int64 fields to the ordinary prompt metadata. On an encoder cache miss each worker copies the span directly to its local GPU on its current CUDA stream. The API process sends no embedding tensors over the CPU queues.
+- Decode, preview caches and the IPC pool live on the same device. The coordinator allocates an additional staging slot per rank on that device. At width 5,120 each slot holds 2,050 BF16 vectors, about 20 MiB. Ranks read the same RGB slot via CUDA IPC. After the final gather, the leader writes the result into that slot. The coordinator copies each result to independent GPU storage before reusing slots. Control pipes carry dimensions and timings. Only selected spans are copied into the pool. Each image adds 40 bytes of int64 fields to the ordinary prompt metadata. On an encoder cache miss each worker copies the span directly to its local GPU on its current CUDA stream. The API process sends no embedding tensors over the CPU queues.
 - Each context window retains its offsets for possible replay. Repeated images in that window reuse offsets. After an abort or close, the gateway waits for all workers to complete their reads before recycling space. This synchronization happens once per window that used the pool.
 - At width 5,120, a BF16 token takes 10,240 bytes. The default buffer holds about 104,857 visual tokens across active windows. If an observation cannot fit, the agent closes that window, compacts context and resamples. If even a fresh window cannot fit the observation, the session reports the GPU buffer limit. Increase the buffer or reduce simultaneous sessions.
 
 ## Verify the path
 
-Run the following synthetic checks from the repository root in the server environment. The preprocessing check needs the checkpoint configuration. The replica check loads the full vision weights on every visible GPU. Run it with the same device visibility as the server and enough free GPU memory.
+Run the following synthetic checks from the repository root in the server environment. The preprocessing check needs the checkpoint configuration. The sequence check loads the full vision weights on every visible GPU. Run it with the same device visibility as the server and enough free GPU memory.
 
 ```sh
 python -m tests.gpu_video_probe
 python -m tests.gpu_preprocess_probe /path/to/DeepSeek-V4.1-Flash-1214
-python -m tests.gpu_replica_probe /path/to/DeepSeek-V4.1-Flash-1214
+python -m tests.gpu_sequence_probe /path/to/DeepSeek-V4.1-Flash-1214
 python -m tests.gpu_ipc_probe 0 1
 ```
 
-The video check compares CPU and GPU decode plus view preparation on a keyframe and 11 predictive frames at two sizes. It checks colors, historical views and close-ups, then compares parallel display views, thumbnails and crops to serial results. The replica check compares ordered embeddings from concurrent sessions with serial cuDNN results, including a batch twice the size of the pool. The preprocessing check compares patches and image spans against the vLLM reference. The IPC check verifies exact BF16 transfers to worker processes on GPUs 0 and 1. Omit the device list to check every visible GPU.
+The video check compares CPU and GPU decode plus view preparation on a keyframe and 11 predictive frames at two sizes. It checks colors, historical views and close-ups, then compares parallel display views, thumbnails and crops to serial results. The sequence check compares ordered embeddings from concurrent sessions with serial cuDNN results, including uneven patch grids and a batch twice the size of the pool. It measures the cost of switching group widths by timing each batch twice, first after a different width, then at the same width. The preprocessing check compares patches and image spans against the vLLM reference. The IPC check verifies exact BF16 transfers to worker processes on GPUs 0 and 1. Omit the device list to check every visible GPU.
 
 From a [connected Mac](websocket.md), run `make doctor` to check the Mac and the server using the native Swift fixture. For a deeper check, `make gpu-probe` verifies GPU inference on two synthetic displays from the initial keyframes through a pair of changed P-frames. Use `make motion` for one screen that changes during a long reply. These commands simulate input. Their end-to-end checks also depend on the model following the task instructions.
+
+## GPU group switching on Taiji
+
+On 18 December 2026, the sequence probe measured 21 pairs per batch size on eight H20s with DeepSeek-V4.1-Flash-1214. The first batch of each pair used a different group width from the preceding batch. The second repeated the same inputs and width. Times include scheduling, GPU transfers and the full encode, from the start of selection until all embeddings are available. RGB views were already on the decode GPU. The resident language model was idle.
+
+| Images ready | GPUs per image | Repeated width | Changed width | Median paired difference |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 8 | 24.80 ms | 25.44 ms | +0.63 ms |
+| 2 | 4 | 40.84 ms | 41.21 ms | +0.41 ms |
+| 3 | 2 | 68.35 ms | 67.86 ms | −0.49 ms |
+| 4 | 2 | 68.45 ms | 68.81 ms | +0.35 ms |
+| 8 | 1 | 120.19 ms | 119.67 ms | −0.50 ms |
+
+Each column is a separate median. Small negative differences reflect run-to-run variation. Creating the worker pool, loading weights and warming each width took 19.2 seconds once. New shapes can add tens of milliseconds on first use. Every tested output matched the serial cuDNN BF16 reference exactly, including a 73 × 61 patch grid. To repeat the measurement, append `--repeats 21` to the sequence probe above. These times exclude video decoding, competing sessions, language inference and Mac input.
 
 ## Taiji measurements with WebSocket video
 
@@ -88,7 +102,7 @@ In a separate server test, preparing one decoded 2560 × 1600 H.264 frame as a 1
 - `gpu_embedding_bytes` counts the selected BF16 payload and `gpu_descriptor_bytes` counts the descriptor and grid fields. Both exclude other prompt data. Cache hits can reduce actual device traffic. `gpu_buffer_full` marks a window that reached its GPU capacity.
 - For WebSocket sessions, `backend` is `embedded`. `speculative_bytes` counts RGB bytes processed by completed background work.
 - `capture.gpu_displays` counts displays decoded and prepared on GPU. `capture.prepared_displays` counts display views ready when selected. `capture.prepare_ms` measures the remaining wait for those views.
-- `vision_devices` lists the GPU that encoded each submitted embedding, in prompt order. Cached images retain their original encoder ID. Unchanged slots have no embedding.
-- `vision_path` identifies `pixels`, `patch`, `embed` or `unchanged`. `vision_ready` counts slots already cached when selection began. `vision_wait_ms` includes time waiting for any outstanding or on-demand work.
-- `vision_prepare_ms` and `vision_encode_ms` describe the original preparation of the selected images. Both sum per-image times and can exceed wall time when replicas run concurrently. Reuse can report work from an earlier turn. `vision_overlap_ms` estimates how much of that work took place during the previous text stream using elapsed time, without CUDA profiling.
+- `vision_devices` lists the GPU IDs for each submitted embedding as a list of lists in prompt order. Cached images retain their original group. Unchanged slots have no embedding.
+- `vision_path` identifies `pixels`, `embed` or `unchanged`. `vision_ready` counts slots already cached when selection began. `vision_wait_ms` includes time waiting for any outstanding or on-demand work.
+- `vision_prepare_ms` and `vision_encode_ms` describe the original preparation of the selected images. The first includes queueing and transfer time. The second measures the leader from its GPU read through its completed write. Both sum per-image times and can exceed wall time when groups run concurrently. Reuse can report work from an earlier turn. `vision_overlap_ms` estimates how much of that work took place during the previous text stream using elapsed time, without CUDA profiling.
 - `vision_superseded` and `vision_errors` count replaced candidates and failures between selections. Required GPU work that fails stops the turn and reports an error.
