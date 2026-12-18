@@ -122,6 +122,35 @@ class WebSocketSessionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await ws.receive_json())["metrics"]["turn"], 3)
             self.assertEqual((await ws.receive_json())["status"], "finished")
 
+    async def test_period_waits_for_changed_video_while_action_receipt_is_outstanding(self):
+        observing, completed = asyncio.Event(), asyncio.Event()
+        self.model = Model(["click 1 42 17\n."], [".", observing.set], ["done Checked", completed.set])
+        self.model.model = "scripted"
+        async with asyncio.timeout(5), ClientSession() as client, client.ws_connect(self.args.url) as ws:
+            await ws.receive_json()
+            await ws.send_json(dict(op="start", epoch=1, task="check", goal="Watch",
+                                    displays=[dict(id=11, shotWidth=192, shotHeight=128)],
+                                    execute=True, fixture=True, plan=False, budget=12000, turns=3))
+            first, changed = encode([32, 180])
+            await ws.send_bytes(pack(sample(), bytes(first)))
+            command = await ws.receive_json()
+            self.assertEqual(command["line"], "click 42 17")
+            await observing.wait()
+            meta = sample(seq=2, key=changed.is_keyframe)
+            meta["through"] = command["id"]
+            await ws.send_bytes(pack(meta, bytes(changed)))
+            # Completion drains the receipt only after the next inference.
+            await completed.wait()
+            await ws.send_json(dict(op="result", epoch=1, id=command["id"],
+                                    received=2510060.04, started=2510060.05, finished=2510060.06))
+            rows = [(await ws.receive_json())["metrics"] for _ in range(3)]
+            self.assertEqual([r["capture"]["passive"] for r in rows], [False, False, True])
+            self.assertEqual([r["frame"] for r in rows], [1, 1, 2])
+            self.assertEqual(rows[-1]["capture"]["pending"], 1)
+            self.assertIn("Last input sent", self.model.requests[1][1])
+            self.assertIn("All displays sampled after last input.", self.model.requests[2][1])
+            self.assertEqual((await ws.receive_json())["status"], "finished")
+
     async def run_fixture(self, *turns, panel=None, reader=None, exit_code=0):
         self.model = Model(*turns)
         self.model.model = "scripted"

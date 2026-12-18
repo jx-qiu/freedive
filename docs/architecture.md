@@ -52,7 +52,9 @@ The model can send up to six [action lines](actions.md) per reply. The [parser](
 
 For a click, the [server](../agent/vision.py) converts the model’s image coordinates into capture pixels and sends the command with its source display, frame sequence and action ID over the same WebSocket. [Swift](../native/Client/Display.swift) uses the display's scale and origin to convert those pixels into global macOS coordinates. The [input executor](../native/Client/InputExecutor.swift) posts tagged Quartz events in order. For typing, it uses the current keyboard layout with a Unicode fallback.
 
-After the first frame from each display arrives, every turn selects the latest decoded frames immediately. A turn can reuse an earlier frame, see an input in progress or see only some displays update. A receipt reports what the Mac executor did. The application may still be rendering its response. The model checks the images before repeating an action.
+After an action the next turn selects the latest decoded frames immediately. The server reports elapsed time since the last observation and the latest input dispatch using its monotonic clock. Each display carries the input sequence that the Mac had processed when it confirmed that sample. This lets the model tell which displays cover the last input even when video arrives ahead of its receipt. The application may still be rendering its response.
+
+A reply consisting entirely of period lines requests a passive observation. The server checks for a change to any full display view or an input failure since the last observation, then waits up to 250 ms if neither has arrived. Unchanged frames and successful receipts do not end or extend this interval. Pausing clears timing and ordering state.
 
 Receipts and frame alignment feed [timing diagnostics](development.md#find-the-source-of-a-delay). Neither controls frame selection. The server limits the input FIFO to 12 outstanding commands. At capacity, sending the next command waits for a slot. For relative gestures, the executor follows the last queued pointer destination until the sampled cursor reflects that command.
 

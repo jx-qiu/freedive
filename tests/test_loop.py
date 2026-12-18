@@ -201,11 +201,12 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await agent.run(), "Done")
         for system, prompt, _ in model.requests:
             self.assertNotIn("pending", system + prompt)
-            self.assertNotIn("Last input sent", prompt)
             self.assertIn("single period (.)", system)
             self.assertNotIn("wait", system + prompt)
             self.assertNotIn("seen", system + prompt)
             self.assertNotIn("cursor ", prompt)
+        self.assertEqual([c.kwargs["passive"] for c in self.screen.observe.await_args_list],
+                         [False, False, True, False])
         self.assertEqual([len(m["actions"]) for m in agent.metrics], [2, 0, 0, 0])
         self.assertEqual(self.screen.dispatch.await_count, 2)
         self.assertEqual(self.memory.history(10).splitlines(), [
@@ -392,14 +393,16 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(agent.metrics[0]["status"], "failed")
         self.screen.dispatch.assert_not_awaited()
 
-    async def test_zero_action_turns_observe_latest_without_waiting_for_a_redraw(self):
+    async def test_only_period_replies_wait_and_an_update_during_generation_is_ready(self):
         def update():
             self.screen.push(2, pixels("red"))
             self.screen.push(3, pixels("black"))
 
         model = Model(["."], [" .\r", "\n.\n."], [], [".", update], ["done Checked"])
         agent = self.agent(model, turns=5)
-        self.assertEqual(await asyncio.wait_for(agent.run(), 1), "Checked")
+        with patch.object(self.screen, "wait_for_change", wraps=self.screen.wait_for_change) as wait:
+            self.assertEqual(await asyncio.wait_for(agent.run(), 2), "Checked")
+            self.assertEqual(wait.await_count, 3)
         self.assertEqual([m["frame"] for m in agent.metrics], [1, 1, 1, 1, 3])
         self.assertEqual(model.requests[-1][2], (RGB(pixels("black")),))
         self.assertTrue(all(m["status"] == "ok" and not m["actions"] for m in agent.metrics))

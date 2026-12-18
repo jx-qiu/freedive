@@ -27,6 +27,19 @@ def observation(views, desktop):
     """Describe the current views and project the measured pointer onto the action grid."""
     desktop = desktop or {}
     context = ""
+    if "elapsed_ms" in desktop:
+        context += f"{desktop['elapsed_ms']} ms since previous observation.\n"
+    if "input_age_ms" in desktop:
+        context += f"Last input sent {desktop['input_age_ms']} ms ago.\n"
+        after = desktop["after_input"]
+        if not any(after):
+            context += "No display sample yet covers the last input.\n"
+        elif all(after):
+            context += "All displays sampled after last input. App response unknown.\n"
+        else:
+            for i, fresh in enumerate(after, 1):
+                when = "after" if fresh else "before"
+                context += f"Display {i} sampled {when} last input.\n"
     if held := desktop.get("held"):
         context += f"held {' '.join(held)}\n"
     for action, error in desktop.get("input_failed", ()):
@@ -54,10 +67,10 @@ def observation(views, desktop):
 
 
 async def lines(stream):
-    """Skip blank and period-only lines. Only successful EOS flushes the final fragment."""
+    """Skip blank lines. Only successful EOS flushes the final fragment."""
     def command(raw):
         line = raw.removesuffix("\r").lstrip()
-        return "" if line.rstrip() == "." else line
+        return "." if line.rstrip() == "." else line
 
     buf = ""
     async with aclosing(stream):
@@ -103,6 +116,7 @@ class Agent:
         self.recalled = None
         self.queued_cursor = None
         self.layout = None
+        self.passive = False
 
     async def send(self, text):
         """Stop dispatch first. The loop consumes new instructions between turns."""
@@ -140,6 +154,7 @@ class Agent:
                     return Assistance(reason)
                 self.log(reason if self.idle else f"Paused · {reason}")
                 self.crop = self.recalled = self.queued_cursor = None
+                self.passive = False
                 self.flush_metrics()
                 await self.screen.resume()
                 if not self.idle:
@@ -265,7 +280,8 @@ class Agent:
                 self.proposal = f"Proposed steps (adapt to observations):\n{plan[:2048]}\n"
 
         requested = monotonic()
-        frames, desktop = await self.screen.observe()
+        passive, self.passive = self.passive, False
+        frames, desktop = await self.screen.observe(passive=passive)
         wait_ms = round((monotonic() - requested) * 1000)
         views = await asyncio.to_thread(action_views, frames)
         saved = await self.keyframes.observe(turn, views)
@@ -343,6 +359,7 @@ class Agent:
     async def _dispatch(self, commands, views, measured, start, metric):
         frames = {v.frame.display_id: v.frame for v in views}
         terminal = None
+        saw_period = False
         count = 0
 
         def reject(reason, feedback):
@@ -351,6 +368,9 @@ class Agent:
             self._feedback(feedback)
 
         async for line in commands:
+            if line == ".":
+                saw_period = True
+                continue
             if self.screen.paused.is_set():
                 metric["status"] = "interrupted"
                 return None, count
@@ -427,8 +447,12 @@ class Agent:
 
         # Drain the response for usage and transport errors without dispatching more actions.
         trailing = False
-        async for _ in commands:
-            trailing = True
+        async for line in commands:
+            if line != ".":
+                trailing = True
+        # Only a period-only reply requests a passive observation. A trailing
+        # period after a command and immediate EOS both keep the loop moving.
+        self.passive = saw_period and count == 0
         if terminal:
             if count == 1 and not trailing:
                 message = terminal.args[0]

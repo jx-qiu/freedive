@@ -87,13 +87,16 @@ class RemoteScreen(Screen):
         self.samples: dict[int, Sample] = {}
         self.on_frame = on_frame
         self._workers: dict[int, asyncio.Task] = {}
+        self._prepared_digest: dict[int, str] = {}
         self._selected: dict[int, Sample] = {}
         self._observing = asyncio.Lock()
         self._watchdog = None
         self._serial = 0
         self._pending: dict[int, PendingInput] = {}
         self._last_pointer = 0
-        # Only for telemetry. A receipt cannot tell us when the app redraws.
+        self._observed_at = None
+        self._last_input = None
+        # Per-target alignment is diagnostic. A receipt cannot tell us when the app redraws.
         self._completed: dict[int, tuple[int, float]] = {}
         self.failures = []
 
@@ -153,9 +156,12 @@ class RemoteScreen(Screen):
                 frame = await asyncio.to_thread(sample.prepare, previous)
                 if display not in self.displays or self.epoch != epoch:
                     return
+                image = View(frame).image
+                self._prepared_digest[display] = image.digest
                 sample.ready.set_result(frame)
+                self.updated.set()
                 if self.on_frame:
-                    self.on_frame(display, View(frame).image)
+                    self.on_frame(display, image)
         except Exception as error:
             self.stop(f"Display preparation failed ({type(error).__name__})")
         finally:
@@ -169,6 +175,7 @@ class RemoteScreen(Screen):
         for task in self._workers.values():
             task.cancel()
         self._workers.clear()
+        self._prepared_digest.clear()
         for sample in self._selected.values():
             sample.ready.cancel()
         self._selected.clear()
@@ -176,6 +183,7 @@ class RemoteScreen(Screen):
         self.samples.clear()
         self.frames.clear()
         self._completed.clear()
+        self._observed_at = self._last_input = None
         self._last_pointer = 0
         self.failures.clear()
         for item in self._pending.values():
@@ -205,14 +213,23 @@ class RemoteScreen(Screen):
                 await self.updated.wait()
         await super().resume()
 
-    async def observe(self):
-        async with self._observing:
-            return await self._observe()
+    def changed(self):
+        # A newer sample may already be converting when a changed view is
+        # ready. Keep its identity without retaining an extra video frame.
+        return bool(self.failures) or any(
+            self._prepared_digest[display] != View(previous).image.digest
+            for display, previous in self.frames.items())
 
-    async def _observe(self):
+    async def observe(self, *, passive=False):
+        async with self._observing:
+            return await self._observe(passive)
+
+    async def _observe(self, passive):
         start = monotonic()
+        if passive and self.frames:
+            await self.wait_for_change()
         # Only startup and resume need the first sample from each display.
-        # Later turns use whatever video has arrived, even during an input.
+        # Action turns use whatever video has arrived, even during an input.
         try:
             async with asyncio.timeout(self.video_timeout):
                 while not self.displays or len(self.samples) < len(self.displays):
@@ -228,15 +245,27 @@ class RemoteScreen(Screen):
             raise asyncio.CancelledError
 
         epoch = self.epoch
+        selected_at = monotonic()
         samples = [self.samples[d] for d in self.displays]
         latest = max(samples, key=lambda s: s.confirmed).meta
         state = dict(held=latest["held"], cursor=latest.get("cursor"))
+        if self._observed_at is not None:
+            state["elapsed_ms"] = round((selected_at - self._observed_at) * 1000)
+        self._observed_at = selected_at
+        if self._last_input is not None:
+            sent_at, outcome = self._last_input
+            state["input_age_ms"] = round((selected_at - sent_at) * 1000)
+            # The Mac stamps through at sample confirmation time. Video can
+            # cover the input before its separate receipt reaches the server.
+            state["after_input"] = tuple(
+                sample.meta["through"] >= outcome["id"] and sample.confirmed >= outcome.get("finished", 0)
+                for sample in samples)
         if latest["through"] < self._last_pointer:
             state["cursor_behind"] = True
         if self.failures:
             state["input_failed"], self.failures = self.failures, []
         self.observation_metrics = dict(
-            epoch=self.epoch, pending=len(self._pending),
+            epoch=self.epoch, passive=passive, pending=len(self._pending),
             aligned=not self._pending and all(
                 self.samples[d].meta["through"] >= serial and self.samples[d].confirmed >= finished
                 for d, (serial, finished) in self._completed.items()),
@@ -297,6 +326,7 @@ class RemoteScreen(Screen):
         except ConnectionError as error:
             self.stop(str(error))
             raise
+        self._last_input = start, outcome
         if cmd.point:
             self._last_pointer = self._serial
         self.dispatch_metrics["send_ms"] = round((monotonic() - start) * 1000, 2)
@@ -322,6 +352,7 @@ class RemoteScreen(Screen):
         if error := event.get("error"):
             code = error if error in INPUT_ERRORS else "execution"
             self.failures.append([item.verb, code])
+            self.updated.set()
             item.finish("failed", code)
         else:
             item.finish("simulated" if self.simulated else "completed")

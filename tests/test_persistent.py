@@ -87,7 +87,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         screen.push(1, pixels())
         screen.push(1, pixels("red"), display_id=73)
 
-        async def observe():
+        async def observe(*, passive):
             if actions.updates:
                 screen.push(2, pixels("black"), display_id=73)
             return tuple(screen.frames.values()), dict(pending=0, cursor=[73, 15, 27])
@@ -198,7 +198,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         screen.push(8, pixels("red"), display_id=73)
         actions = []
 
-        async def observe():
+        async def observe(*, passive):
             return tuple(screen.frames.values()), dict(held=[], pending=0, unexpected="Private detail")
 
         async def act(cmd, frame):

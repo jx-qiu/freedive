@@ -10,7 +10,7 @@ from av import VideoFrame
 from PIL import Image
 
 from agent.actions import parse
-from agent.loop import Agent
+from agent.loop import Agent, observation
 from agent.memory import Memory
 from agent.vision import RGB, View
 from server.screen import RemoteScreen, Sample
@@ -37,7 +37,8 @@ class RemoteTests(unittest.IsolatedAsyncioTestCase):
         return frames[0]
 
     async def test_device_view_reuses_heartbeat_and_crops_without_host_pixels(self):
-        full, detail = object(), object()
+        full = RGB(Image.new("RGB", (320, 200)))
+        detail = RGB(Image.new("RGB", (10, 12)))
         calls = []
 
         def view(box, size):
@@ -220,6 +221,101 @@ class RemoteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(outcome["queue_ms"], 25)
         self.assertEqual(outcome["execution_ms"], 125)
 
+    async def test_elapsed_time_and_sample_order_use_separate_clocks(self):
+        self.screen.layout(1, self.layout + [dict(id=11, shotWidth=320, shotHeight=200)])
+        self.push(1, 1)
+        self.push(1, 1, display=11)
+        with patch("server.screen.monotonic", return_value=8000) as clock:
+            frames, state = await self.screen.observe()
+            self.assertNotIn("elapsed_ms", state)
+            self.assertNotIn("input_age_ms", state)
+            clock.return_value += .025
+            await self.issue(frames[0], "click 1 10 10")
+            clock.return_value += .050
+            frames, state = await self.screen.observe()
+            views = tuple(map(View, frames))
+            self.assertEqual(observation(views, state)[1], (
+                "75 ms since previous observation.\nLast input sent 50 ms ago.\n"
+                "No display sample yet covers the last input.\n"))
+
+            # The secondary display confirms the input before its receipt.
+            self.push(2, 1, confirmed=1.5, display=11, through=1)
+            clock.return_value += .075
+            frames, state = await self.screen.observe()
+            self.assertEqual(observation(views, state)[1], (
+                "75 ms since previous observation.\nLast input sent 125 ms ago.\n"
+                "Display 1 sampled before last input.\nDisplay 2 sampled after last input.\n"))
+
+            self.result(1)
+            self.push(2, 1, confirmed=1.2, through=1)
+            _, state = await self.screen.observe()
+            self.assertEqual(state["after_input"], (False, True))
+            self.push(3, 1, confirmed=1.4, through=1)
+            frames, state = await self.screen.observe()
+            self.assertIn("All displays sampled after last input. App response unknown.",
+                          observation(views, state)[1])
+            await self.issue(frames[0], "press a")
+            clock.return_value += .010
+            _, state = await self.screen.observe()
+            self.assertEqual(state["input_age_ms"], 10)
+            self.assertEqual(state["after_input"], (False, False))
+
+    async def test_passive_observation_wakes_on_changed_secondary_image_only(self):
+        self.screen.layout(1, self.layout + [dict(id=11, shotWidth=320, shotHeight=200)])
+        self.push(1, 1)
+        self.push(1, 1, display=11)
+        frames, _ = await self.screen.observe()
+        await self.issue(frames[0])
+        self.screen.passive_timeout = 5
+        waiting = asyncio.create_task(self.screen.observe(passive=True))
+        await asyncio.sleep(0)
+        self.result(1)
+        self.push(2, 1, confirmed=1.5, through=1)
+        self.push(2, 1.6, display=11, through=1)  # New capture, identical pixels.
+        await self.screen.samples[11].ready
+        await asyncio.sleep(0)
+        self.assertFalse(waiting.done())
+        blue = VideoFrame.from_image(Image.new("RGB", (320, 200), "blue"))
+        self.push(3, 1.7, display=11, video=blue, through=1)
+        frames, _ = await asyncio.wait_for(waiting, 1)
+        self.assertEqual([frame.seq for frame in frames], [2, 3])
+        self.assertTrue(self.screen.observation_metrics["passive"])
+
+        # A change prepared during generation should incur no further wait.
+        self.push(4, 1.8, display=11)
+        await self.screen.samples[11].ready
+        self.push(5, 1.9, display=11)  # Newest conversion is still pending.
+        with patch.object(self.screen.updated, "wait", side_effect=AssertionError("missed update")):
+            frames, _ = await self.screen.observe(passive=True)
+        self.assertEqual(frames[1].seq, 5)
+
+    async def test_passive_observation_wakes_on_failure_and_pause(self):
+        frame = await self.start()
+        await self.issue(frame)
+        self.screen.passive_timeout = 5
+        waiting = asyncio.create_task(self.screen.observe(passive=True))
+        await asyncio.sleep(0)
+        self.result(1, error="keyHeld")
+        _, state = await asyncio.wait_for(waiting, 1)
+        self.assertEqual(state["input_failed"], [["press", "keyHeld"]])
+        waiting = asyncio.create_task(self.screen.observe(passive=True))
+        await asyncio.sleep(0)
+        self.screen.suspend()
+        with self.assertRaises(asyncio.CancelledError):
+            await asyncio.wait_for(waiting, 1)
+
+    async def test_passive_timeout_returns_latest_heartbeat_with_outstanding_input(self):
+        frame = await self.start()
+        await self.issue(frame)
+        self.assertEqual(self.screen.passive_timeout, .25)
+        waiting = asyncio.create_task(self.screen.observe(passive=True))
+        await asyncio.sleep(0)
+        self.push(2, 1, confirmed=1.4)
+        (latest,), state = await asyncio.wait_for(waiting, 1)
+        self.assertEqual(latest.seq, 2)
+        self.assertGreaterEqual(state["elapsed_ms"], 240)
+        self.assertEqual(self.screen.observation_metrics["pending"], 1)
+
     async def test_display_alignment_is_diagnostic_only(self):
         self.screen.layout(1, self.layout + [dict(id=11, shotWidth=320, shotHeight=200)])
         self.push(1, 1, display=11)
@@ -303,8 +399,11 @@ class RemoteTests(unittest.IsolatedAsyncioTestCase):
         self.push(2, 2, epoch=2)
         self.push(3, 3)
         await asyncio.wait_for(resuming, .5)
-        (new,), _ = await self.screen.observe()
+        (new,), state = await self.screen.observe()
         self.assertEqual(new.seq, 2)
+        self.assertNotIn("elapsed_ms", state)
+        self.assertNotIn("input_age_ms", state)
+        self.assertNotIn("after_input", state)
         self.assertEqual(self.screen.observation_metrics["pending"], 0)
         self.assertTrue(await self.screen.act(parse("press a", (View(frame),)), frame))
         action = await self.issue(new)
@@ -390,6 +489,8 @@ class RemoteTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(agent.metrics[2]["capture"]["pending"], 1)
             self.assertEqual(agent.metrics[1]["actions"][0]["native"]["status"], "completed")
             self.assertIn("cursor 1 5 7", model.requests[1][1])
+            self.assertIn("No display sample yet covers the last input.", model.requests[1][1])
+            self.assertIn("All displays sampled after last input.", model.requests[2][1])
             self.assertIn("cursor 1 98 11", model.requests[2][1])
             for _, prompt, _ in model.requests:
                 self.assertNotIn("pending", prompt)

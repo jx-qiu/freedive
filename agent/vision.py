@@ -153,6 +153,8 @@ class Frame:
 
 
 class Screen:
+    passive_timeout = .25
+
     def __init__(self):
         self.frames: dict[int, Frame] = {}
         self.updated = asyncio.Event()
@@ -253,8 +255,24 @@ class Screen:
             raise TimeoutError(f"Timed out after {timeout:g}s waiting for the first display frame") from None
         raise RuntimeError(self.reason)
 
-    async def observe(self) -> tuple[tuple[Frame, ...], dict | None]:
+    async def wait_for_change(self):
+        """Use a single deadline, even if unchanged samples keep arriving."""
+        try:
+            async with asyncio.timeout(self.passive_timeout):
+                while not self.stopped.is_set() and not self.paused.is_set() and not self.changed():
+                    self.updated.clear()
+                    await self.updated.wait()
+        except TimeoutError:
+            pass
+
+    def changed(self):
+        return self.updated.is_set()
+
+    async def observe(self, *, passive=False) -> tuple[tuple[Frame, ...], dict | None]:
+        if passive:
+            await self.wait_for_change()
         await self.latest()
+        self.updated.clear()
         return tuple(self.frames.values()), None
 
 
