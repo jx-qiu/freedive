@@ -297,7 +297,7 @@ class Agent:
 
         with self._measure_turn(turn=turn, frame=frames[0].seq, width=views[0].size[0], height=views[0].size[1],
                            jpeg_bytes=sum(len(img) for img in images if isinstance(img, bytes)),
-                           rgb_bytes=sum(len(img.data) for img in images if isinstance(img, RGB)),
+                           rgb_bytes=sum(img.nbytes for img in images if isinstance(img, RGB)),
                            capture=self.screen.observation_metrics, actions=[],
                            displays=displays, recalled_turn=recalled.turn if recalled else None,
                            images=len(images), frame_age_ms=displays[0]["age_ms"], frame_wait_ms=wait_ms,

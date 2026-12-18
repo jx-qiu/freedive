@@ -1,7 +1,7 @@
 """In-process vLLM 0.35.0 extension for DeepSeek action sessions.
 
 Serve on the loopback vLLM port with --middleware gateway.skydive_gateway.Gateway.
-One WebSocket owns one resumable engine request, through one context window.
+Each context window owns a resumable engine request.
 """
 import asyncio
 from contextlib import aclosing
@@ -12,24 +12,33 @@ from time import monotonic
 from uuid import uuid4
 
 
-def image_label(slot, unchanged):
-    return f"\nImage {slot} unchanged since last turn.\n" if unchanged else f"\nImage {slot}:\n"
+from agent.persistent import image_label
 
 
 class Gateway:
-    """Register a route inside vLLM's existing authentication middleware."""
+    """Attach the embedded agent and the direct comparison endpoint to vLLM."""
 
     def __init__(self, app):
         self.app = app
 
     async def __call__(self, scope, receive, send):
-        if scope["type"] == "lifespan":
-            from starlette.routing import WebSocketRoute
-            from . import visual
+        if scope["type"] != "lifespan":
+            return await self.app(scope, receive, send)
 
-            scope["app"].router.routes.append(WebSocketRoute("/v1/skydive", endpoint))
-            scope["app"].router.routes.append(WebSocketRoute("/v1/skydive/vision", visual.endpoint))
-        await self.app(scope, receive, send)
+        from starlette.routing import WebSocketRoute
+
+        router = scope["app"].router
+        lifespan = router.lifespan_context
+        if os.getenv("FREEDIVE_TOKEN_FILE"):
+            from .embedded import with_agent
+            router.lifespan_context = with_agent(lifespan)
+        comparison = WebSocketRoute("/v1/skydive", endpoint)
+        router.routes.append(comparison)
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            router.lifespan_context = lifespan
+            router.routes.remove(comparison)
 
 
 class Engine:
@@ -57,7 +66,7 @@ class Engine:
         content = []
         if message["prefix"]:
             content.append({"type": "input_text", "text": message["prefix"]})
-        # WebRTC sends opaque keys. The local benchmark client sends inline JPEGs.
+        # Only the in-process adapter supplies native visual inputs.
         for slot, image in enumerate(message["images"], 1):
             content.append({"type": "input_text", "text": image_label(slot, image is None)})
             if image is not None:
@@ -152,7 +161,10 @@ async def endpoint(socket):
 
     async def receive():
         while True:
-            incoming.put_nowait(await socket.receive_json())
+            message = await socket.receive_json()
+            if "vision" in message:
+                raise ValueError("The comparison endpoint accepts inline JPEGs only")
+            incoming.put_nowait(message)
 
     # A user interrupt must abort even whilst generate() awaits the first token.
     tasks = []

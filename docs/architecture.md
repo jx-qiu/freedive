@@ -1,12 +1,15 @@
 # How freedive works
 
-The Mac captures displays and executes inputs. A [server-side agent](../server/__main__.py) decodes video, prepares observations, manages task history and checks the model’s commands. One agent controls all displays.
+The Mac captures displays and executes inputs. The [WebRTC service](../server/service.py) and [agent](../agent/loop.py) run inside the vLLM API process. They decode video, prepare observations, manage task history and check the model’s commands. One agent controls all displays.
 
 ```text
-Mac (Swift + Python)      WebRTC                    Agent server                 vLLM
-ScreenCaptureKit   ────── H.264 per display ──────▶ latest decoded frames
-panel, receipts    ────── data channel ───────────▶ agent loop ─── observations ─▶ gateway
-Quartz executor    ◀───── data channel ──────────── parser     ◀── command text ──┘
+Mac (Swift + Python)      WebRTC                    vLLM API process
+ScreenCaptureKit   ────── H.264 per display ──────▶ decoded frames ──▶ session cache
+                                                          │                 │
+                                                          ▼                 ▼
+panel, receipts    ────── data channel ───────────▶ agent loop ──────▶ model adapter
+                                                                            │
+Quartz executor    ◀───── data channel ──────────── parser ◀─ command text ─┘
 ```
 
 A **turn** pairs a desktop observation with one model reply. A **session** can span many turns and multiple user instructions.
@@ -35,13 +38,13 @@ Each display has its own size allowance. The server counts tiles to decide how m
 
 ### 3. Send the observation
 
-On the server, the [inference client](../agent/persistent.py) opens a WebSocket to the [gateway](../gateway/skydive_gateway.py). The gateway keeps a single vLLM request open across turns. It appends new observations between replies through vLLM's `StreamingInput`.
+The [embedded adapter](../gateway/embedded.py) keeps a single vLLM request open across turns. Two in-memory queues carry observations and replies between the agent and the adapter. The adapter passes image references to the renderer and appends observations between replies through vLLM's `StreamingInput`. The engine and GPU workers still handle model execution.
 
 The first turn includes the operating instructions, current goal, text history, numbered images and display sizes. Later turns add new events and images. They repeat display sizes when the display count or dimensions change. The model sees the measured cursor when available, plus any held inputs, pending commands and input failures.
 
 If an image's number, display, crop, dimensions and RGB pixels match the previous turn, the agent sends an “unchanged” label to the model. The Mac continues streaming video. The agent includes full views after a pause, at the start of a new context and for explicitly recalled images.
 
-The [vision pipeline](vision.md) sends binary pixels over loopback, then references them by digest in the prompt. By default a GPU encoder computes visual embeddings while the model generates the preceding reply. The optional `prepare` mode prepares image patches on the CPU. A turn consumes prepared results only when every required image matches the selected observation.
+By default the [vision pipeline](vision.md) computes GPU embeddings while the model generates the preceding reply. The optional `prepare` mode prepares image patches on the CPU. Each session caches its own results. A turn consumes prepared results only when every required image matches the selected observation.
 
 ### 4. Act while the reply is arriving
 
@@ -59,7 +62,7 @@ The model can request another observation, send more actions, ask for help with 
 
 The [event tap](../native/Client/Takeover.swift) recognizes the agent's tagged events and pauses live control on physical input. A [desktop lock](../native/Client/DesktopAccess.swift) also suspends capture and execution. The [native client](../native/Client/Client.swift) clears the queue and releases held keys and buttons. It cannot take back events already posted to macOS.
 
-On resume, the Mac sends a fresh layout with a new sequence of frames. A counter (`epoch`) increments each time capture starts and lets both sides discard old frames, actions and receipts. The agent discards unsent commands and checks its vLLM connection. It sends an interruption notice, recent dispatch records and fresh images, rebuilding context from task memory if the inference window expired.
+On resume, the Mac sends a fresh layout with a new sequence of frames. A counter (`epoch`) increments each time capture starts and lets both sides discard old frames, actions and receipts. The agent discards unsent commands and checks its inference window. It sends an interruption notice, recent dispatch records and fresh images, rebuilding context from task memory if the window expired.
 
 Loss of the WebRTC connection ends control. The Mac releases held inputs locally. The server also stops if a display delivers no usable video for eight seconds during active control. Check the desktop before [starting another session](usage.md).
 
@@ -69,9 +72,9 @@ The agent keeps three kinds of history with different lifetimes.
 
 | History | What it keeps | When it changes |
 | --- | --- | --- |
-| Model context | The conversation and images in the active vLLM request | A new context starts after compaction or recovery from a lost connection. |
+| Model context | The conversation and images in the active vLLM request | A new context starts after compaction or recovery from an expired request. |
 | [Visual history](../agent/vision.py) | Up to four earlier views in process memory | On a substantial scene change, the agent saves the previous view of the display that changed most. |
-| [Task memory](../agent/memory.py) | The goal, prior requests, actions, notes, virtual files and summaries in SQLite | Each new instruction becomes the current goal. With `--state-dir` on the server, a later session can reopen it using `--task-id`. Otherwise it lives in memory for one connection. |
+| [Task memory](../agent/memory.py) | The goal, prior requests, actions, notes, virtual files and summaries in SQLite | Each new instruction becomes the current goal. With `FREEDIVE_STATE_DIR` on the server, a later session can reopen it using `--task-id`. Otherwise it lives in memory for one connection. |
 
 Within one context, Python sends retrieved text and feedback without repeating the model's own commands. When rebuilding context it groups repeated commands and errors. The default `--budget` allows 12,000 estimated tokens for text memory at three UTF-8 bytes each. This excludes images, system instructions, turn metadata and model output.
 

@@ -12,7 +12,7 @@ from .controller import controller, instruction, read_line
 from .desktop import Desktop, ROOT
 from .loop import DEFAULT_TURNS, Agent, Assistance
 from .memory import Memory
-from .persistent import SessionModel
+from .remote import SessionModel
 from .trace import RunTrace
 
 

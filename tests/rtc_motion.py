@@ -88,8 +88,9 @@ async def probe():
             await link.signal(ws, offer=True)
             await link.opened.wait()
             await link.run(ws, video(), controls(link))
-    if not metrics or any(m["jpeg_bytes_sent"] or m["jpeg_bytes"] for m in metrics):
-        raise RuntimeError("Expected direct observations throughout")
+    if not metrics or any(m["backend"] != "embedded" or m["rgb_bytes_sent"] or
+                          m["jpeg_bytes_sent"] or m["jpeg_bytes"] for m in metrics):
+        raise RuntimeError("Expected in-process observations without image transfers")
     # Exercise the server default when the client supplied no override.
     mode = args.vision or "overlap"
     if mode != "pixels":
@@ -97,7 +98,7 @@ async def probe():
         if not any(m.get("vision_path") == path and m["vision_overlap_ms"] > 0
                    and m["capture"]["through"]["11"] >= through for m in metrics):
             raise RuntimeError("No matching post-click frame was prepared during token generation")
-    print(f"Verified red → {target} through {mode}, with no JPEG transfers.")
+    print(f"Verified red → {target} through embedded {mode}, with no RGB or JPEG uploads.")
 
 
 if __name__ == "__main__":

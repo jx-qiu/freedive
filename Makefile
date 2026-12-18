@@ -6,7 +6,7 @@ CLIENT = .build/native/debug/SkydiveClient
 export SKYDIVE_BASE_URL SKYDIVE_MODEL SKYDIVE_API_KEY_ENV SKYDIVE_TIMEOUT
 export FREEDIVE_URL FREEDIVE_TOKEN_FILE FREEDIVE_VISION
 
-.PHONY: live preview setup test demo client doctor check pointer-test rtc-probe rtc-server rtc-tunnel rtc-motion
+.PHONY: live preview setup test demo client doctor check pointer-test rtc-probe rtc-tunnel rtc-motion
 .DEFAULT_GOAL := demo
 demo: .venv/.installed .build/fixture
 	$(PY) -m tests.demo
@@ -16,9 +16,6 @@ live: setup
 
 preview: setup
 	$(PY) -m rtc.client
-
-rtc-server: .venv/.installed
-	$(PY) -m server
 
 FREEDIVE_SSH_PORT ?= 22
 rtc-tunnel:

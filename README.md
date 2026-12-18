@@ -54,7 +54,7 @@ Directory readback · 'Results for Jev'
 
 ### 1. Connect to the agent server
 
-Follow the [WebRTC setup](docs/webrtc.md) to run `make rtc-server` alongside the [vLLM gateway](docs/gateway.md), or get the signaling URL and token file from your server operator. The Mac uses a loopback URL (default `ws://127.0.0.1:8100/rtc`) and requires a matching token in `.state/rtc.token`. [Override these settings](docs/usage.md#configuration) if needed.
+The agent runs inside the vLLM API process. Follow the [WebRTC setup](docs/webrtc.md) to enable it, or get the signaling URL and token file from your server operator. The Mac uses a loopback URL (default `ws://127.0.0.1:8100/rtc`) and requires a matching token in `.state/rtc.token`. [Override these settings](docs/usage.md#configuration) if needed.
 
 Test the connection from the Mac first.
 

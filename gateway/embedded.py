@@ -1,0 +1,73 @@
+"""Bind the transport-independent desktop agent to a running vLLM API server."""
+import asyncio
+from contextlib import asynccontextmanager
+import logging
+
+from agent.persistent import GatewayError, InferenceModel
+from server.service import serve
+from .skydive_gateway import Engine, serve_session
+from .visual import pipeline
+
+
+def with_agent(lifespan):
+    """Start signaling after vLLM is ready and stop all agents before engine shutdown."""
+    @asynccontextmanager
+    async def run(app):
+        async with lifespan(app) as state:
+            async with serve(lambda mode: EmbeddedModel(app.state, mode)):
+                yield state
+
+    return run
+
+
+class EmbeddedModel(InferenceModel):
+    backend = "embedded"
+
+    def __init__(self, state, mode):
+        super().__init__(state.engine_client.model_config.served_model_name)
+        self.state = state
+        self.vision = pipeline(state, mode)
+
+    async def open(self):
+        return _Channel(self.state)
+
+
+class _Channel:
+    """A single long-lived engine request. Both queues pass Python references."""
+
+    def __init__(self, state):
+        self.inputs = asyncio.Queue(maxsize=1)
+        self.events = asyncio.Queue(maxsize=64)
+        self.task = asyncio.create_task(self._run(state))
+
+    async def _run(self, state):
+        try:
+            await serve_session(Engine(state), self.inputs, self.events.put)
+        except Exception as error:
+            # Never expose renderer inputs or engine exceptions to the peer.
+            logging.warning("Embedded inference ended (%s)", type(error).__name__)
+        finally:
+            # Wake a blocked reader. If events remain, receive() drains them
+            # before detecting completion. Closing a full queue must not block.
+            if self.events.empty():
+                self.events.put_nowait(None)
+
+    async def check(self):
+        if self.task.done():
+            raise GatewayError("Embedded inference session ended. Check the model server log.")
+
+    async def send(self, message):
+        await self.check()
+        self.inputs.put_nowait(message)
+
+    async def receive(self):
+        if self.events.empty():
+            await self.check()
+        event = await self.events.get()
+        if event is None:
+            await self.check()
+        return event
+
+    async def aclose(self):
+        self.task.cancel()
+        await asyncio.gather(self.task, return_exceptions=True)

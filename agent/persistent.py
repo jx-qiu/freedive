@@ -1,17 +1,23 @@
-"""Persistent vLLM inference. Each context window owns one gateway connection."""
+"""Persistent inference windows and task history shared by both execution modes."""
 import asyncio
-import base64
 from contextlib import aclosing
-import ipaddress
-import json
 from time import monotonic
-from urllib.parse import urlsplit
-
-from websockets.asyncio.client import connect
-from websockets.exceptions import WebSocketException
+from typing import Protocol
 
 from .vision import RGB
-from .visual import VisualPipeline
+
+
+def image_label(slot, unchanged):
+    return f"\nImage {slot} unchanged since last turn.\n" if unchanged else f"\nImage {slot}:\n"
+
+
+class Channel(Protocol):
+    """One context. Input updates and output events stay ordered until close."""
+
+    async def send(self, message: dict) -> None: ...
+    async def receive(self) -> dict: ...
+    async def check(self) -> None: ...
+    async def aclose(self) -> None: ...
 
 
 class GatewayError(RuntimeError):
@@ -22,41 +28,24 @@ class WindowFull(RuntimeError):
     """The gateway declined the entire update before generating any tokens."""
 
 
-def _endpoint(base):
-    url = urlsplit(base.rstrip("/"))
-    scheme = {"http": "ws", "https": "wss", "ws": "ws", "wss": "wss"}.get(url.scheme)
-    host = url.hostname
-    if (not scheme or not host or url.port == 0 or not base.isprintable()
-            or any(c.isspace() or c in "@?#%\\" for c in base)):
-        raise ValueError("Expected a loopback gateway URL without credentials, query or fragment")
-    if host != "localhost" and not ipaddress.ip_address(host).is_loopback:
-        raise ValueError("Forward the vLLM gateway to loopback")
-    path = url.path.removesuffix("/responses").removesuffix("/skydive")
-    if not path.endswith("/v1"):
-        raise ValueError("Expected a gateway URL ending in /v1 or /v1/skydive")
-    return url._replace(scheme=scheme, path=path + "/skydive")
-
-
-class SessionModel:
-    """Connection settings shared by independent inference windows."""
+class InferenceModel:
+    """One desktop session can open independent action, plan and summary windows."""
 
     trace = None
     vision = None
+    backend: str
 
-    def __init__(self, base_url, model, api_key=None, *, watermark=.80, timeout=90, vision=None):
-        self.url = _endpoint(base_url)
+    def __init__(self, model, *, watermark=.80, timeout=90):
         self.model = model.strip()
         if not self.model:
             raise ValueError("Missing model name")
-        if api_key and (len(api_key) > 4096 or not all("!" <= c <= "~" for c in api_key)):
-            raise ValueError("Invalid API key")
         if not 0 < watermark < 1:
-            raise ValueError("Compaction watermark must be between zero and one")
-        self.headers = {"Authorization": "Bearer " + api_key} if api_key else {}
+            raise ValueError("Invalid context watermark")
         self.watermark = watermark
         self.timeout = timeout
-        if vision:
-            self.vision = VisualPipeline(self, vision)
+
+    async def open(self) -> Channel:
+        raise NotImplementedError
 
     def window(self):
         return InferenceWindow(self)
@@ -83,7 +72,7 @@ class SessionModel:
 class InferenceWindow:
     def __init__(self, model):
         self.model = model
-        self.ws = None
+        self.channel: Channel | None = None
         self.reader = None
         self.previous = ()
         self.previous_trace = None
@@ -96,16 +85,15 @@ class InferenceWindow:
             self.reader.cancel()
             await asyncio.gather(self.reader, return_exceptions=True)
             self.reader = None
-        if self.ws:
-            ws, self.ws = self.ws, None
-            await ws.close()
+        if self.channel:
+            channel, self.channel = self.channel, None
+            await channel.aclose()
         self.previous = ()
         self.used = 0
 
     async def _open(self):
-        self.ws = await connect(self.model.url.geturl(), proxy=None, compression=None,
-                                additional_headers=self.model.headers, open_timeout=6, close_timeout=1)
-        info = json.loads(await self.ws.recv())
+        self.channel = await self.model.open()
+        info = await self.channel.receive()
         if info.get("type") != "ready" or info.get("version") != 1:
             raise GatewayError("Unsupported freedive gateway")
         self.limit, self.slots = info["limit"], info["slots"]
@@ -139,18 +127,17 @@ class InferenceWindow:
                 pending.get_nowait()
 
     async def resume(self):
-        """Drain any interrupted response and probe the socket before sending new input."""
+        """Drain any interrupted response and check the session before sending new input."""
         try:
             if self.reader:
                 await asyncio.shield(self.reader)
                 self.reader = None
             self.previous = ()  # Always send complete images after resuming.
-            if self.ws:
+            if self.channel:
                 async with asyncio.timeout(6):
-                    pong = await self.ws.ping()
-                    await pong
+                    await self.channel.check()
             return True
-        except (GatewayError, WindowFull, OSError, WebSocketException, TimeoutError):
+        except (GatewayError, WindowFull, OSError, TimeoutError):
             # This is the only automatic reconnect point. No new observation
             # has been sent, so restoring from memory cannot replay a request.
             await self.aclose()
@@ -158,7 +145,7 @@ class InferenceWindow:
 
     async def _stream(self, system, prompt, images, prefix, identities):
         self.usage = {}
-        self.diagnostics = {"backend": "session", "text_source": "none", "event_types": {}}
+        self.diagnostics = {"backend": self.model.backend, "text_source": "none", "event_types": {}}
         request = None
         visual = self.model.vision if images and isinstance(images[0], RGB) else None
         first_token = None
@@ -177,28 +164,26 @@ class InferenceWindow:
                 if visual:
                     payload = [image.digest if image is not None else None for image in selected]
                 else:
-                    payload = [base64.b64encode(b).decode("ascii") if b is not None else None for b in selected]
+                    payload = selected
                 message = dict(model=self.model.model, system=system if fresh else None,
                                prefix=prefix, prompt=prompt, images=payload)
                 if self.model.trace:
                     request = self.model.trace.start(message, images, None if fresh else self.previous_trace)
                     self.previous_trace = request.path.name
                     self.diagnostics["trace"] = str(request.path)
-                if self.ws is None:
+                if self.channel is None:
                     await self._open()
-                if visual and any(selected):
-                    message["vision"] = await visual.select(selected, self.diagnostics)
-                elif visual:
-                    self.diagnostics.update(vision_path="unchanged", rgb_bytes_sent=0)
+                if visual:
+                    message["vision"] = visual.select(selected, self.diagnostics)
                 self.diagnostics.update(context_limit=self.limit, context_before=self.used,
                                         prefix_bytes=len(prefix.encode()), images_sent=len(images) - payload.count(None),
                                         jpeg_bytes_sent=sum(len(b) for b in selected if isinstance(b, bytes)),
                                         text_bytes=len((prefix + prompt).encode()))
-                await self.ws.send(json.dumps(message, ensure_ascii=False))
+                await self.channel.send(message)
                 if visual:
                     visual.begin(images)
                 while True:
-                    event = json.loads(await self.ws.recv())
+                    event = await self.channel.receive()
                     if event["type"] in {"delta", "end", "full"}:
                         counts = self.diagnostics["event_types"]
                         counts[event["type"]] = counts.get(event["type"], 0) + 1
@@ -207,8 +192,6 @@ class InferenceWindow:
                     if event["type"] == "delta":
                         if first_token is None:
                             first_token = monotonic()
-                            if visual:
-                                visual.consumed()
                         if request:
                             request.output.append(event["text"])
                         first = self.diagnostics.setdefault("ttft_ms", elapsed)
@@ -232,10 +215,10 @@ class InferenceWindow:
             status = "interrupted"
             raise
         except TimeoutError:
-            phase = "Model gateway connection" if self.ws is None else "Model response"
+            phase = "Model gateway connection" if self.channel is None else "Model response"
             raise GatewayError(f"{phase} timed out after {monotonic() - start:.1f}s") from None
-        except (OSError, WebSocketException, ValueError, KeyError) as error:
-            raise GatewayError("Persistent inference failed. Check /v1/skydive and the vLLM gateway log "
+        except (OSError, ValueError, KeyError) as error:
+            raise GatewayError("Persistent inference failed. Check the inference service log "
                                 f"({type(error).__name__})") from None
         finally:
             if visual:

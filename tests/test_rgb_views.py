@@ -32,8 +32,8 @@ class DirectViewTests(unittest.IsolatedAsyncioTestCase):
     def test_digest_uses_dimensions_and_pixels_and_stays_immutable(self):
         original = Image.new("RGB", (16, 8), "red")
         rgb = RGB(original)
-        self.assertEqual(rgb.data, original.tobytes())
-        self.assertEqual(rgb.digest, sha256(pack("!II", 16, 8) + rgb.data).hexdigest())
+        self.assertEqual(rgb.native.tobytes(), original.tobytes())
+        self.assertEqual(rgb.digest, sha256(pack("!II", 16, 8) + original.tobytes()).hexdigest())
         self.assertEqual(rgb, RGB(original.copy()))
         self.assertNotEqual(rgb, RGB(Image.new("RGB", (8, 16), "red")))
         original.putpixel((0, 0), (0, 0, 0))
@@ -104,7 +104,7 @@ class DirectViewTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(first[0], detail[0])
         for turn, images in zip(agent.metrics, (first, detail, recalled), strict=True):
             self.assertEqual(turn["jpeg_bytes"], 0)
-            self.assertEqual(turn["rgb_bytes"], sum(len(img.data) for img in images))
+            self.assertEqual(turn["rgb_bytes"], sum(img.nbytes for img in images))
 
     async def test_traces_encode_only_in_worker_and_link_unchanged_previews(self):
         state = Path(self.enterContext(tempfile.TemporaryDirectory()))

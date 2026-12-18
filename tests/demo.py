@@ -7,7 +7,7 @@ from agent.actions import Command, native_line
 from agent.desktop import ROOT, _launch, _reap
 from agent.loop import Agent
 from agent.memory import Memory
-from agent.persistent import SessionModel
+from agent.remote import SessionModel
 from agent.vision import Frame, Screen
 from .demo_server import demo_server
 

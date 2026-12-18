@@ -1,13 +1,43 @@
 # Connect a model server
 
-The [WebRTC agent server](webrtc.md) sends selected images to the [freedive gateway](../gateway/skydive_gateway.py) inside vLLM. The gateway keeps the conversation open between actions. Set up the gateway on the same host as the agent server. [The demo](../README.md#try-the-demo) works without it.
+The [freedive gateway](../gateway/skydive_gateway.py) hosts the [WebRTC service](webrtc.md) and agent in the vLLM API process. The [embedded adapter](../gateway/embedded.py) passes selected images to the model in memory and keeps the conversation open between actions. [The demo](../README.md#try-the-demo) works without a model server.
 
 - **Someone else runs the agent server.** Follow the [WebRTC client setup](webrtc.md#connect-the-mac). The Mac needs the agent token and a route for media.
 - **You run the server.** Start with a working vLLM deployment and [add the gateway](#add-the-gateway-to-vllm). Building the Mac client does not install vLLM or download model weights.
 
-## Configure the Mac
+## Add the gateway to vLLM
 
-This section is for benchmarks and direct comparison runs with `python -m agent`. For `make live` and `make preview`, configure the vLLM URL on the agent server instead. You can also run the probe below on that host and skip the port 8000 tunnel.
+**Run these steps on the model server.** The gateway uses private APIs in vLLM **0.35.0** and the DeepSeek turn format. The tested model is [DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214). Changing the model name alone does not adapt the gateway to another chat template.
+
+1. Keep a copy of your working launcher. Check out the same freedive revision as the Mac. From the repository root, install the [requirements](../requirements.txt), including `aiortc`, in a dedicated vLLM environment. Use the interpreter that runs your model.
+
+   ```sh
+   uv pip install --python /path/to/vllm-env/bin/python -r requirements.txt
+   ```
+
+2. [Create a private token file](webrtc.md#run-the-agent-server) and configure any TURN or storage settings. Add the following exports **before** `vllm serve`. Replace `/path/to/freedive` with the absolute path of the directory containing `agent/`, `rtc/`, `server/` and `gateway/`.
+
+   ```sh
+   export VLLM_USE_RUST_FRONTEND=0
+   export PYTHONPATH="/path/to/freedive${PYTHONPATH:+:$PYTHONPATH}"
+   export FREEDIVE_TOKEN_FILE=/path/to/freedive/.state/rtc.token
+   ```
+
+3. Add `--middleware gateway.skydive_gateway.Gateway --enable-mm-embeds` to your existing `vllm serve` command. Use one API frontend process to own the WebRTC listener. Keep the model path and worker parallelism. Bind to `127.0.0.1` and restrict access to trusted clients. The default [GPU encoder](vision.md) requires embedding support and a local checkpoint.
+4. Check capacity using the table below. Restart vLLM with the new launcher when it is idle, then [connect the Mac](webrtc.md#connect-the-mac) and run `make rtc-motion` to verify the full pipeline.
+
+| Setting | What to allow |
+| --- | --- |
+| Image count | One image per active display plus up to two extra images for a close-up and a recalled view. For two displays, allow at least four images. |
+| Context length | Room for instructions, text and image tokens plus 4,096 tokens reserved for the reply. |
+| Sequence slots | Two or more allow summarization during a task. One slot works for normal sessions with a pause for summarization. |
+| Idle timeout | The gateway waits 24 hours between updates by default. Set `SKYDIVE_GATEWAY_IDLE_SECONDS` to a positive integer on the server to change it. Idle sessions can occupy a slot and GPU memory. |
+
+The middleware sets `temperature=1.0`, `top_p=1.0`, disables reasoning and caps each reply at 4,096 tokens. This applies to actions, plans and summaries. Restart vLLM after updating the middleware. Restoring the previous launcher and restarting disables the embedded agent.
+
+## Configure the Mac for direct comparisons
+
+Only the local CLI (`python -m agent`), tests and benchmarks use the JPEG WebSocket at `/v1/skydive`. For `make live` and `make preview`, use the [WebRTC connection on port 8100](webrtc.md#connect-the-mac). You can also run the direct probe below on the model host and skip the port 8000 tunnel.
 
 ### 1. Make the gateway reachable on loopback
 
@@ -45,39 +75,13 @@ If the server has at least two sequence slots, run the [gateway test](../tests/s
 
 Look for `Native multimodal continuation and compaction passed.` The test reads shell exports, so settings saved only in `local.mk` won’t reach it. With one slot, skip this test and use preview when you are ready to share your screens.
 
-Next, [check permissions and preview your first task](../README.md#2-check-permissions).
-
-## Add the gateway to vLLM
-
-**Run these steps on the model server.** The gateway uses private APIs in vLLM **0.35.0** and the DeepSeek turn format. The tested model is [DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214). Changing the model name alone does not adapt the gateway to another chat template.
-
-1. Keep a copy of your working launcher. Copy the entire [`gateway/` package](../gateway/) from the same revision as the agent to the server.
-2. Add the following exports **before** `vllm serve` in the new launcher. Replace `/path/to/freedive` with the absolute path of the directory containing `gateway/`.
-
-   ```sh
-   export VLLM_USE_RUST_FRONTEND=0
-   export PYTHONPATH="/path/to/freedive${PYTHONPATH:+:$PYTHONPATH}"
-   ```
-
-3. Add `--middleware gateway.skydive_gateway.Gateway --enable-mm-embeds` to your existing `vllm serve` command. Keep the model path and worker parallelism. Use one API frontend process because the image connections share its in-memory cache. Bind to `127.0.0.1` and restrict access to trusted clients. The [GPU encoder](vision.md) requires embedding support and a local checkpoint. The two CPU modes work without the embedding flag.
-4. Check capacity using the table below. Restart the server with the new launcher when it is idle, then [test the connection](#3-test-without-sharing-your-desktop) and [start the agent server](webrtc.md).
-
-| Setting | What to allow |
-| --- | --- |
-| Image count | One image per active display plus up to two extra images for a close-up and a recalled view. For two displays, allow at least four images. |
-| Context length | Room for instructions, text and image tokens plus 4,096 tokens reserved for the reply. |
-| Sequence slots | Two or more allow summarization during a task. One slot works for normal sessions with a pause for summarization. |
-| Idle timeout | The gateway waits 24 hours between updates by default. Set `SKYDIVE_GATEWAY_IDLE_SECONDS` to a positive integer on the server to change it. Idle sessions can occupy a slot and GPU memory. |
-
-The middleware sets `temperature=1.0`, `top_p=1.0`, disables reasoning and caps each reply at 4,096 tokens. This applies to actions, plans and summaries. Restart the server after updating the middleware. To roll back, restore the previous launcher and restart. Clients that require `/v1/skydive` will then lose access.
-
 ## Troubleshooting
 
 | Symptom | Next check |
 | --- | --- |
 | The URL is rejected | Use a loopback host with a `/v1` or `/v1/skydive` path. Keep credentials, query strings and fragments out of the URL. |
 | The tunnel says the address is in use | Pick a different local port. For example, forward `127.0.0.1:8001:127.0.0.1:8000` and change the client URL to port 8001. |
-| `Persistent inference failed` | Verify the tunnel is open, the served name matches and the gateway was loaded. Check the vLLM log for the WebSocket connection. A successful HTTP request alone does not test this route. |
+| `Persistent inference failed` | Check the vLLM logs for a failed request. For a WebRTC session, run `make rtc-motion`. For direct JPEG clients, verify the port 8000 tunnel, served model name and WebSocket route. |
 | The first reply succeeds but the second fails | Check the vLLM version and DeepSeek chat template. The gateway checks the turn separator on later requests. |
 | `Initial observation exceeds the model context` | Increase server context capacity or reduce the number of active displays. |
 | Only multi-display tasks fail | Update older gateway copies that cap requests at three images. Check the model server’s image limit and restart after changes. |

@@ -13,7 +13,8 @@ from websockets.asyncio.server import serve
 
 from agent.loop import Agent, PLAN, SUMMARY, SYSTEM
 from agent.memory import Memory
-from agent.persistent import ActionSession, GatewayError, SessionModel
+from agent.persistent import ActionSession, GatewayError
+from agent.remote import SessionModel
 from agent.trace import RunTrace
 from agent.vision import Screen
 from gateway.skydive_gateway import Engine, serve_session
@@ -488,7 +489,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(engine.pending.empty())
 
     async def test_model_deadlines_identify_the_phase_without_resending(self):
-        with (patch("agent.persistent.connect", side_effect=TimeoutError) as connect,
+        with (patch("agent.remote.connect", side_effect=TimeoutError) as connect,
               self.assertRaisesRegex(GatewayError, "Model gateway connection timed out")):
             await self.ask([], [])
         connect.assert_called_once()

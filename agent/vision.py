@@ -27,30 +27,35 @@ def _jpeg(image):
 
 @dataclass(frozen=True, init=False)
 class RGB:
-    """An immutable model-sized view. Compare by content without scanning pixels twice."""
+    """A model-sized view. Consumers share the native image as read-only."""
 
     size: tuple[int, int] = field(compare=False)
-    data: bytes = field(repr=False, compare=False)
+    native: Image.Image = field(repr=False, compare=False)
     digest: str
 
-    def __init__(self, image: Image.Image):
+    def __init__(self, image: Image.Image, *, take_ownership=False):
         if image.mode != "RGB":
             raise ValueError("Expected RGB pixels")
-        data = image.tobytes()
+        if not take_ownership:
+            image = image.copy()
         digest = sha256(pack(">II", *image.size))
-        digest.update(data)
+        digest.update(image.tobytes())
         object.__setattr__(self, "size", image.size)
-        object.__setattr__(self, "data", data)
+        object.__setattr__(self, "native", image)
         object.__setattr__(self, "digest", digest.hexdigest())
 
     @property
+    def nbytes(self):
+        return self.size[0] * self.size[1] * 3
+
+    @property
     def image(self) -> Image.Image:
-        return Image.frombytes("RGB", self.size, self.data)
+        return self.native.copy()
 
     @cached_property
     def jpeg(self) -> bytes:
         """Produce a diagnostic preview only on request."""
-        return _jpeg(self.image)
+        return _jpeg(self.native)
 
 
 def _difference(a, b):
@@ -109,7 +114,7 @@ class Frame:
     native: NativePixels | None = field(default=None, repr=False)
 
     def cache_rgb(self, preview: Image.Image):
-        self.views["full"] = ((0, 0, *self.size, *preview.size), RGB(preview))
+        self.views["full"] = ((0, 0, *self.size, *preview.size), RGB(preview, take_ownership=True))
 
     @classmethod
     def decode(cls, seq, jpeg, *, display_id=0, captured=None, encoding_s=0,
@@ -273,7 +278,7 @@ class View:
             src = src.crop(self.box)
         if self.size != src.size:
             src = src.resize(self.size, Image.Resampling.LANCZOS)
-        self.image = _jpeg(src) if frame.source else RGB(src)
+        self.image = _jpeg(src) if frame.source else RGB(src, take_ownership=True)
         frame.views[slot] = key, self.image
 
     @property

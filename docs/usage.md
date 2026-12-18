@@ -46,8 +46,8 @@ The WebRTC client writes turn metrics on the Mac. By default the server keeps ta
 | Location | When written | Contents |
 | --- | --- | --- |
 | Mac `.state/metrics.jsonl` | WebRTC client | Task and session IDs, display and input timing, action names, status and token counts |
-| Server `DIR/tasks.sqlite` | `--state-dir DIR` | Task history, typed strings, notes, summaries and virtual files |
-| Server `DIR/runs/` and `DIR/metrics.jsonl` | `--state-dir DIR --trace` | Per-request screenshots, instructions, model replies and turn metrics |
+| Server `DIR/tasks.sqlite` | `FREEDIVE_STATE_DIR=DIR` | Task history, typed strings, notes, summaries and virtual files |
+| Server `DIR/runs/` and `DIR/metrics.jsonl` | `FREEDIVE_STATE_DIR=DIR` and `FREEDIVE_TRACE=1` | Per-request screenshots, instructions, model replies and turn metrics |
 
 Git ignores `.state/`. Keep it out of bug reports and shared archives. It may also contain your access token and old [direct-mode runs](development.md#read-a-run). Removing local metrics leaves remote records untouched.
 
@@ -66,7 +66,7 @@ Run `make live SKYDIVE_TIMEOUT=300` to limit each instruction to five minutes of
 
 By default the server encodes new frames on the GPU while the model generates commands. Use `make live FREEDIVE_VISION=prepare` for background CPU preprocessing or `make live FREEDIVE_VISION=pixels` for on-demand RGB input. See [the measurements and tradeoffs](vision.md).
 
-Configure `SKYDIVE_BASE_URL` and `SKYDIVE_MODEL` on the agent server for the [vLLM gateway](gateway.md). If that gateway requires a key, export `SKYDIVE_API_KEY` there or set `SKYDIVE_API_KEY_ENV` to the variable holding the key. The WebRTC token is a separate credential.
+The embedded WebRTC service gets its model name from vLLM. Only [direct CLI and benchmark runs](gateway.md#configure-the-mac-for-direct-comparisons) use `SKYDIVE_BASE_URL` and `SKYDIVE_MODEL`. If the gateway requires a key for those runs, export `SKYDIVE_API_KEY` or set `SKYDIVE_API_KEY_ENV` to the variable holding the key. The WebRTC token is a separate credential.
 
 ## Command line
 
@@ -93,7 +93,7 @@ Enter a new instruction. The agent reads saved text memory and looks at the curr
 | `--execute` | Allow real input. Omitting this flag selects preview. |
 | `--fixture` | Use two synthetic displays for a single instruction. Supply `--task` and omit `--execute`. |
 | `--task TEXT` | Start immediately with this instruction. In a terminal, the session stays open for follow-ups. |
-| `--task-id ID` | Reuse saved text memory and virtual files. Requires `--state-dir` on the server. |
+| `--task-id ID` | Reuse saved text memory and virtual files. Requires `FREEDIVE_STATE_DIR` on the server. |
 | `--turns N` | Allow up to 10,000 model turns per instruction by default, including turns with no actions. |
 | `--timeout SECONDS` | Override `SKYDIVE_TIMEOUT`. By default there is no overall deadline. The timer excludes pauses. Individual requests still have deadlines. |
 | `--plan` | Ask the model for a short text plan before it observes the desktop. |
@@ -110,6 +110,6 @@ Without an interactive terminal, supply `--task`. The process runs one instructi
 | `0 active` displays or capture is paused | Unlock the Mac, wake the display and run from the active desktop session. Check `make doctor` again. |
 | The display layout changed | Check newly connected displays for sensitive content. Restart if you now have more displays than at session start. |
 | Missing token, authentication failure or WebRTC connection timeout | Run `make rtc-probe`. Check the [signaling URL, token file and media route](webrtc.md). `make doctor` only checks the Mac. |
-| `Persistent inference failed` | Check the [gateway](gateway.md#troubleshooting) from the agent server. |
+| `Persistent inference failed` | Check the [vLLM logs and gateway configuration](gateway.md#troubleshooting). |
 | The agent reports success too soon | Inspect the app yourself. Tell the agent what is still missing and how to check it. |
 | Time or turn limit reached | Review what changed before sending a new instruction. The agent cannot roll back partial work. |

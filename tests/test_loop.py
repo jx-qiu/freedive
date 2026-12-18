@@ -10,7 +10,7 @@ from PIL import Image
 
 from agent.loop import Agent, Assistance, PLAN, SUMMARY, SYSTEM
 from agent.memory import Memory
-from agent.persistent import SessionModel
+from agent.persistent import InferenceModel
 from agent.vision import Screen
 
 
@@ -23,7 +23,7 @@ def jpeg(color="white", patch=None):
     return buf.getvalue()
 
 
-class Model(SessionModel):
+class Model(InferenceModel):
     """A script entry can also change the screen or raise a transport error."""
 
     usage = {}

@@ -1,49 +1,25 @@
-"""Exercise the direct vision protocol without a GPU, vLLM or a desktop."""
+"""Exercise the in-process vision path without a GPU, vLLM or a desktop."""
 
 import asyncio
-from contextlib import aclosing
 from dataclasses import dataclass
-import json
-import struct
 import sys
+import threading
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
 from PIL import Image
 
-from agent.persistent import SessionModel
 from agent.vision import RGB
+from agent.visual import VisualPipeline
 from gateway import visual
 from gateway.skydive_gateway import Engine
-
-
-class PacketTests(unittest.TestCase):
-    def test_preserves_exact_pixels_and_uses_the_clients_digest(self):
-        rgb = RGB(Image.frombytes("RGB", (2, 1), b"\x00\x11\x22\x33\x44\xff"))
-        key, image = visual.unpack(struct.pack("!II", *rgb.size) + rgb.data)
-        self.assertEqual(key, rgb.digest)
-        self.assertEqual((image.mode, image.size, image.tobytes()), ("RGB", rgb.size, rgb.data))
-        other, _ = visual.unpack(struct.pack("!II", 1, 2) + rgb.data)
-        self.assertNotEqual(other, key)
-
-    def test_invalid_size_and_length_rejected_before_pixel_allocation(self):
-        with patch.object(Image, "frombytes", side_effect=AssertionError("invalid frame decoded")):
-            with self.assertRaises((ValueError, struct.error)):
-                visual.unpack(b"short")
-            for width, height, delta in [(0, 1, 0), (1, 0, 0), (2561, 1, 0), (1, 2561, 0),
-                                         (2048, 1025, 0), (1, 1, -1), (1, 1, 1)]:
-                packet = struct.pack("!II", width, height) + bytes(width * height * 3 + delta)
-                with self.subTest(size=(width, height), delta=delta), self.assertRaises(ValueError):
-                    visual.unpack(packet)
 
 
 class DirectRendererTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.enterContext(patch.object(Image.Image, "save", side_effect=AssertionError("image encoded")))
         self.enterContext(patch("base64.b64encode", side_effect=AssertionError("base64 encoded")))
-        self.frames = {}
-        self.enterContext(patch.object(visual, "_sessions", {"channel": self.frames, "other": {}}))
         self.engine = Engine.__new__(Engine)
         self.engine.models = SimpleNamespace(is_base_model=lambda name: name == "test")
         self.template = Mock(side_effect=self.tokenize)
@@ -60,14 +36,14 @@ class DirectRendererTests(unittest.IsolatedAsyncioTestCase):
         image_order.extend(range(sum(part["type"] == "input_image" for part in parts)))
         return [0, 8, 5, 7]
 
-    async def render(self, images, *, first=True, owner="channel"):
-        message = dict(model="test", system="rules", prefix="goal", prompt="now", images=images, vision=owner)
+    async def render(self, images, values, *, first=True):
+        message = dict(model="test", system="rules", prefix="goal", prompt="now", images=images, vision=values)
         return await self.engine.render(message, first)
 
     async def test_template_gets_only_placeholders_but_renderer_gets_original_images(self):
-        a, b = Image.new("RGB", (2, 1), "red"), Image.new("RGB", (2, 1), "blue")
-        self.frames.update(a=a, b=b)
-        prompt = await self.render(["b", None, "a"])
+        a, b = [RGB(Image.new("RGB", (2, 1), color)) for color in ("red", "blue")]
+        with patch.object(Image, "frombytes", side_effect=AssertionError("reconstructed pixels")):
+            prompt = await self.render([b.digest, None, a.digest], [b, a])
         self.template.assert_called_once_with([
             {"role": "system", "content": "rules"},
             {"role": "user", "content": [
@@ -83,66 +59,42 @@ class DirectRendererTests(unittest.IsolatedAsyncioTestCase):
            reasoning_effort="none", add_generation_prompt=True)
         self.assertEqual(prompt["prompt_token_ids"], [0, 8, 5, 7])
         first, second = prompt["multi_modal_data"]["image"]
-        self.assertIs(first, b)
-        self.assertIs(second, a)
-        self.assertEqual(prompt["multi_modal_uuids"]["image"], ["freedive-pixels-b", "freedive-pixels-a"])
+        self.assertIs(first, b.native)
+        self.assertIs(second, a.native)
+        self.assertEqual(prompt["multi_modal_uuids"]["image"],
+                         ["freedive-pixels-" + b.digest, "freedive-pixels-" + a.digest])
 
     async def test_embedding_batch_matches_slot_order_and_uses_separate_cache_keys(self):
-        self.frames.update(a=dict(image_embeds="A", llm_grid=(1, 3)), b=dict(image_embeds="B", llm_grid=(3, 4)))
+        a = dict(image_embeds="A", llm_grid=(1, 3))
+        b = dict(image_embeds="B", llm_grid=(3, 4))
         with patch.dict(sys.modules, torch=SimpleNamespace(cat=tuple)):
-            prompt = await self.render([None, "b", "a", "b"], first=False)
+            prompt = await self.render([None, "b", "a", "b"], [b, a, b], first=False)
         self.assertEqual([m["role"] for m in self.template.call_args.args[0]], ["user"])
         self.assertEqual(prompt["prompt_token_ids"], [1, 8, 5, 7])
         self.assertEqual(prompt["multi_modal_data"]["image"],
                          dict(image_embeds=("B", "A", "B"), llm_grid=((3, 4), (1, 3), (3, 4))))
         self.assertEqual(prompt["multi_modal_uuids"]["image"],
                          ["freedive-embed-b", "freedive-embed-a", "freedive-embed-b"])
-        single = await self.render(["a"])
-        self.assertIs(single["multi_modal_data"]["image"], self.frames["a"])
+        with patch.object(asyncio, "to_thread", side_effect=AssertionError("single image batched")):
+            single = await self.render(["a"], [a])
+        self.assertIs(single["multi_modal_data"]["image"], a)
 
     async def test_reordered_or_dropped_image_markers_never_reach_engine(self):
-        self.frames.update(a={}, b={})
         for order in ([1, 0], [0], [0, 0]):
             self.template.side_effect = lambda messages, **kw: kw["image_order"].extend(order)
             with self.subTest(order=order), self.assertRaisesRegex(ValueError, "image order"):
-                await self.render(["a", "b"])
+                await self.render(["a", "b"], [{}, {}])
         self.process.assert_not_awaited()
 
-    async def test_references_must_belong_to_the_selected_channel(self):
-        self.frames["present"] = Image.new("RGB", (1, 1))
-        for owner, key in (("unknown", "present"), ("other", "present"), ("channel", "evicted")):
-            with self.subTest(owner=owner, key=key), self.assertRaises(KeyError):
-                await self.render([key], owner=owner)
+    async def test_missing_prepared_slot_never_reaches_engine(self):
+        with self.assertRaisesRegex(ValueError, "image order"):
+            await self.render(["a", None, "b"], [{}])
         self.process.assert_not_awaited()
 
-    async def test_window_transports_raw_rgb_once_and_references_it_after_an_identity_change(self):
-        model = SessionModel("http://localhost:8000/v1", "test", vision="pixels")
-        image = RGB(Image.new("RGB", (2, 2), "blue"))
-        pixels = AsyncMock(close_code=None)
-        pixels.recv.side_effect = [json.dumps(dict(owner="channel", capacity=16)),
-                                   json.dumps(dict(key=image.digest, encode_ms=0))]
-        actions = AsyncMock()
-        actions.recv.side_effect = [
-            json.dumps(dict(type="ready", version=1, limit=1024, slots=2)),
-            *(json.dumps(dict(type="end", input_tokens=8, output_tokens=1, context_tokens=n,
-                              render_ms=0)) for n in (8, 16, 24)),
-        ]
-        self.addAsyncCleanup(model.vision.clear)
-        with (patch("agent.persistent.connect", AsyncMock(return_value=actions)),
-              patch("agent.visual.connect", AsyncMock(return_value=pixels))):
-            async with aclosing(model.window()) as window:
-                for identity in (11, 11, 22):
-                    stream = window.stream("rules", "now", [image], prefix="", identities=[identity])
-                    self.assertEqual([chunk async for chunk in stream], [])
-                    self.assertEqual(window.diagnostics["jpeg_bytes_sent"], 0)
-        pixels.send.assert_awaited_once()
-        key, decoded = visual.unpack(b"".join(pixels.send.await_args.args[0]))
-        self.assertEqual((key, decoded.tobytes()), (image.digest, image.data))
-        first, unchanged, moved = [json.loads(call.args[0]) for call in actions.send.await_args_list]
-        self.assertEqual(first["images"], [key])
-        self.assertEqual(unchanged["images"], [None])
-        self.assertEqual(moved["images"], [key])
-        self.assertEqual((first["vision"], moved["vision"]), ("channel", "channel"))
+    async def test_unchanged_images_only_render_text(self):
+        prompt = await self.render([None], [], first=False)
+        self.assertNotIn("multi_modal_data", prompt)
+        self.assertNotIn("multi_modal_uuids", prompt)
 
 
 @dataclass(frozen=True)
@@ -214,165 +166,194 @@ class PatchTests(unittest.IsolatedAsyncioTestCase):
                 visual.assemble(ids, [image])
 
 
-class ImageSocket:
-    """Hold the gateway acknowledgment until the test releases it."""
+class BackendTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.card = RGB(Image.new("RGB", (2, 1), "blue"))
 
-    def __init__(self, mode):
-        self.mode = mode
-        self.capacity = 4
-        self.uploaded = []
-        self.close_code = None
-        self.started = asyncio.Event()
-        self.release = asyncio.Event()
-        self.release.set()
-        self.bad_digest = False
+    async def test_pixels_mode_never_launches_work_and_preserves_objects(self):
+        vision = visual.pipeline(None, "pixels")
+        vision.begin([])
+        vision.offer(1, self.card)
+        self.assertIsNone(vision.task)
+        vision.finish(None)
+        stats = {}
+        item, = vision.select([None, self.card], stats)
+        self.assertIs(item, self.card)
+        self.assertEqual(stats["rgb_bytes_sent"], 0)
+        self.assertEqual(stats["vision_path"], "pixels")
+        self.assertEqual(vision.select([None], stats), [])
+        self.assertEqual(stats["vision_path"], "unchanged")
 
-    async def send(self, fragments):
-        key, _ = visual.unpack(b"".join(fragments))
-        self.uploaded.append(key)
-        self.started.set()
+    async def test_cpu_pipeline_uses_native_renderer_and_image(self):
+        renderer = object()
+        service = SimpleNamespace(online_renderer=SimpleNamespace(renderer=renderer))
+        pipeline = visual.pipeline(SimpleNamespace(openai_serving_responses=service), "prepare")
+        pipeline.begin([])
+        with patch.object(visual.Patches, "create", new_callable=AsyncMock) as create:
+            pipeline.offer(1, self.card)
+            await pipeline.task
+        create.assert_awaited_once_with(renderer, self.card.native, self.card.digest)
+        pipeline.finish(None)
+        stats = {}
+        item, = pipeline.select([self.card], stats)
+        self.assertIs(item, create.return_value)
+        self.assertEqual(stats["vision_path"], "patch")
+        self.assertEqual(stats["vision_encode_ms"], 0)
 
-    async def recv(self):
-        if not self.uploaded:
-            return json.dumps(dict(owner=self.mode, capacity=self.capacity))
-        await self.release.wait()
-        return json.dumps(dict(key="bad" if self.bad_digest else self.uploaded[-1],
-                               encode_ms=8 if self.mode == "embed" else 0))
+    async def test_gpu_tower_receives_original_image_off_loop(self):
+        thread = threading.get_ident()
+        worker = []
+        result = {}
 
-    async def close(self):
-        self.close_code = 1000
+        def encode(image):
+            worker.append((threading.get_ident(), image))
+            return result
+
+        client = SimpleNamespace(model_config=SimpleNamespace(model="checkpoint"))
+        pipeline = visual.pipeline(SimpleNamespace(engine_client=client), "overlap")
+        pipeline.begin([])
+        with patch.object(visual, "_tower", return_value=SimpleNamespace(encode=encode)) as tower:
+            pipeline.offer(1, self.card)
+            await asyncio.wait_for(pipeline.task, 2)
+        tower.assert_called_once_with("checkpoint")
+        self.assertNotEqual(worker[0][0], thread)
+        self.assertIs(worker[0][1], self.card.native)
+        pipeline.finish(None)
+        stats = {}
+        item, = pipeline.select([self.card], stats)
+        self.assertIs(item, result)
+        self.assertEqual(stats["rgb_bytes_sent"], 0)
+        self.assertEqual(stats["vision_path"], "embed")
 
 
 class OverlapTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        self.vision = SessionModel("http://localhost:8000/v1", "test", vision="overlap").vision
-        self.addAsyncCleanup(self.vision.clear)
-        self.embed = ImageSocket("embed")
-        self.pixels = ImageSocket("pixels")
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
+        self.release.set()
+        self.calls = []
         self.red, self.green, self.blue = [RGB(Image.new("RGB", (2, 2), color))
                                          for color in ("red", "green", "blue")]
 
-        async def connect(url, **kwargs):
-            return {"embed": self.embed, "pixels": self.pixels}[url.split("?mode=")[1]]
+        async def encode(image):
+            self.calls.append(image)
+            self.started.set()
+            await self.release.wait()
+            return {"image_digest": image.digest}, 8
 
-        self.enterContext(patch("agent.visual.connect", connect))
+        self.vision = VisualPipeline("overlap", encode)
+        self.addAsyncCleanup(self.vision.clear)
         self.vision.begin([])
 
     async def hold_prediction(self, image):
-        self.embed.started.clear()
-        self.embed.release.clear()
+        self.started.clear()
+        self.release.clear()
         self.vision.offer(1, image)
-        await asyncio.wait_for(self.embed.started.wait(), 1)
+        await asyncio.wait_for(self.started.wait(), 1)
 
     async def test_only_newest_pending_image_per_display_is_encoded(self):
         await self.hold_prediction(self.red)
         self.vision.offer(1, self.green)
         self.vision.offer(1, self.blue)
-        self.embed.release.set()
+        self.release.set()
         await asyncio.wait_for(self.vision.task, 1)
         self.vision.finish(None)
-        self.assertEqual(self.embed.uploaded, [self.red.digest, self.blue.digest])
+        self.assertEqual(self.calls, [self.red, self.blue])
         stats = {}
-        self.assertEqual(await self.vision.select([self.blue], stats), "embed")
+        self.assertEqual(self.vision.select([self.blue], stats), [{"image_digest": self.blue.digest}])
         self.assertEqual(stats["vision_superseded"], 1)
         self.assertEqual(stats["rgb_bytes_sent"], 0)
-        self.assertEqual(self.pixels.uploaded, [])
+        self.assertEqual(stats["speculative_bytes"], self.red.nbytes + self.blue.nbytes)
+
+    async def test_duplicate_candidates_share_work_and_preserve_display_order(self):
+        self.vision.offer(1, self.red)
+        self.vision.offer(2, self.red)
+        self.vision.offer(3, self.green)
+        await self.vision.task
+        self.vision.finish(None)
+        self.assertEqual(self.calls, [self.red, self.green])
+        stats = {}
+        green, red, other = self.vision.select([self.green, None, self.red, self.red], stats)
+        self.assertIs(red, other)
+        self.assertEqual([green["image_digest"], red["image_digest"]], [self.green.digest, self.red.digest])
+        self.assertEqual(stats["vision_ready"], 3)
+        self.assertEqual(stats["vision_encode_ms"], 16)
 
     async def test_slow_prediction_does_not_delay_current_frame(self):
         await self.hold_prediction(self.red)
         self.vision.finish(None)
-        owner = await asyncio.wait_for(self.vision.select([self.red], {}), 1)
-        self.assertEqual(owner, "pixels")
-        self.assertEqual(self.pixels.uploaded, [self.red.digest])
+        value, = self.vision.select([self.red], {})
+        self.assertIs(value, self.red)
         self.assertFalse(self.vision.task.done())
 
-    async def test_partial_hit_uses_pixels_for_all_changed_displays(self):
+    async def test_partial_hit_uses_current_pixels_for_all_changed_displays(self):
         self.vision.offer(1, self.red)
         await self.vision.task
         self.vision.finish(None)
-        self.assertEqual(await self.vision.select([self.red, None, self.green], {}), "pixels")
-        self.assertEqual(self.pixels.uploaded, [self.red.digest, self.green.digest])
+        stats = {}
+        first, second = self.vision.select([self.red, None, self.green], stats)
+        self.assertIs(first, self.red)
+        self.assertIs(second, self.green)
+        self.assertEqual(stats["vision_ready"], 0)
+        self.assertEqual(stats["vision_path"], "pixels")
 
-    async def test_key_about_to_be_evicted_is_not_referenced(self):
-        self.embed.capacity = 1
+    async def test_selection_survives_eviction_without_stalling_next_prediction(self):
         self.vision.offer(1, self.red)
         await self.vision.task
-        await self.hold_prediction(self.blue)
-        self.vision.finish(None)
-        self.assertEqual(await self.vision.select([self.red], {}), "pixels")
+        await self.hold_prediction(self.green)
+        value, = self.vision.select([self.red], {})
+        self.release.set()
+        await self.vision.task
+        for n in range(15):
+            self.vision.offer(1, RGB(Image.new("RGB", (1, 1), (n, 0, 0))))
+            await self.vision.task
+        self.assertEqual(len(self.vision.prepared), 16)
+        self.assertEqual(value, {"image_digest": self.red.digest})
+        self.assertIs(self.vision.select([self.red], {})[0], self.red)
 
-    async def test_referenced_image_survives_until_first_token(self):
-        self.embed.capacity = 1
+    async def test_predictions_are_private_to_each_session(self):
         self.vision.offer(1, self.red)
         await self.vision.task
         self.vision.finish(None)
-        self.assertEqual(await self.vision.select([self.red], {}), "embed")
-        self.vision.begin([self.red])
-        self.vision.offer(1, self.green)
-        await asyncio.sleep(0)
-        self.assertEqual(self.embed.uploaded, [self.red.digest])
-        self.vision.offer(1, self.blue)
-        self.vision.consumed()
-        await self.vision.task
-        self.assertEqual(self.embed.uploaded, [self.red.digest, self.blue.digest])
+        other = VisualPipeline("overlap", self.vision.prepare)
+        self.assertIs(other.select([self.red], {})[0], self.red)
+        self.assertIsNot(self.vision.select([self.red], {})[0], self.red)
 
-    async def test_resume_releases_pre_pause_predictions_without_dropping_context(self):
-        from agent.persistent import ActionSession
-        model = self.vision.pixels.model
-        session = ActionSession(model, None, "")
-        session.window.used = 50
-        await self.hold_prediction(self.red)
-        self.vision.offer(1, self.blue)
-        self.vision.finish(None)
-        self.assertTrue(await session.resume())
-        self.assertEqual(session.window.used, 50)
-        self.assertIsNotNone(self.embed.close_code)
-        self.assertFalse(self.vision.pending)
-        self.assertEqual(self.embed.uploaded, [self.red.digest])
-
-    async def test_uploading_changed_display_preserves_both_requested_keys_in_full_ring(self):
-        self.pixels.capacity = 2
-        await self.vision.select([self.red, self.blue], {})
-        # Inserting green evicts red, which the current observation also needs.
-        self.assertEqual(await self.vision.select([self.red, self.green], {}), "pixels")
-        self.assertEqual(set(self.vision.pixels.entries), {self.red.digest, self.green.digest})
-        self.assertEqual(set(self.pixels.uploaded[-2:]), {self.red.digest, self.green.digest})
-
-    async def test_corrupt_prediction_is_discarded_and_demand_still_works(self):
-        self.embed.bad_digest = True
+    async def test_prediction_failure_falls_back_to_the_current_image(self):
+        self.vision.prepare = AsyncMock(side_effect=RuntimeError("mock failed encoder"))
         with self.assertLogs(level="WARNING"):
             self.vision.offer(1, self.red)
             await self.vision.task
         self.vision.finish(None)
-        self.assertIsNotNone(self.embed.close_code)
         stats = {}
-        self.assertEqual(await self.vision.select([self.red], stats), "pixels")
+        self.assertIs(self.vision.select([self.red], stats)[0], self.red)
         self.assertEqual(stats["vision_errors"], 1)
-        self.assertEqual(self.pixels.uploaded, [self.red.digest])
+        self.vision.select([self.blue], stats)
+        self.assertEqual(stats["vision_errors"], 0)
 
-    async def test_clear_cancels_upload_and_releases_both_rings(self):
-        await self.vision.select([self.red], {})
+    async def test_clear_cancels_pending_work_and_discards_prepared_images(self):
+        self.vision.offer(1, self.red)
+        await self.vision.task
         await self.hold_prediction(self.green)
         self.vision.offer(1, self.blue)
         task = self.vision.task
         await asyncio.wait_for(self.vision.clear(), 1)
         self.assertTrue(task.cancelled())
-        self.assertIsNotNone(self.embed.close_code)
-        self.assertIsNotNone(self.pixels.close_code)
         self.assertFalse(self.vision.generating)
         self.assertFalse(self.vision.pending)
-        self.assertFalse(self.vision.prepared.entries)
-        self.assertFalse(self.vision.pixels.entries)
-        self.assertEqual(self.embed.uploaded, [self.green.digest])
+        self.assertFalse(self.vision.prepared)
+        self.assertEqual(self.calls, [self.red, self.green])
+        self.vision.begin([])
+        self.assertIs(self.vision.select([self.red], {})[0], self.red)
 
     async def test_overlap_metric_excludes_time_before_language_decode(self):
         with patch("agent.visual.monotonic", return_value=10) as clock:
             await self.hold_prediction(self.blue)
             clock.return_value = 10.008
-            self.embed.release.set()
+            self.release.set()
             await self.vision.task
             self.vision.finish(10.002)
             stats = {}
-            self.assertEqual(await self.vision.select([self.blue], stats), "embed")
+            self.vision.select([self.blue], stats)
         self.assertEqual(stats["vision_encode_ms"], 8)
         self.assertEqual(stats["vision_overlap_ms"], 6)

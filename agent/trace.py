@@ -5,9 +5,8 @@ import json
 from pathlib import Path
 import sys
 
-from gateway.skydive_gateway import image_label
-
 from .loop import PLAN, SUMMARY
+from .persistent import image_label
 from .vision import RGB
 
 

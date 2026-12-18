@@ -11,7 +11,8 @@ from PIL import Image
 
 from agent.loop import SUMMARY
 from agent.memory import Memory
-from agent.persistent import ActionSession, SessionModel
+from agent.persistent import ActionSession
+from agent.remote import SessionModel
 
 
 def card(color):

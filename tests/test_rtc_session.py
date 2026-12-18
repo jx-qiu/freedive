@@ -5,17 +5,18 @@ from contextlib import redirect_stdout
 from functools import partial
 from io import StringIO
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
 
-from aiohttp import ClientSession
+from aiohttp import ClientSession, WSMsgType
 from aiohttp.test_utils import TestServer
 
 from agent.desktop import CLIENT, _launch
 from rtc.client import header, native, options, session
-from server.__main__ import app_for
+from server.service import app_for, serve
 from server.screen import RemoteScreen
 from tests.rtc_probe import check_inputs
 from tests.test_loop import Model
@@ -27,12 +28,21 @@ class RTCSessionTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         token = Path(self.enterContext(tempfile.TemporaryDirectory())) / "rtc.token"
         token.write_text("fixture-only\n")
-        self.server = TestServer(app_for("fixture-only", lambda: self.model))
+        self.modes = []
+        self.model = Model()
+        self.model.model = "scripted"
+
+        def factory(mode):
+            self.modes.append(mode)
+            return self.model
+
+        self.server = TestServer(app_for("fixture-only", factory))
         self.addAsyncCleanup(self.server.close)
         await self.server.start_server()
         url = str(self.server.make_url("/rtc").with_scheme("ws"))
         self.args = options(["--fixture", "--url", url, "--token-file", str(token),
                              "--task", "Check the cards.", "--timeout", "10"])
+        self.args.vision = None
 
     async def test_reject_missing_wrong_and_browser_credentials(self):
         async with ClientSession() as client:
@@ -74,8 +84,15 @@ class RTCSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(proc.stdout.at_eof())
 
     @requires_client
+    async def test_client_can_override_server_vision(self):
+        self.args.vision = "prepare"
+        await self.run_fixture(["done Checked"])
+        self.assertEqual(self.modes, ["overlap", "prepare"])
+
+    @requires_client
     async def test_two_displays_input_receipt_and_post_input_video(self):
         before, after = await self.run_fixture(["cli", "ck 2 400 300\n."], ["done Red and blue"])
+        self.assertEqual(self.modes, ["overlap", "overlap"])
         _, prompt, images = self.model.requests[0]
         self.assertIn("Displays 1=1280x800 2=800x600", prompt)
         for view, size, channel in zip(images, ((1280, 800), (800, 600)), (0, 2), strict=True):
@@ -112,6 +129,7 @@ class RTCSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([call.kwargs["can_resume"] for call in ask.await_args_list], [True, False, False])
         self.assertEqual([m["capture"]["epoch"] for m in turns], [1, 2, 3])
         self.assertEqual(len({m["session"] for m in turns}), 1)
+        self.assertEqual(len(self.modes), 2)  # Metadata and one model across all instructions.
         self.assertIn("Goal: Check again.", self.model.requests[-1][1])
 
     @requires_client
@@ -131,3 +149,86 @@ class RTCSessionTests(unittest.IsolatedAsyncioTestCase):
             await self.run_fixture(reader=reader)
         await asyncio.wait_for(closed.wait(), 2)
         self.assertNotIn("simulated", self.out.getvalue())
+
+
+class ServiceTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        token = self.root / "rtc.token"
+        token.write_text("fixture-only\n")
+        self.enterContext(patch.dict(os.environ, FREEDIVE_TOKEN_FILE=str(token),
+                                     FREEDIVE_PORT="0", clear=True))
+        self.auth = {"Authorization": "Bearer fixture-only"}
+        self.model = Model()
+        self.model.model = "scripted"
+
+    def factory(self, mode):
+        self.mode = mode
+        return self.model
+
+    async def test_host_shutdown_closes_negotiating_peer_and_releases_port(self):
+        state = self.root / "state"
+        key = self.root / "turn"
+        key.write_text("test-shared-key")
+        os.environ.update(FREEDIVE_STATE_DIR=str(state), FREEDIVE_TRACE="1",
+                          FREEDIVE_VISION="pixels", FREEDIVE_TURN="turn:127.0.0.1:3478?transport=tcp",
+                          FREEDIVE_TURN_KEY_FILE=str(key))
+        async with asyncio.timeout(5), ClientSession(headers=self.auth) as client:
+            async with serve(self.factory) as runner:
+                (host, port), = runner.addresses
+                self.assertEqual(host, "127.0.0.1")
+                self.assertEqual(self.mode, "pixels")
+                self.assertTrue(state.is_dir())
+                socket = await client.ws_connect(f"ws://{host}:{port}/rtc")
+                config = await socket.receive_json()
+                self.assertEqual(config["relay"]["urls"], os.environ["FREEDIVE_TURN"])
+                self.assertTrue(config["trace"])
+                self.assertTrue(config["persistent"])
+            self.assertIn((await socket.receive()).type, (WSMsgType.CLOSED, WSMsgType.CLOSE))
+            await socket.close()
+            os.environ["FREEDIVE_PORT"] = str(port)
+            async with serve(self.factory) as again:
+                self.assertEqual(again.addresses, [(host, port)])
+
+    async def test_bind_failure_does_not_disrupt_running_host(self):
+        async with serve(self.factory) as runner:
+            (host, port), = runner.addresses
+            os.environ["FREEDIVE_PORT"] = str(port)
+            with self.assertRaises(OSError):
+                async with serve(self.factory):
+                    self.fail("Second listener started on the same port")
+            async with ClientSession(headers=self.auth) as client:
+                async with client.get(f"http://{host}:{port}/info") as result:
+                    self.assertEqual(await result.json(), dict(model="scripted", trace=False, persistent=False))
+
+    @requires_client
+    async def test_shutdown_cancels_active_generation(self):
+        generating, closed = asyncio.Event(), asyncio.Event()
+
+        async def stream(*args, **kwargs):
+            try:
+                generating.set()
+                yield "press "
+                await asyncio.Future()
+            finally:
+                closed.set()
+
+        with patch.object(Model, "stream", stream), redirect_stdout(StringIO()) as output:
+            async with asyncio.timeout(8):
+                async with serve(self.factory) as runner:
+                    (host, port), = runner.addresses
+                    args = options(["--fixture", "--url", f"ws://{host}:{port}/rtc", "--task", "Test"])
+                    client = asyncio.create_task(session(args, metrics=StringIO()))
+                    await generating.wait()
+                self.assertTrue(closed.is_set())
+                with self.assertRaises(ConnectionError):
+                    await client
+            self.assertNotIn("simulated", output.getvalue())
+
+    async def test_invalid_configuration_fails_before_listening(self):
+        for key, value in (("FREEDIVE_PORT", "65536"), ("FREEDIVE_VISION", "unknown"),
+                           ("FREEDIVE_TRACE", "1"), ("FREEDIVE_TRACE", "typo"),
+                           ("FREEDIVE_TURN", "turn:127.0.0.1:3478")):
+            with self.subTest(key=key), patch.dict(os.environ, {key: value}), self.assertRaisesRegex(ValueError, key):
+                async with serve(self.factory):
+                    self.fail("Invalid settings allowed")

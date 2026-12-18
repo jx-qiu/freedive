@@ -19,7 +19,7 @@ from agent.actions import parse
 from agent.desktop import Desktop
 from agent.loop import Agent, Assistance
 from agent.memory import Memory
-from agent.persistent import SessionModel
+from agent.remote import SessionModel
 from agent.vision import View
 from . import desk, file_tasks, studio, workspace
 from .workspace import TASKS, Workspace

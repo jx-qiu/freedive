@@ -1,8 +1,7 @@
-"""Run one freedive agent per authenticated WebRTC connection, next to vLLM."""
-import argparse
+"""Host one agent per authenticated WebRTC session on the caller's event loop."""
 import asyncio
 import base64
-from contextlib import aclosing, closing
+from contextlib import aclosing, asynccontextmanager, closing
 import hashlib
 import hmac
 import logging
@@ -16,18 +15,18 @@ from aiortc import MediaStreamError
 
 from agent.loop import Agent
 from agent.memory import Memory
-from agent.persistent import SessionModel
 from agent.trace import RunTrace
-from agent.visual import VisualPipeline
 from rtc.link import Link
 from rtc.media import decode_meta
 from .screen import RemoteScreen
 
+VISION_MODES = ("pixels", "prepare", "overlap")
+
 
 class Session:
-    def __init__(self, link, model, state_dir, trace):
+    def __init__(self, link, state_dir, trace):
         self.link = link
-        self.model = model
+        self.model = None
         self.state_dir = state_dir
         self.trace = trace
         self.screen = self.agent = None
@@ -80,14 +79,14 @@ class Session:
                 elif msg["op"] == "quit":
                     return
 
-    async def run(self):
+    async def run(self, model_factory, default_vision):
         start = await self.link.read()
         if start["op"] != "start" or not start["goal"]:
             raise ValueError("Missing initial instruction")
-        if mode := start.get("vision"):
-            if mode not in ("pixels", "prepare", "overlap"):
-                raise ValueError("Unknown visual input mode")
-            self.model.vision = VisualPipeline(self.model, mode)
+        mode = start.get("vision") or default_vision
+        if mode not in VISION_MODES:
+            raise ValueError("Unknown visual input mode")
+        self.model = model_factory(mode)
         vision = self.model.vision
         self.screen = RemoteScreen(self.send, execute=start["execute"], fixture=start.get("fixture", False),
                                    on_frame=vision.offer if vision else None)
@@ -119,36 +118,54 @@ class Session:
                     self.model.trace.flush_metrics(self.agent.metrics)
 
 
-def app_for(token, model_factory, *, state_dir=None, trace=False, turn=None, turn_key=None):
+def app_for(token, model_factory, *, vision="overlap", state_dir=None, trace=False, turn=None, turn_key=None):
     if not token:
         raise ValueError("An RTC access token is required")
+    if vision not in VISION_MODES:
+        raise ValueError("FREEDIVE_VISION must be pixels, prepare or overlap")
+    if bool(turn) != bool(turn_key):
+        raise ValueError("Supply FREEDIVE_TURN and FREEDIVE_TURN_KEY_FILE together")
+    if trace and not state_dir:
+        raise ValueError("FREEDIVE_TRACE requires FREEDIVE_STATE_DIR")
     app = web.Application()
+    settings = dict(model=model_factory(vision).model, trace=trace, persistent=bool(state_dir))
+    active = set()
+
+    async def shutdown(app):
+        # Stop even a peer still negotiating or waiting on its first frame.
+        for task in active:
+            task.cancel()
+        await asyncio.gather(*active, return_exceptions=True)
 
     def authenticate(request):
         if "Origin" in request.headers or not hmac.compare_digest(
                 request.headers.get("Authorization", ""), "Bearer " + token):
             raise web.HTTPUnauthorized()
 
-    def settings(model):
-        return dict(model=model.model, trace=trace, persistent=bool(state_dir))
-
     async def info(request):
         authenticate(request)
-        return web.json_response(settings(model_factory()))
+        return web.json_response(settings)
 
     async def connect(request):
         authenticate(request)
+        handler = asyncio.current_task()
+        active.add(handler)
+        try:
+            return await negotiate(request)
+        finally:
+            active.discard(handler)
+
+    async def negotiate(request):
         ws = web.WebSocketResponse(heartbeat=15)
         await ws.prepare(request)
-        model = model_factory()
         relay = None
         if turn:
             user = f"{int(time.time()) + 86400}:{secrets.token_hex(8)}"
             password = hmac.digest(turn_key.encode(), user.encode(), hashlib.sha1)
             relay = dict(urls=turn, username=user, credential=base64.b64encode(password).decode())
-        await ws.send_json(dict(relay=relay, **settings(model)))
+        await ws.send_json(dict(relay=relay, **settings))
         async with aclosing(Link()) as link:
-            session = Session(link, model, state_dir, trace)
+            session = Session(link, state_dir, trace)
 
             @link.pc.on("track")
             def track_added(track):
@@ -157,45 +174,42 @@ def app_for(token, model_factory, *, state_dir=None, trace=False, turn=None, tur
             try:
                 async with asyncio.timeout(30):
                     await link.signal(ws, offer=False)
-                await link.run(ws, session.run(), *(session.video(t) for t in session.media.values()))
+                await link.run(ws, session.run(model_factory, vision),
+                               *(session.video(t) for t in session.media.values()))
             except (ConnectionError, MediaStreamError):
                 pass
             except Exception as error:
                 logging.warning("RTC session failed (%s)", type(error).__name__)
         return ws
 
+    app.on_shutdown.append(shutdown)
     app.router.add_get("/info", info)
     app.router.add_get("/rtc", connect)
     return app
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--port", type=int, default=8100)
-    parser.add_argument("--token-file", type=Path, default=Path(os.getenv("FREEDIVE_TOKEN_FILE") or ".state/rtc.token"))
-    parser.add_argument("--base-url", default=os.getenv("SKYDIVE_BASE_URL") or "http://127.0.0.1:8000/v1")
-    parser.add_argument("--model", default=os.getenv("SKYDIVE_MODEL") or "DeepSeek-V4.1-Flash-1214")
-    parser.add_argument("--state-dir", type=Path, help="persist task memory here, otherwise keep it in RAM")
-    parser.add_argument("--trace", action="store_true", help="save server-side images and requests in --state-dir")
-    parser.add_argument("--vision", choices=("pixels", "prepare", "overlap"), default="overlap",
-                        help="direct RGB, background CPU patches, or concurrent GPU vision encoding (default: %(default)s)")
-    parser.add_argument("--turn", help="client TURN URI, e.g. turn:127.0.0.1:3478?transport=tcp")
-    parser.add_argument("--turn-key-file", type=Path, help="TURN REST shared secret, server only")
-    args = parser.parse_args()
-    if bool(args.turn) != bool(args.turn_key_file):
-        parser.error("Supply --turn and --turn-key-file together")
-    if args.trace and not args.state_dir:
-        parser.error("--trace requires --state-dir")
-    if args.state_dir:
-        args.state_dir.mkdir(parents=True, exist_ok=True)
-    key = os.getenv(os.getenv("SKYDIVE_API_KEY_ENV") or "SKYDIVE_API_KEY")
-    app = app_for(args.token_file.read_text().strip(),
-                  lambda: SessionModel(args.base_url, args.model, key, vision=args.vision),
-                  state_dir=args.state_dir, trace=args.trace, turn=args.turn,
-                  turn_key=args.turn_key_file.read_text().strip() if args.turn else None)
-    web.run_app(app, host="127.0.0.1", port=args.port, access_log=None)
-
-
-if __name__ == "__main__":
-    os.umask(0o077)
-    main()
+@asynccontextmanager
+async def serve(model_factory):
+    """Start and stop signaling without installing process-wide signal handlers."""
+    token = Path(os.environ["FREEDIVE_TOKEN_FILE"]).read_text().strip()
+    port = int(os.getenv("FREEDIVE_PORT", "8100"))
+    if not 0 <= port <= 65535:
+        raise ValueError("Invalid FREEDIVE_PORT")
+    trace = os.getenv("FREEDIVE_TRACE", "0")
+    if trace not in ("0", "1"):
+        raise ValueError("FREEDIVE_TRACE must be 0 or 1")
+    state = os.getenv("FREEDIVE_STATE_DIR")
+    state_dir = Path(state) if state else None
+    key = os.getenv("FREEDIVE_TURN_KEY_FILE")
+    app = app_for(token, model_factory, vision=os.getenv("FREEDIVE_VISION") or "overlap",
+                  state_dir=state_dir, trace=trace == "1", turn=os.getenv("FREEDIVE_TURN"),
+                  turn_key=Path(key).read_text().strip() if key else None)
+    if state_dir:
+        state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    runner = web.AppRunner(app, access_log=None, handler_cancellation=True)
+    try:
+        await runner.setup()
+        await web.TCPSite(runner, "127.0.0.1", port).start()
+        yield runner
+    finally:
+        await runner.cleanup()
