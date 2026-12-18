@@ -147,7 +147,9 @@ class DirectRendererTests(unittest.IsolatedAsyncioTestCase):
             for value in feature.values():
                 self.assertTrue(value.field.keep_on_cpu)
                 self.assertTrue(value.skip_mm_cache)
+        self.assertGreaterEqual(self.engine.transfer.pop("vision_publish_ms"), 0)
         self.assertEqual(self.engine.transfer, {"vision_devices": [(3, 7), (1, 5), (3, 7)],
+                                                "vision_tokens": 40,
                                                 "gpu_embedding_bytes": 40 * 128,
                                                 "gpu_descriptor_bytes": 120})
         await self.render([None], [], first=False)
@@ -231,6 +233,20 @@ class BackendTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await vision.select([None], stats), [])
         self.assertEqual(stats["vision_path"], "unchanged")
 
+    async def test_demand_encodes_only_selected_unique_misses(self):
+        prepare = AsyncMock(return_value=("span", 3))
+        vision = VisualPipeline("demand", prepare)
+        vision.begin([])
+        vision.offer(1, RGB(Image.new("RGB", (2, 1), "red")))
+        self.assertFalse(vision.generating)
+        self.assertIsNone(vision.task)
+        stats = {}
+        self.assertEqual(await vision.select([self.card, None, self.card], stats), ["span", "span"])
+        self.assertEqual(stats["vision_ready"], 0)
+        self.assertEqual(await vision.select([self.card], stats), ["span"])
+        self.assertEqual(stats["vision_ready"], 1)
+        prepare.assert_awaited_once_with(self.card)
+
     async def test_encoder_lifetime_and_transfers_stay_on_one_background_thread(self):
         events = []
         result = embedding(1, 3)
@@ -278,7 +294,7 @@ class BackendTests(unittest.IsolatedAsyncioTestCase):
 
         with patch.object(visual, "Encoder", return_value=Mock(encode=encode)):
             async with visual.encoder_pool(state):
-                clients = [visual.pipeline(state, "overlap") for _ in range(4)]
+                clients = [visual.pipeline(state, "demand") for _ in range(4)]
                 frames = [SimpleNamespace(native=i, digest=str(i % 4)) for i in range(16)]
                 groups = await asyncio.gather(*(client.select(frames[i * 4:i * 4 + 4], {})
                                                 for i, client in enumerate(clients)))

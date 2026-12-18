@@ -40,6 +40,8 @@ def verify(rows, click, change_seq):
     observed = False
     previous = {}
     for row in rows:
+        if row["vision_mode"] == "demand" and (row["speculative_bytes"] or row["vision_overlap_ms"]):
+            raise RuntimeError("Demand mode performed speculative encoding")
         capture = row["capture"]
         if row["backend"] != "embedded" or capture.get("gpu_displays") != 2:
             raise RuntimeError(f"Turn {row['turn']} did not decode both displays on GPU")
@@ -101,7 +103,7 @@ async def probe():
         # The two post-click P-frames can also land on different turns.
         link.send(dict(op="start", epoch=1, task=secrets.token_hex(8), goal=TASK, displays=layout,
                        execute=True, fixture=True, turns=20, plan=False, budget=12000,
-                       timeout=45, vision="overlap"))
+                       timeout=45, vision=args.vision))
         publish()
         while True:
             try:
@@ -122,7 +124,7 @@ async def probe():
             elif event["op"] == "metrics":
                 row = event["metrics"]
                 rows.append(row)
-                print(f"Turn {row['turn']} · {row.get('vision_path')} · "
+                print(f"Turn {row['turn']} · {row['vision_mode']} · {row.get('vision_path')} · "
                       f"{row['capture'].get('gpu_displays', 0)} GPU displays · "
                       f"encoders {row.get('vision_devices', [])} · "
                       f"{row.get('gpu_descriptor_bytes', 0)} descriptor bytes · "

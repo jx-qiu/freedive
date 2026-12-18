@@ -25,7 +25,7 @@ def state(model_type="deepseek_v41"):
 
 class EmbeddedTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        self.model = EmbeddedModel(state(), "overlap")
+        self.model = EmbeddedModel(state(), "demand")
         self.span = object()
         self.model.vision.prepare = AsyncMock(return_value=(self.span, 3))
         self.addAsyncCleanup(self.model.vision.clear)
@@ -61,8 +61,20 @@ class EmbeddedTests(unittest.IsolatedAsyncioTestCase):
         self.model.vision.prepare.assert_awaited_once_with(self.frame)
         self.engines.assert_called_once()
 
+    async def test_demand_never_predicts_during_multiline_generation(self):
+        vision = self.model.vision
+        self.engine.script = iter(["press a\npress b"])
+        with patch.object(vision, "begin", wraps=vision.begin) as begin:
+            self.assertEqual(await self.ask(), "press a\npress b")
+            begin.assert_not_called()
+        self.assertIsNone(vision.last_decode)
+        self.assertEqual(self.window.diagnostics["vision_mode"], "demand")
+        self.assertEqual(self.window.diagnostics["vision_overlap_ms"], 0)
+        self.assertEqual(self.window.diagnostics["speculative_bytes"], 0)
+
     async def test_only_speculate_after_a_complete_streamed_line(self):
         vision = self.model.vision
+        vision.mode = "overlap"
         gate = asyncio.Queue()
         entered = asyncio.Queue()
 
@@ -89,6 +101,7 @@ class EmbeddedTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_single_line_and_empty_turns_skip_speculation(self):
         vision = self.model.vision
+        vision.mode = "overlap"
         with patch.object(vision, "begin", wraps=vision.begin) as begin:
             self.assertEqual(await self.ask(), "press a")
             self.assertEqual(await self.ask(), "")
@@ -98,10 +111,7 @@ class EmbeddedTests(unittest.IsolatedAsyncioTestCase):
         second = object()
         vision = self.model.vision
         vision.prepare.side_effect = [(self.span, 3), (second, 7)]
-        vision.begin([])
-        vision.offer(1, self.frame)
-        await vision.task
-        vision.finish(None)
+        await vision.select([self.frame], {})
         await self.ask()
         self.assertEqual(self.window.diagnostics["vision_path"], "embed")
         self.assertEqual(self.window.diagnostics["vision_ready"], 1)
@@ -193,8 +203,12 @@ class EmbeddedTests(unittest.IsolatedAsyncioTestCase):
 
         @asynccontextmanager
         async def agent(factory, *, default_vision):
-            self.assertEqual(default_vision, "overlap")
-            self.assertEqual(factory(default_vision).model, "test")
+            self.assertEqual(default_vision, "demand")
+            for mode in (default_vision, "overlap"):
+                model = factory(mode)
+                self.assertEqual(model.model, "test")
+                self.assertIsNotNone(model.video_decoder)
+                self.assertEqual(model.vision.speculative, mode == "overlap")
             for mode in ("pixels", "prepare"):
                 with self.assertRaisesRegex(ValueError, mode):
                     factory(mode)
@@ -229,7 +243,7 @@ class EmbeddedTests(unittest.IsolatedAsyncioTestCase):
         async def agent(factory, *, default_vision):
             self.assertEqual(default_vision, "pixels")
             self.assertEqual(factory(default_vision).vision.mode, "pixels")
-            for mode in ("prepare", "overlap"):
+            for mode in ("prepare", "demand", "overlap"):
                 with self.assertRaisesRegex(ValueError, mode):
                     factory(mode)
             yield

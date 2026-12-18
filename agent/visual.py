@@ -1,4 +1,4 @@
-"""Encode selected displays in parallel and speculate one image at a time."""
+"""Encode selected displays in parallel, optionally predicting frames during generation."""
 import asyncio
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
@@ -8,6 +8,9 @@ from time import monotonic
 
 from .persistent import GatewayError
 from .vision import ModelImage
+
+GPU_VISION_MODES = ("demand", "overlap")
+VISION_MODES = (*GPU_VISION_MODES, "pixels")
 
 
 @dataclass(frozen=True)
@@ -41,7 +44,13 @@ class VisualPipeline:
         self.failed = 0
         self.background_bytes = 0
 
+    @property
+    def speculative(self):
+        return self.mode == "overlap"
+
     def begin(self, images):
+        if not self.speculative:
+            return
         self.visible = {image.digest for image in images}
         self.generating = True
 
@@ -51,7 +60,7 @@ class VisualPipeline:
         self.pending.clear()
 
     def offer(self, display, image):
-        if not self.generating or self.mode == "pixels":
+        if not self.generating:
             return
         key = image.digest
         if key in self.visible or key in self.inflight or key in self.prepared:
@@ -98,7 +107,7 @@ class VisualPipeline:
         records = {}
         ready = 0
         path = "pixels" if selected else "unchanged"
-        if keys and self.mode == "overlap":
+        if keys and self.mode in GPU_VISION_MODES:
             # Pin hits before new encodes can evict them. Submit every unique
             # miss before waiting, even when a prediction is still running.
             records = {key: self.prepared[key] for key in keys if key in self.prepared}
@@ -125,7 +134,7 @@ class VisualPipeline:
                 # Count only work guaranteed to fit inside the previous text stream.
                 outside_ms = (max(0, lo - entry.start) + max(0, entry.end - hi)) * 1000
                 overlap += max(0, min(entry.encode_ms, entry.prepare_ms) - outside_ms)
-        stats.update(vision_path=path, speculative_bytes=self.background_bytes,
+        stats.update(vision_mode=self.mode, vision_path=path, speculative_bytes=self.background_bytes,
                      vision_wait_ms=round((monotonic() - start) * 1000, 2),
                      vision_encode_ms=round(sum(r.encode_ms for r in records.values()), 2),
                      vision_prepare_ms=round(sum(r.prepare_ms for r in records.values()), 2),

@@ -76,7 +76,7 @@ async def main(model, repeats):
         # Fresh sessions bypass prediction caches. Multiple sessions share a dispatch wave.
         selected = images[offset:] + images[:offset]
         reference = expected[offset:] + expected[:offset]
-        sessions = [pipeline(state, "overlap").select(selected[i:min(i + 3, size)], {})
+        sessions = [pipeline(state, "demand").select(selected[i:min(i + 3, size)], {})
                     for i in range(0, size, 3)]
         start = perf_counter()
         groups = await asyncio.gather(*sessions)

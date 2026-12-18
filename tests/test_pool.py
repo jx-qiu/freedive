@@ -178,5 +178,6 @@ class PoolTests(unittest.IsolatedAsyncioTestCase):
         self.rpc.assert_awaited_with("freedive_detach")
         self.buffer.close.assert_called_once()
         self.assertIsNone(state.freedive_pool)
-        with self.assertRaisesRegex(ValueError, "worker-extension"):
-            EmbeddedModel(state, "overlap")
+        for mode in ("demand", "overlap"):
+            with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, "worker-extension"):
+                EmbeddedModel(state, mode)

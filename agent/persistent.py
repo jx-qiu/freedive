@@ -147,6 +147,7 @@ class InferenceWindow:
         self.diagnostics = {"backend": self.model.backend, "text_source": "none", "event_types": {}}
         request = None
         visual = self.model.vision if images else None
+        speculate = visual is not None and visual.speculative
         first_token = None
         status = "failed"
         start = monotonic()
@@ -184,12 +185,12 @@ class InferenceWindow:
                     elapsed = round((monotonic() - start) * 1000)
                     self.diagnostics.setdefault("first_event_ms", elapsed)
                     if event["type"] == "delta":
-                        if first_token is None:
-                            first_token = monotonic()
-                        # A line can reach the desktop before EOS. Until then
-                        # leave the GPUs to prefill and the first command.
-                        if visual and not visual.generating and "\n" in event["text"]:
-                            visual.begin(images)
+                        if speculate:
+                            if first_token is None:
+                                first_token = monotonic()
+                            # Only a complete line can reach the desktop before EOS.
+                            if not visual.generating and "\n" in event["text"]:
+                                visual.begin(images)
                         if request:
                             request.output.append(event["text"])
                         first = self.diagnostics.setdefault("ttft_ms", elapsed)
@@ -225,7 +226,7 @@ class InferenceWindow:
             raise GatewayError("Persistent inference failed. Check the inference service log "
                                 f"({type(error).__name__})") from None
         finally:
-            if visual:
+            if speculate:
                 visual.finish(first_token)
             if request:
                 await request.finish(status)

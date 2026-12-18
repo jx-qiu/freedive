@@ -4,15 +4,23 @@ The Mac sends H.264 video to the [WebSocket service](../server/service.py) insid
 
 ## Choose a mode
 
-Run `make live` with `FREEDIVE_VISION` unset. The server selects the path from the checkpoint. DeepSeek uses `overlap` with NVDEC and sequence-parallel vision inference. Hy4 Flash uses `pixels` with CPU decoding and vLLM's native image processor. An explicit setting must match the server's model. Both use the same action protocol, image numbering and coordinates. The [synthetic probes](#verify-the-path) use simulated inputs.
+Leave `FREEDIVE_VISION` unset to follow the server. The checkpoint determines the default. A client override applies to one session.
 
-## Follow one frame in overlap mode
+| Checkpoint | Mode | When images are encoded |
+| --- | --- | --- |
+| DeepSeek | `demand` (default) | Encode just the selected images missing from the session cache at each turn boundary. Video decoding and display preparation continue during replies. |
+| DeepSeek | `overlap` (opt-in) | Also encode candidate frames while the model generates a reply. This can reduce the next turn's wait but competes with text generation for GPU time. |
+| Hy4 Flash | `pixels` | Decode video on the CPU and send selected RGB views to vLLM's native image processor. |
+
+Use `make live FREEDIVE_VISION=overlap` to try speculative vision encoding on DeepSeek. Both DeepSeek modes use NVDEC and the same sequence-parallel vision tower. The setting leaves language-model decoding unchanged.
+
+## Follow one DeepSeek frame
 
 1. Each [WebSocket session](../server/service.py) keeps a decoder per display. The CPU receives compressed H.264 packets and metadata. [NVDEC](../gateway/video.py) produces a CUDA NV12 surface for each complete access unit. The Mac encoder disables frame reordering, so one decoded frame corresponds to one set of timestamps and input receipts.
 2. DLPack exposes the surface to PyTorch. A Triton kernel converts the Mac's video-range input to RGB in separate GPU storage before the decoder recycles its surface. The conversion uses BT.601 for the untagged VideoToolbox and test streams. Alternative color matrices, HDR and streams with B-frames are outside this input format.
 3. [RemoteScreen](../server/screen.py) keeps the latest arrival and any selected snapshot for each display. A separate CUDA stream per display resizes the model view, makes inspection crops and computes change-detection thumbnails. It can run while an earlier frame is in the vision transformer. The display publishes completed views to other streams. A heartbeat can reuse the prepared view. For fresh captures, exact GPU comparison allows the previous view identity to be reused when the scaled pixels match. The latest native pixels remain available for inspection. Only scalar equality and change measurements return to the CPU.
-4. The [image processor](../gateway/preprocess.py) implements the checkpoint's resize rules, bicubic filtering, padding, normalization and patch layout on CUDA. The [vision tower](../gateway/tower.py) projects the BF16 patches into language-model embeddings.
-5. Once a reply has streamed a complete line, the [agent](../agent/visual.py) can encode new frames while the reply continues. This keeps speculative vision work off the GPUs during prefill and first-command generation. The agent queues at most one new candidate per display and caches up to 16 prepared results per session. At selection it reuses matching entries and joins matching work in progress. At most one image per session is encoded speculatively at a time. The first observation and later misses submit all distinct required images together. A shared queue schedules images from all sessions together. The prompt keeps display order even when encodes finish out of order. Each session owns its own cache.
+4. The [agent](../agent/visual.py) selects views, reuses matching embeddings from its 16-entry session cache and submits all distinct misses together. A shared queue schedules images across sessions. Only in `overlap` mode can a session start encoding early, after the first complete reply line. It keeps one pending candidate per display, encodes one speculative image at a time and joins matching work in progress at selection.
+5. The [image processor](../gateway/preprocess.py) implements the checkpoint's resize rules, bicubic filtering, padding, normalization and patch layout on CUDA. The [vision tower](../gateway/tower.py) projects the BF16 patches into language-model embeddings. The prompt preserves display order even when encodes finish out of order.
 6. The [DeepSeek adapter](../gateway/deepseek.py) applies the chat template and the [gateway](../gateway/visual.py) hands the workers a descriptor for each selected image. Tokenization, scheduling and actions still run on the CPU. With `FREEDIVE_TRACE=1` the diagnostic writer also downloads model views to create JPEGs. Tracing is off by default.
 
 ## Server requirements
@@ -51,7 +59,7 @@ python -m tests.gpu_ipc_probe 0 1
 
 The video check compares CPU and GPU decode plus view preparation on a keyframe and 11 predictive frames at two sizes. It checks colors, historical views and close-ups, then compares parallel display views, thumbnails and crops to serial results. The sequence check compares ordered embeddings from concurrent sessions with serial cuDNN results, including uneven patch grids and a batch twice the size of the pool. It measures the cost of switching group widths by timing each batch twice, first after a different width, then at the same width. The preprocessing check compares patches and image spans against the vLLM reference. The IPC check verifies exact BF16 transfers to worker processes on GPUs 0 and 1. Omit the device list to check every visible GPU.
 
-From a [connected Mac](websocket.md), run `make doctor` to check the Mac and the server using the native Swift fixture. For a deeper check, `make gpu-probe` verifies GPU inference on two synthetic displays from the initial keyframes through a pair of changed P-frames. Use `make motion` for one screen that changes during a long reply. These commands simulate input. Their end-to-end checks also depend on the model following the task instructions.
+From a [connected Mac](websocket.md), run `make doctor` to check the Mac and server using the native Swift fixture. `make motion` checks a color change after a simulated click. On DeepSeek, `make gpu-probe` checks two synthetic displays from the initial keyframes through a pair of changed P-frames. Both probes follow the selected mode and check for zero speculative work in `demand`. Run `make motion FREEDIVE_VISION=overlap` to verify that encoding the changed frame overlapped the prior reply. These checks depend on the model following the task instructions.
 
 ## GPU group switching on Taiji
 
@@ -100,7 +108,8 @@ In a separate server test, preparing one decoded 2560 × 1600 H.264 frame as a 1
 ## Read the metrics
 
 - `gpu_embedding_bytes` counts the selected BF16 payload and `gpu_descriptor_bytes` counts the descriptor and grid fields. Both exclude other prompt data. Cache hits can reduce actual device traffic. `gpu_buffer_full` marks a window that reached its GPU capacity.
-- For WebSocket sessions, `backend` is `embedded`. `speculative_bytes` counts RGB bytes processed by completed background work.
+- `vision_mode` reports the session setting. `speculative_bytes` counts RGB bytes processed by completed background encodes. In `demand` mode both `speculative_bytes` and `vision_overlap_ms` should be zero.
+- On turns that submit DeepSeek embeddings, `vision_tokens` counts the exact visual tokens in this update. `vision_publish_ms` measures time spent publishing these embeddings to the shared GPU buffer within `render_ms`. See [engine timings](development.md#find-the-source-of-a-delay) for what happens after rendering.
 - `capture.gpu_displays` counts displays decoded and prepared on GPU. `capture.prepared_displays` counts display views ready when selected. `capture.prepare_ms` measures the remaining wait for those views.
 - `vision_devices` lists the GPU IDs for each submitted embedding as a list of lists in prompt order. Cached images retain their original group. Unchanged slots have no embedding.
 - `vision_path` identifies `pixels`, `embed` or `unchanged`. `vision_ready` counts slots already cached when selection began. `vision_wait_ms` includes time waiting for any outstanding or on-demand work.

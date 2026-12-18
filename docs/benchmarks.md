@@ -20,7 +20,7 @@ export FREEDIVE_URL=ws://192.0.2.10
 make doctor
 ```
 
-Direct Python commands use your shell environment. Only Make reads `local.mk`. Both runners accept `--url` and `--vision`. Leave `FREEDIVE_VISION` unset to follow the server. To require a specific [vision mode](vision.md#choose-a-mode), use `--vision pixels` for Hy4 Flash or `--vision overlap` for DeepSeek.
+Direct Python commands use your shell environment. Only Make reads `local.mk`. Both runners accept `--url` and `--vision`. Leave `FREEDIVE_VISION` unset to follow the server. To fix the [vision mode](vision.md#choose-a-mode) across runs, use `--vision demand` (default) or `--vision overlap` for DeepSeek, or `--vision pixels` for Hy4 Flash.
 
 ## Offscreen WebKit
 
@@ -116,5 +116,6 @@ These reports describe earlier revisions. **There is no published 28-task score 
 | How often did the agent finish a task correctly? | [Mac and WebKit results](reports/mac-and-webkit.md) |
 | Why can a correct page still count as a failure? | [Original dashboard study](reports/dashboard.md) |
 | How did persistent sessions affect task time? | [Six WebKit tasks](reports/sessions.md) |
+| Where does time go before the first token? | [Prefill measurements and synthetic probe](reports/prefill.md) |
 | How long did the agent wait for a fresh image? | [Safari capture latency](reports/safari-latency.md) |
 | How did another agent perform on the same pages? | [Freefall comparison](reports/freefall.md) |

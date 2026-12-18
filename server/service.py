@@ -13,11 +13,10 @@ import av
 from agent.loop import Agent
 from agent.memory import Memory
 from agent.trace import RunTrace
+from agent.visual import VISION_MODES
 from transport.link import PROTOCOL_VERSION, WS_PROTOCOL, Link, receive, run
 from transport.media import Frames, unpack
 from .screen import RemoteScreen
-
-VISION_MODES = ("pixels", "overlap")
 
 
 class SoftwareDecoder:
@@ -114,7 +113,7 @@ class Session:
                     self.agent.flush_metrics()
                 elif msg["op"] == "paused":
                     screen.suspend(msg.get("reason"))
-                    if self.model.vision:
+                    if self.model.vision and self.model.vision.speculative:
                         self.model.vision.finish(None)
                     await self.clear_video()
 
@@ -128,7 +127,7 @@ class Session:
         self.model = model_factory(mode)
         vision = self.model.vision
         self.screen = RemoteScreen(self.send, execute=start["execute"], fixture=start.get("fixture", False),
-                                   on_frame=vision.offer if vision else None)
+                                   on_frame=vision.offer if vision and vision.speculative else None)
         task = start["task"]
         session = secrets.token_hex(8)
         if self.trace:
@@ -152,9 +151,9 @@ class Session:
                     self.model.trace.flush_metrics(self.agent.metrics)
 
 
-def app_for(model_factory, *, vision="overlap", state_dir=None, trace=False):
+def app_for(model_factory, *, vision="demand", state_dir=None, trace=False):
     if vision not in VISION_MODES:
-        raise ValueError("FREEDIVE_VISION must be pixels or overlap")
+        raise ValueError(f"FREEDIVE_VISION must be one of {', '.join(VISION_MODES)}")
     if trace and not state_dir:
         raise ValueError("FREEDIVE_TRACE requires FREEDIVE_STATE_DIR")
     app = web.Application()
@@ -194,7 +193,7 @@ def app_for(model_factory, *, vision="overlap", state_dir=None, trace=False):
 
 
 @asynccontextmanager
-async def serve(model_factory, *, default_vision="overlap"):
+async def serve(model_factory, *, default_vision="demand"):
     """Bind only the agent socket to the selected interface, independently of vLLM."""
     host = os.getenv("FREEDIVE_HOST") or "127.0.0.1"
     port = int(os.getenv("FREEDIVE_PORT", "80"))

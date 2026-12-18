@@ -24,7 +24,7 @@ async def probe():
     args = options(["--fixture", "--task", TASK])
     target = secrets.choice(["blue", "yellow"])
     cards = [keyframe("red"), keyframe(target)]
-    changed, through = False, 0
+    click, through = None, 0
     captured = monotonic()
     metrics = []
 
@@ -34,11 +34,11 @@ async def probe():
             seq += 1
             link.push(dict(display=11, epoch=1, seq=seq, captured=captured, confirmed=monotonic(),
                             through=through, held=[], pending=0, key=True, cursor=[11, 400, 300]),
-                       cards[int(changed)])
+                       cards[int(click is not None)])
             await asyncio.sleep(.05)
 
     async def controls(link):
-        nonlocal changed, captured, through
+        nonlocal click, captured, through
         link.send(dict(op="start", epoch=1, task=secrets.token_hex(8), goal=TASK,
                        displays=[dict(id=11, shotWidth=800, shotHeight=600)],
                        execute=True, fixture=True, turns=6, plan=False, budget=12000,
@@ -47,8 +47,8 @@ async def probe():
             event = await link.messages.get()
             if event["op"] == "input":
                 line = event["line"]
-                if line == "click 400 300" and not changed:
-                    changed = True
+                if line == "click 400 300" and click is None:
+                    click = event["id"]
                 elif not line.startswith("move "):
                     raise RuntimeError(f"Unexpected simulated command {line!r}")
                 through = event["id"]
@@ -63,7 +63,7 @@ async def probe():
             elif event["op"] == "pause":
                 result = event["message"]
                 print(result)
-                if not changed or event["status"] != "finished" or target not in result.lower():
+                if click is None or event["status"] != "finished" or target not in result.lower():
                     raise RuntimeError("The model did not verify the changed card")
                 break
 
@@ -71,11 +71,15 @@ async def probe():
         await link.run(controls(link), video(link))
     if not metrics or any(m["backend"] != "embedded" for m in metrics):
         raise RuntimeError("Expected the embedded inference backend")
-    mode = args.vision or ("pixels" if metrics[0]["vision_path"] == "pixels" else "overlap")
-    if mode == "overlap":
-        if not any(m.get("vision_path") == "embed" and m["vision_overlap_ms"] > 0
-                   and m["capture"]["through"]["11"] >= through for m in metrics):
-            raise RuntimeError("No matching post-click frame was prepared during token generation")
+    mode = metrics[0]["vision_mode"]
+    path = "pixels" if mode == "pixels" else "embed"
+    changed = [m for m in metrics if m["vision_path"] == path and m["capture"]["through"]["11"] >= click]
+    if not changed:
+        raise RuntimeError("No matching post-click frame reached the model")
+    if mode == "demand" and any(m["speculative_bytes"] or m["vision_overlap_ms"] for m in metrics):
+        raise RuntimeError("Demand mode performed speculative encoding")
+    if mode == "overlap" and not any(m["vision_overlap_ms"] > 0 for m in changed):
+        raise RuntimeError("No matching post-click frame was prepared during token generation")
     print(f"Verified red → {target} through embedded {mode}.")
 
 

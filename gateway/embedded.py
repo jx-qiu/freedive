@@ -4,6 +4,7 @@ from contextlib import asynccontextmanager
 import logging
 
 from agent.persistent import GatewayError, InferenceModel
+from agent.visual import GPU_VISION_MODES
 from server.service import serve
 from .pool import gpu_pool
 from .skydive_gateway import Engine, adapter_for, serve_session
@@ -25,9 +26,10 @@ def with_agent(lifespan):
             app.state.freedive_adapter = adapter
             modes = adapter.VISION_MODES  # The adapter lists its default first.
             worker = app.state.vllm_config.parallel_config.worker_extension_cls
-            if "overlap" in modes and worker != "gateway.worker.VisionWorker":
+            uses_gpu = any(mode in GPU_VISION_MODES for mode in modes)
+            if uses_gpu and worker != "gateway.worker.VisionWorker":
                 raise ValueError(f"{adapter.MODEL_TYPE} requires --worker-extension-cls gateway.worker.VisionWorker")
-            if "overlap" not in modes and worker == "gateway.worker.VisionWorker":
+            if not uses_gpu and worker == "gateway.worker.VisionWorker":
                 raise ValueError(f"{adapter.MODEL_TYPE} does not support {worker}")
 
             def model(mode):
@@ -46,13 +48,13 @@ class EmbeddedModel(InferenceModel):
     backend = "embedded"
 
     def __init__(self, state, mode):
-        if mode == "overlap" and state.freedive_pool is None:
-            raise ValueError("GPU overlap requires --worker-extension-cls gateway.worker.VisionWorker")
+        if mode in GPU_VISION_MODES:
+            if state.freedive_pool is None:
+                raise ValueError("GPU vision requires --worker-extension-cls gateway.worker.VisionWorker")
+            self.video_decoder = _video_decoder
         super().__init__(state.engine_client.model_config.served_model_name)
         self.state = state
         self.vision = pipeline(state, mode)
-        if mode == "overlap":
-            self.video_decoder = _video_decoder
 
     async def open(self):
         return _Channel(self.state)

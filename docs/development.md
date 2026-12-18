@@ -55,10 +55,13 @@ The server sends metrics over the WebSocket as input receipts arrive and on paus
 | --- | --- |
 | Did the agent wait for a frame? | `capture.frame_wait_ms` measures time to select the latest decoded frames, including the first frame from each display at startup or resume. `capture.snapshot_ms` also includes preparation of the server’s display views. |
 | Did the frame follow the last input? | `capture.pending` counts outstanding receipts at selection. Even at zero, `capture.aligned` can be false if video lags. Both fields are diagnostic only. In the same `capture.epoch`, check that `capture.through` reached `native.id` and `capture.confirmed` reached `native.finished` on the targeted display. For keyboard input and app launches check every display. |
-| Did the agent include another image? | `images_sent` counts image slots included in the prompt. `rgb_bytes` counts the size of all views in the observation, including unchanged slots. `speculative_bytes` counts RGB bytes processed in the background. |
-| Was vision work ready in time? | Check `capture.prepared_displays`, `capture.prepare_ms`, `vision_path`, `vision_ready` and `vision_overlap_ms`. See [vision metrics](vision.md#read-the-metrics). |
+| Did the agent include another image? | `images_sent` counts included images. When DeepSeek receives embeddings, `vision_tokens` counts their exact visual tokens. `rgb_bytes` includes unchanged views. |
+| Was vision work ready in time? | Check `capture.prepared_displays`, `capture.prepare_ms`, `vision_mode`, `vision_path`, `vision_ready` and `vision_wait_ms`. See [vision metrics](vision.md#read-the-metrics). |
 | Did it start a new context? | `context_before` drops to zero in a new window. Compare `context_tokens` with `context_limit`. Input token usage covers the incremental update. |
-| How long did the model take? | `ttft_ms` measures time from the agent’s request to the first text, including queueing. `render_ms` is the gateway’s input rendering time. `stream_span_ms` spans the first and last text updates. |
+| How much time went into prompt assembly? | `render_ms` measures gateway rendering. It includes `vision_publish_ms`, the time to publish DeepSeek embeddings through the GPU buffer lease. |
+| When did vLLM return the first token? | `engine_first_token_ms` runs from gateway submission of this turn to receipt of its first token ID, including an immediate EOS. |
+| How much of that time was inside the engine? | When available, `engine_queued_to_token_ms` runs from engine-core queue admission to the first token. It includes scheduling and worker execution, and excludes frontend submission and delivery overhead. |
+| When did the agent see text? | `ttft_ms` runs from the agent’s request through vision, rendering and inference to the first text. `stream_span_ms` spans the first and last text updates. An EOS-only turn has no text. |
 | When did the Mac act? | `first_action_ms` measures time to the first parsed desktop command. For each action, `native.queue_ms` and `native.execution_ms` separate waiting from execution. |
 | How old was the image when input started? | `native.capture_to_input_ms` starts at capture. `native.confirmed_to_input_ms` starts at the latest confirmation of unchanged pixels. Both use the Mac clock. `displays[].age_ms` is a server estimate that excludes network transit. |
 

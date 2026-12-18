@@ -95,6 +95,7 @@ async def serve_session(engine, incoming, send):
         raise ValueError("SKYDIVE_GATEWAY_IDLE_SECONDS must be positive")
     await send(dict(type="ready", limit=engine.limit, slots=engine.slots))
     used = 0
+    last_queued = 0.0
     output = engine.generate()
     full = dict(type="full")
     try:
@@ -119,6 +120,16 @@ async def serve_session(engine, incoming, send):
             count = 0
             async for result in output:
                 chunk, = result.outputs
+                if not count and chunk.token_ids:
+                    # Count EOS and tokens buffered by the detokenizer. On resumable
+                    # requests vLLM refreshes queued_ts and first_token_ts per append,
+                    # but scheduled_ts refers to the original request.
+                    engine.transfer["engine_first_token_ms"] = round((monotonic() - ready) * 1000, 2)
+                    stats = getattr(result, "metrics", None)
+                    if stats and stats.first_token_ts >= stats.queued_ts > last_queued:
+                        last_queued = stats.queued_ts
+                        engine.transfer["engine_queued_to_token_ms"] = round(
+                            (stats.first_token_ts - stats.queued_ts) * 1000, 2)
                 count += len(chunk.token_ids)
                 if chunk.finish_reason is not None and chunk.finish_reason != "stop":
                     raise RuntimeError("Incomplete action batch")

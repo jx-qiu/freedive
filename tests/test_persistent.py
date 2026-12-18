@@ -74,6 +74,24 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
     async def ask(self, images, identities):
         return "".join([p async for p in self.session.stream("rules", "observation", images, identities)])
 
+    async def test_per_append_timing_includes_eos_and_ignores_stale_engine_metrics(self):
+        engine = FakeEngine([])
+        self.script = iter([engine])
+
+        async def generate():
+            for queued, first in [(10, 10.01), (12, 12.03), (12, 12.03)]:
+                await engine.pending.get()
+                stats = SimpleNamespace(queued_ts=queued, scheduled_ts=10, first_token_ts=first)
+                eos = SimpleNamespace(text="", token_ids=[1], finish_reason="stop")
+                yield SimpleNamespace(outputs=[eos], metrics=stats, finished=False)
+
+        engine.generate = generate
+        for expected in (10, 30, None):
+            engine.transfer = {}
+            self.assertEqual(await self.ask([self.image], [1]), "")
+            self.assertEqual(self.session.window.diagnostics.get("engine_queued_to_token_ms"), expected)
+            self.assertGreaterEqual(self.session.window.diagnostics["engine_first_token_ms"], 0)
+
     async def test_trace_preserves_slot_order_and_links_unchanged_previews(self):
         state = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.model.trace = RunTrace(state, "session", self.memory.task_id)

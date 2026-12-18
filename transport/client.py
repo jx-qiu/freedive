@@ -13,14 +13,15 @@ import aiohttp
 
 from agent.controller import controller, instruction, read_line
 from agent.native import CLIENT, ROOT, _launch, _reap
+from agent.visual import VISION_MODES
 from .link import PROTOCOL_VERSION, WS_PROTOCOL, Link, receive, run
 
 
 def connection_options(p):
     p.add_argument("--url", default=os.getenv("FREEDIVE_URL") or "ws://127.0.0.1")
-    p.add_argument("--vision", choices=("pixels", "overlap"),
+    p.add_argument("--vision", choices=VISION_MODES,
                    default=os.getenv("FREEDIVE_VISION") or None,
-                   help="require Hy4 pixel input or DeepSeek GPU encoding (default: server selection)")
+                   help="DeepSeek demand or experimental overlap, Hy4 pixels (default: server selection)")
 
 
 def validate_connection(p, args):

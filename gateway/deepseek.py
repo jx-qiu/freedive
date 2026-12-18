@@ -1,8 +1,9 @@
 """DeepSeek V4.1 chat template and continuation boundaries."""
+from agent.visual import GPU_VISION_MODES
 from . import visual
 
 MODEL_TYPE = "deepseek_v41"
-VISION_MODES = ("overlap",)
+VISION_MODES = GPU_VISION_MODES
 TEMPERATURE = 1.0
 TEXT = "input_text"
 IMAGE = "input_image"

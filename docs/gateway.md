@@ -11,10 +11,10 @@ The [freedive gateway](../gateway/skydive_gateway.py) hosts the [WebSocket servi
 
 | Checkpoint | Adapter | Default vision | Temperature |
 | --- | --- | --- | --- |
-| [DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) | [`deepseek_v41`](../gateway/deepseek.py) | `overlap` | 1.0 |
+| [DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) | [`deepseek_v41`](../gateway/deepseek.py) | `demand` | 1.0 |
 | [Hy4-flash-FP8](https://huggingface.co/tencent/Hy4-flash-FP8) | [`hy_v4_flash_vl`](../gateway/hy4.py) | `pixels` | 0.9 |
 
-1. Keep a copy of your working launcher. Check out the same freedive revision as the Mac. From the repository root, install the requirements in the environment that runs vLLM. DeepSeek's `overlap` mode also needs H.264 NVDEC support and the NVIDIA video driver libraries.
+1. Keep a copy of your working launcher. Check out the same freedive revision as the Mac. From the repository root, install the requirements in the environment that runs vLLM. Both DeepSeek [vision modes](vision.md#choose-a-mode) need H.264 NVDEC support and the NVIDIA video driver libraries.
 
    ```sh
    # DeepSeek with GPU video decoding
@@ -53,7 +53,8 @@ Both adapters use `top_p=1.0`, disable reasoning and cap each reply at 4,096 tok
 | --- | --- |
 | `make doctor` | The Mac reports its permissions and displays. The model sees synthetic red and blue displays and sends a simulated click to the center of display 2. |
 | `make gpu-probe` | DeepSeek only. Two displays reach the model through NVDEC and GPU embedding descriptors. |
-| `make motion` | After a simulated click, the agent sees a new color. On DeepSeek this also verifies GPU overlap. |
+| `make motion` | After a simulated click, the agent sees a new color. DeepSeek's default `demand` mode checks that no speculative encoding occurred. |
+| `make motion FREEDIVE_VISION=overlap` | DeepSeek only. Check that the changed frame was encoded during the previous reply. |
 | `make check` | Local tests cover context continuation and compaction with scripted replies. They run without a model server. |
 
 ## Troubleshooting

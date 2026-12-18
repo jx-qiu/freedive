@@ -9,7 +9,7 @@ Follow the [quickstart](../README.md#quickstart) to connect your Mac. Run `make 
 | Give the agent its first task | [Steer a live session](usage.md#steer-a-live-session) |
 | Connect my Mac to an agent server | [WebSocket setup](websocket.md) · [Client settings](usage.md#configuration) |
 | Set up my own server | [Enable WebSocket inside vLLM](websocket.md) · [Configure the vLLM launcher](gateway.md#add-the-gateway-to-vllm) |
-| Tune image processing | [Direct RGB, CPU preparation and GPU encoding](vision.md) |
+| Tune image processing | [On-demand GPU encoding, speculative encoding and RGB input](vision.md) |
 | Check what gets sent and stored | [Privacy and saved data](usage.md#privacy-and-saved-data) |
 | Try a task without clicking or typing | [Preview an instruction](usage.md#preview-an-instruction) |
 | Pause, correct or continue a task | [Steer a live session](usage.md#steer-a-live-session) |

@@ -15,6 +15,7 @@ from aiohttp import ClientSession, WSMsgType, WSServerHandshakeError, web
 from aiohttp.test_utils import TestServer
 
 from agent.native import CLIENT, _launch
+from agent.visual import VisualPipeline
 from transport.client import header, native, options, session
 from transport.link import PROTOCOL_VERSION, WS_PROTOCOL
 from transport.media import pack
@@ -142,6 +143,23 @@ class WebSocketSessionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((await ws.receive_json())["status"], "finished")
                 await ws.send_json(dict(op="paused", epoch=epoch, reason="Finished"))
 
+    async def test_only_overlap_offers_decoded_frames_to_the_encoder(self):
+        picture, = encode([32])
+        for mode in ("demand", "overlap", "pixels"):
+            self.model = Model(["done Checked"])
+            vision = self.model.vision = VisualPipeline(mode, AsyncMock())
+            async with (asyncio.timeout(5), ClientSession() as client,
+                        client.ws_connect(self.args.url, protocols=(WS_PROTOCOL,)) as ws):
+                await ws.receive_json()
+                with self.subTest(mode=mode), patch.object(vision, "offer") as offer:
+                    await ws.send_json(dict(op="start", epoch=1, task="check", goal="Read", vision=mode,
+                                            displays=[dict(id=11, shotWidth=192, shotHeight=128)],
+                                            execute=False, fixture=True, plan=False, budget=12000, turns=3))
+                    await ws.send_bytes(pack(sample(), bytes(picture)))
+                    self.assertEqual((await ws.receive_json())["op"], "metrics")
+                    self.assertEqual((await ws.receive_json())["status"], "finished")
+                    self.assertEqual(offer.call_count, int(mode == "overlap"))
+
     async def test_more_turns_without_receipts_and_metrics_without_more_turns(self):
         self.model = Model(["press a"], ["press b"], ["done Checked"])
         self.model.model = "scripted"
@@ -184,7 +202,7 @@ class WebSocketSessionTests(unittest.IsolatedAsyncioTestCase):
               patch("transport.client.native") as capture):
             await self.run_fixture(panel=object())
         self.assertIn("scripted", ask.await_args.args[2])
-        self.assertEqual(self.modes, ["overlap"])
+        self.assertEqual(self.modes, ["demand"])
         capture.assert_not_called()
 
     @requires_client
@@ -202,12 +220,12 @@ class WebSocketSessionTests(unittest.IsolatedAsyncioTestCase):
     async def test_client_can_specify_vision_mode(self):
         self.args.vision = "pixels"
         await self.run_fixture(["done Checked"])
-        self.assertEqual(self.modes, ["overlap", "pixels"])
+        self.assertEqual(self.modes, ["demand", "pixels"])
 
     @requires_client
     async def test_two_displays_preserve_receipt_even_when_video_lags(self):
         before, after = await self.run_fixture(["cli", "ck 2 400 300\n."], ["done Red and blue"])
-        self.assertEqual(self.modes, ["overlap", "overlap"])
+        self.assertEqual(self.modes, ["demand", "demand"])
         _, prompt, images = self.model.requests[0]
         self.assertIn("Displays 1=1280x800 2=800x600", prompt)
         for view, size, channel in zip(images, ((1280, 800), (800, 600)), (0, 2), strict=True):

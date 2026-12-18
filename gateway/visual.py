@@ -5,7 +5,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 import logging
 import os
-from time import time
+from time import monotonic, time
 
 from agent.persistent import WindowFull
 from agent.visual import VisualPipeline
@@ -153,12 +153,16 @@ def assemble(ids, images):
 async def render(engine, ids, keys, items: list[Embedding]):
     """Publish the DeepSeek embeddings in prompt order."""
     if items:
+        start = monotonic()
         offsets = await engine.lease.publish(keys, items)
+        publish_ms = (monotonic() - start) * 1000
         if offsets is None:
             raise WindowFull()
         patches = [Patches.from_gpu(item, key, engine.lease.pool_id, offset)
                    for item, key, offset in zip(items, keys, offsets, strict=True)]
         engine.transfer = {"vision_devices": [item.devices for item in items],
+                           "vision_tokens": sum(len(patch.tokens) for patch in patches),
+                           "vision_publish_ms": round(publish_ms, 2),
                            "gpu_embedding_bytes": sum(item.nbytes for item in items),
                            "gpu_descriptor_bytes": 40 * len(items)}
         return assemble(ids, patches)
