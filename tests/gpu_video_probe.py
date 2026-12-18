@@ -1,6 +1,8 @@
 """Verify NVDEC colors, frame ownership, derived views and warm preparation time."""
+from concurrent.futures import ThreadPoolExecutor
 from fractions import Fraction
 from statistics import median
+from threading import Barrier
 from time import perf_counter
 from unittest.mock import patch
 
@@ -9,7 +11,7 @@ from PIL import Image
 import torch
 
 from agent.vision import View
-from gateway.video import Decoder
+from gateway.video import Decoder, Picture
 from server.screen import Sample
 from server.service import SoftwareDecoder
 
@@ -77,6 +79,43 @@ def check(size):
           f"CPU {median(times[cpu]):.2f} ms · GPU {median(times[gpu]):.2f} ms")
 
 
+def check_parallel():
+    first, second, *_ = packets((2560, 1600))
+    left, right = Decoder(), Decoder()
+    default = torch.cuda.default_stream()
+    streams = (left.stream, right.stream, left.prepare_stream, right.prepare_stream, default)
+    if len({stream.cuda_stream for stream in streams}) != len(streams):
+        raise AssertionError("Display preparation shares a decoder, encoder or other display stream")
+
+    # Retain a red frame from one display and a blue frame from the other.
+    right.decode(first)
+    pictures = (left.decode(first), right.decode(second))
+    barrier = Barrier(2)
+
+    def prepare(index):
+        picture = pictures[index]
+        barrier.wait()
+        frame = picture.prepare(1, 1, 1, index, None)
+        if frame.thumbnail.stream != picture.prepare_stream:
+            raise AssertionError("Thumbnail creation escaped the display stream")
+        repeated = picture.prepare(2, 2, 2, index, frame)
+        if View(repeated).image is not View(frame).image:
+            raise AssertionError("Lost exact image identity on a fresh capture")
+        return frame, View(frame, box=(16, 20, 2400, 1440)).image
+
+    with ThreadPoolExecutor(2) as workers:
+        results = list(workers.map(prepare, range(2)))
+    for index, (frame, crop) in enumerate(results):
+        reference = Picture(pictures[index].pixels, default).prepare(1, 1, 1, index, None)
+        expected_crop = View(reference, box=(16, 20, 2400, 1440)).image
+        if not (torch.equal(View(frame).image.native, View(reference).image.native)
+                and torch.equal(crop.native, expected_crop.native)
+                and torch.equal(frame.thumbnail.gray, reference.thumbnail.gray)):
+            raise AssertionError("Parallel display views differ from serial preparation")
+    print("Two concurrent display streams matched serial previews, thumbnails and crops exactly")
+
+
 if __name__ == "__main__":
     check((800, 600))
     check((2560, 1600))
+    check_parallel()

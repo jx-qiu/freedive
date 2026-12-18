@@ -58,47 +58,52 @@ class DeviceRGB:
 
 class DeviceThumbnail:
     def __init__(self, pixels):
+        self.stream = torch.cuda.current_stream(pixels.device)
         channels = pixels.permute(2, 0, 1)[None].float()
         r, g, b = F.interpolate(channels, THUMBNAIL_SIZE[::-1], mode="bilinear",
                                 align_corners=False, antialias=True)[0]
         self.gray = (.299 * r + .587 * g + .114 * b).round().short()
 
     def difference(self, other):
-        changed = (self.gray - other.gray).abs() >= 32
-        return changed.count_nonzero().item() / changed.numel()
+        with torch.cuda.stream(self.stream):
+            changed = (self.gray - other.gray).abs() >= 32
+            return changed.count_nonzero().item() / changed.numel()
 
 
 class Picture:
     """Own RGB storage independent of the decoder, including after layout changes."""
 
-    def __init__(self, pixels):
+    def __init__(self, pixels, prepare_stream):
         self.pixels = pixels
+        self.prepare_stream = prepare_stream
         self.height, self.width, _ = pixels.shape
 
     @torch.inference_mode()
     def view(self, box, size):
         left, top, right, bottom = box
-        with torch.cuda.device(self.pixels.device):
+        with torch.cuda.stream(self.prepare_stream):
             region = self.pixels[top:bottom, left:right]
             pixels = resize(region, size[1], size[0])
             if pixels is region and size != (self.width, self.height):
                 pixels = region.clone()
-            torch.cuda.current_stream().synchronize()
+            self.prepare_stream.synchronize()
             return DeviceRGB(pixels)
 
     @torch.inference_mode()
     def prepare(self, seq, captured, local, display, previous):
         start = monotonic()
-        with torch.cuda.device(self.pixels.device):
+        with torch.cuda.stream(self.prepare_stream):
             size = self.width, self.height
-            current = self.view((0, 0, *size), fit(*size, DISPLAY_TILES))
+            width, height = fit(*size, DISPLAY_TILES)
+            current = DeviceRGB(resize(self.pixels, height, width))
             old = View(previous).image if previous and previous.size == size else None
             if old and torch.equal(current.native, old.native):
                 # Preserve identity for unchanged pixels without a host digest.
                 current, thumbnail = old, previous.thumbnail
             else:
                 thumbnail = DeviceThumbnail(current.native)
-                torch.cuda.current_stream().synchronize()
+                # Publish completed pixels and thumbnail to readers on other streams.
+                self.prepare_stream.synchronize()
             frame = Frame(seq, size, None, thumbnail, captured, local, display, device_view=self.view)
             frame.cache_view(current)
             frame.encoding_ms = round((monotonic() - start) * 1000, 2)
@@ -112,6 +117,8 @@ class Decoder:
         device = int(os.getenv("FREEDIVE_VISION_DEVICE", "0"))
         torch.cuda.set_device(device)
         self.stream = torch.cuda.Stream(device=device)
+        # A display's resize and crop work must not queue behind encoder kernels.
+        self.prepare_stream = torch.cuda.Stream(device=device)
         self.codec = nvc.CreateDecoder(
             gpuid=device, codec=nvc.cudaVideoCodec.H264, cudastream=self.stream.cuda_stream,
             usedevicememory=True, outputColorType=nvc.OutputColorType.NATIVE,
@@ -140,4 +147,4 @@ class Decoder:
                 source, rgb, width, height, source.stride(0), BLOCK=256)
             # Release the DLPack surface only after our stream has read it.
             self.stream.synchronize()
-            return Picture(rgb)
+            return Picture(rgb, self.prepare_stream)

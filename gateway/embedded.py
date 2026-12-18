@@ -7,7 +7,7 @@ from agent.persistent import GatewayError, InferenceModel
 from server.service import serve
 from .pool import gpu_pool
 from .skydive_gateway import Engine, serve_session
-from .visual import pipeline
+from .visual import encoder_pool, pipeline
 
 
 def _video_decoder():
@@ -20,7 +20,8 @@ def with_agent(lifespan):
     @asynccontextmanager
     async def run(app):
         async with lifespan(app) as state:
-            async with gpu_pool(app.state), serve(lambda mode: EmbeddedModel(app.state, mode)):
+            async with (gpu_pool(app.state), encoder_pool(app.state),
+                        serve(lambda mode: EmbeddedModel(app.state, mode))):
                 yield state
 
     return run

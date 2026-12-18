@@ -9,7 +9,7 @@ import triton.language as tl
 from vllm.models.deepseek_v41.common.mm_preprocess import safe_resize
 
 
-@lru_cache(maxsize=32)
+@lru_cache(maxsize=256)
 def _bicubic(source, target, device):
     """Pillow's antialiased cubic filter, including edge renormalization."""
     scale = source / target
@@ -55,6 +55,10 @@ def resize(image, height, width):
         if source == target:
             continue
         first, weights = _bicubic(source, target, image.device)
+        # An eviction on another thread can precede this stream's last read.
+        stream = torch.cuda.current_stream(image.device)
+        first.record_stream(stream)
+        weights.record_stream(stream)
         shape = list(image.shape)
         shape[axis] = target
         result = image.new_empty(shape)

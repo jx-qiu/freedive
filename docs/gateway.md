@@ -23,7 +23,7 @@ The [freedive gateway](../gateway/skydive_gateway.py) hosts the [WebSocket servi
    export FREEDIVE_HOST=192.0.2.10
    ```
 
-3. Add `--middleware gateway.skydive_gateway.Gateway --worker-extension-cls gateway.worker.VisionWorker` to your existing `vllm serve` command. Use one API frontend process to own the WebSocket listener. Keep the model path and worker parallelism. Bind the vLLM API to `127.0.0.1`. The separate agent socket listens on TCP port 80 at `FREEDIVE_HOST`. The default [GPU encoder](vision.md) requires local workers with CUDA peer access, a local checkpoint and space for the shared GPU buffer.
+3. Add `--middleware gateway.skydive_gateway.Gateway --worker-extension-cls gateway.worker.VisionWorker` to your existing `vllm serve` command. Use one API frontend process to own the WebSocket listener. Keep the model path and worker parallelism. Bind the vLLM API to `127.0.0.1`. The separate agent socket listens on TCP port 80 at `FREEDIVE_HOST`. The default [GPU encoder](vision.md) requires local workers with CUDA peer access, a local checkpoint, room for one vision replica per rank and space for the shared GPU buffer on the decode device.
 4. Check capacity using the table below. Restart vLLM with the new launcher when it is idle, then [connect the Mac](websocket.md#connect-the-mac) and run `make doctor` to check the connection and model.
 
 | Setting | What to allow |

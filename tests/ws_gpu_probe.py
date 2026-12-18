@@ -10,9 +10,10 @@ from transport.client import connect, options
 from .ws_bench import encode, encoder
 
 SIZES = {11: (800, 600), 22: (1080, 1920)}
-TASK = ("Click the center of display 1 exactly once. Both backgrounds will change. "
-        "Then observe the new screens and report only the two new background colors "
-        "in English, separated by a comma, in display order.")
+TASK = ("Click the center of display 1 exactly once. Both backgrounds will change after a delay. "
+        "After your one click, output just a period (.) each turn until both backgrounds have changed. "
+        "Then report only the two new background colors in English, separated by a comma, "
+        "in display order.")
 
 
 def stream(size, before, after):
@@ -51,6 +52,8 @@ def verify(rows, click, change_seq):
         if count != sum(current[d] != previous.get(d) for d in SIZES):
             raise RuntimeError(f"Turn {row['turn']} sent the wrong number of changed images")
         previous = current
+        if len(row.get("vision_devices", [])) != count:
+            raise RuntimeError("Missing the encoder GPU for a submitted image")
         if not count:
             if (row["vision_path"] != "unchanged" or row.get("gpu_descriptor_bytes")
                     or row.get("gpu_embedding_bytes")):
@@ -88,8 +91,10 @@ async def probe():
                                confirmed=monotonic(), through=through, held=[], pending=0,
                                key=key, cursor=[11, 400, 300]), data)
 
+        # Several observation-only turns can fit in one network round trip.
+        # The two post-click P-frames can also land on different turns.
         link.send(dict(op="start", epoch=1, task=secrets.token_hex(8), goal=TASK, displays=layout,
-                       execute=True, fixture=True, turns=6, plan=False, budget=12000,
+                       execute=True, fixture=True, turns=20, plan=False, budget=12000,
                        timeout=45, vision="overlap"))
         publish()
         while True:
@@ -113,6 +118,7 @@ async def probe():
                 rows.append(row)
                 print(f"Turn {row['turn']} · {row.get('vision_path')} · "
                       f"{row['capture'].get('gpu_displays', 0)} GPU displays · "
+                      f"encoders {row.get('vision_devices', [])} · "
                       f"{row.get('gpu_descriptor_bytes', 0)} descriptor bytes · "
                       f"{row.get('gpu_embedding_bytes', 0)} embedding bytes · TTFT {row.get('ttft_ms')} ms")
             elif event["op"] == "pause":

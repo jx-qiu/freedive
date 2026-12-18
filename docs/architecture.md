@@ -26,7 +26,7 @@ The [Mac client](../transport/client.py) opens a [WebSocket](websocket.md) and d
 
 [ScreenCaptureKit](../native/Client/Capture.swift) captures each active, unmirrored display at up to 30 frames per second. [VideoToolbox](../native/Client/VideoEncoder.swift) encodes H.264 in hardware. The [Mac sender](../transport/link.py) sends each encoded frame with its [metadata](../transport/media.py) in one binary WebSocket message. Each frame carries the display ID, sequence number, capture time and sampled input state. On idle displays the Mac repeats frames and records when ScreenCaptureKit last confirmed unchanged pixels.
 
-The server decodes video continuously. [RemoteScreen](../server/screen.py) uses NVDEC and CUDA by default for video, scaled model views and 128 × 80 grayscale thumbnails. Each display has its own worker. Idle repeats share the processed image. A close-up reads the full decoded frame on demand.
+The server decodes video continuously. [RemoteScreen](../server/screen.py) uses NVDEC and CUDA by default for video, scaled model views and 128 × 80 grayscale thumbnails. Each display has its own decoder and a separate CUDA stream for resizing, thumbnails and crops. Idle repeats share the processed image. A close-up reads the full decoded frame on demand.
 
 | View | Size limit | Purpose |
 | --- | --- | --- |
@@ -44,7 +44,7 @@ The first turn includes the operating instructions, current goal, text history, 
 
 If an image's number, display, crop, dimensions and RGB pixels match the previous turn, the agent sends an “unchanged” label to the model. The Mac continues streaming video. The agent includes full views after a pause, at the start of a new context and for explicitly recalled images.
 
-By default the [vision pipeline](vision.md) computes GPU embeddings while the model generates the preceding reply. The optional `prepare` mode prepares image patches on the CPU. Each session caches its own results. The default mode prepares missing images on the GPU and retains ready results from the other displays.
+By default the [vision pipeline](vision.md) computes GPU embeddings while the model generates the preceding reply. The optional `prepare` mode prepares image patches on the CPU. Each session caches its own results. The default mode keeps ready results and submits missing images in parallel to an encoder pool shared by all sessions, with one replica per local vLLM GPU.
 
 ### 4. Act while the reply is arriving
 

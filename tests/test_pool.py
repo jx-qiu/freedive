@@ -14,7 +14,7 @@ from tests.test_persistent import FakeEngine
 
 def image(rows=1, cols=1):
     count = rows * (cols + 1) + 2
-    return Embedding(SimpleNamespace(shape=(count, 4), nbytes=count * 8), rows, cols)
+    return Embedding(SimpleNamespace(shape=(count, 4), nbytes=count * 8), rows, cols, device=0)
 
 
 class PoolTests(unittest.IsolatedAsyncioTestCase):
@@ -53,7 +53,7 @@ class PoolTests(unittest.IsolatedAsyncioTestCase):
     async def test_invalid_shape_and_empty_lease_never_touch_workers(self):
         async with aclosing(Lease(self.pool)) as lease:
             with self.assertRaises(ValueError):
-                await lease.publish(["x"], [Embedding(image().span, 2, 3)])
+                await lease.publish(["x"], [Embedding(image().span, 2, 3, device=0)])
         self.buffer.write.assert_not_called()
         self.rpc.assert_not_awaited()
 

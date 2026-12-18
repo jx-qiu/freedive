@@ -1,8 +1,9 @@
 """Adapt in-process RGB views, patches and projected embeddings to vLLM."""
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, asynccontextmanager
 from dataclasses import dataclass, replace
-from functools import lru_cache
+import logging
 import os
 from time import monotonic, time
 
@@ -10,21 +11,52 @@ from agent.persistent import WindowFull
 from agent.visual import VisualPipeline
 from .pool import Embedding
 
-# One worker owns the tower and CUDA context. No TP collectives or LM slots.
-_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="freedive-vision")
 
-
-@lru_cache(maxsize=1)
-def _tower(model_path):
-    from .tower import Tower
-    return Tower(model_path, int(os.getenv("FREEDIVE_VISION_DEVICE", "0")))
-
-
-def _encode(model_path, image):
-    tower = _tower(model_path)
+def _encode(tower, image):
     start = monotonic()
     embedding = tower.encode(image)
     return embedding, (monotonic() - start) * 1000
+
+
+@asynccontextmanager
+async def encoder_pool(state):
+    """One persistent executor and tower per local rank, shared by all sessions."""
+    if state.freedive_pool is None:
+        yield
+        return
+
+    from .tower import Tower
+
+    model = state.engine_client.model_config.model
+    count = state.vllm_config.parallel_config.world_size
+    hub = int(os.getenv("FREEDIVE_VISION_DEVICE", "0"))
+    loop = asyncio.get_running_loop()
+    idle = asyncio.Queue()
+
+    async def encode(image):
+        worker = await idle.get()
+        executor, tower = worker
+        job = loop.run_in_executor(executor, _encode, tower, image)
+        # Cancelling a turn cannot stop a running CUDA call. Return its worker
+        # to the shared queue only when that call actually finishes.
+        job.add_done_callback(lambda _: idle.put_nowait(worker))
+        return await asyncio.shield(job)
+
+    with ExitStack() as stack:
+        executors = [stack.enter_context(ThreadPoolExecutor(
+            1, thread_name_prefix=f"freedive-vision-{device}")) for device in range(count)]
+        towers = await asyncio.gather(*(
+            loop.run_in_executor(executor, Tower, model, device, hub)
+            for device, executor in enumerate(executors)))
+        for pair in zip(executors, towers):
+            idle.put_nowait(pair)
+        logging.getLogger("vllm.freedive").info(
+            "Ready with %d vision replicas and CUDA IPC on GPU %d", count, hub)
+        state.freedive_encode = encode
+        try:
+            yield
+        finally:
+            state.freedive_encode = None
 
 
 def pipeline(state, mode):
@@ -32,8 +64,7 @@ def pipeline(state, mode):
         if mode == "prepare":
             renderer = state.openai_serving_responses.online_renderer.renderer
             return await Patches.create(renderer, image.native, image.digest), 0
-        model_path = state.engine_client.model_config.model
-        return await asyncio.get_running_loop().run_in_executor(_worker, _encode, model_path, image.native)
+        return await state.freedive_encode(image.native)
 
     return VisualPipeline(mode, prepare)
 
@@ -137,7 +168,8 @@ async def render(engine, message, content, first):
                 raise WindowFull()
             patches = [Patches.from_gpu(item, key, engine.lease.pool_id, offset)
                        for item, key, offset in zip(items, keys, offsets, strict=True)]
-            engine.transfer = {"gpu_embedding_bytes": sum(item.nbytes for item in items),
+            engine.transfer = {"vision_devices": [item.device for item in items],
+                               "gpu_embedding_bytes": sum(item.nbytes for item in items),
                                "gpu_descriptor_bytes": 40 * len(items)}
             return assemble(ids, patches)
         images = [item.native for item in items]

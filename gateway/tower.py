@@ -11,7 +11,6 @@ from pathlib import Path
 from safetensors import safe_open
 import torch
 from torch.nn import functional as F
-from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from vllm.models.deepseek_v4.common.ops.vision import vision_qk_rotary, vision_rms_norm
 from vllm.models.deepseek_v4.common.vision import _compute_vision_cos_sin
@@ -21,7 +20,7 @@ from .pool import Embedding
 from .preprocess import ImageProcessor
 
 
-@lru_cache(maxsize=8)
+@lru_cache(maxsize=64)
 def _positions(height, width, dim, theta, device):
     # vLLM's public cache lacks a device key. Build all positions on this GPU.
     with device:
@@ -29,11 +28,15 @@ def _positions(height, width, dim, theta, device):
 
 
 class Tower:
-    def __init__(self, model_path: str, device: int = 0):
+    def __init__(self, model_path: str, device: int, hub: int):
+        torch.cuda.set_device(device)
         root = Path(model_path)
         config = DeepseekV41Config(**json.loads((root / "config.json").read_text()))
         self.config = config
         self.device = torch.device("cuda", device)
+        self.stream = torch.cuda.Stream(device=device)
+        # Give each replica its own peer-copy stream on the decode/IPC GPU.
+        self.transfer = self.stream if device == hub else torch.cuda.Stream(device=hub)
         self.processor = ImageProcessor(config, self.device)
         self.weights = {}
 
@@ -50,6 +53,7 @@ class Tower:
         self.image_start = self.weights["image_start"]
         self.image_newline = self.weights["image_newline"]
         self.image_end = self.weights["image_end"]
+        self.stream.wait_stream(torch.cuda.current_stream(self.device))
 
     def _linear(self, name, x):
         return F.linear(x, self.weights[name + ".weight"], self.weights.get(name + ".bias"))
@@ -66,9 +70,11 @@ class Tower:
             qkv = self._linear(block + "attn.wqkv", h)
             q, k = vision_qk_rotary(qkv, cos, sin, heads, dim)
             v = qkv.chunk(3, -1)[2].view(-1, heads, dim)
-            attn = F.scaled_dot_product_attention(
-                *(t.transpose(0, 1).unsqueeze(0) for t in (q, k, v))
-            )
+            # sdpa_kernel changes process-wide flags. Select cuDNN directly
+            # so overlapping forwards never restore each other's backends.
+            q, k, v = (t.transpose(0, 1).unsqueeze(0) for t in (q, k, v))
+            attn = torch.ops.aten._scaled_dot_product_cudnn_attention(
+                q, k, v, None, False)[0]
             x = x + self._linear(block + "attn.wo", attn.squeeze(0).transpose(0, 1).flatten(1))
             h = vision_rms_norm(x, self.weights[block + "norm2.weight"], 1e-6)
             gate = self._linear(block + "mlp.w1", h)
@@ -97,11 +103,13 @@ class Tower:
 
     @torch.inference_mode()
     def encode(self, image: torch.Tensor) -> Embedding:
-        with torch.cuda.device(self.device), sdpa_kernel(SDPBackend.CUDNN_ATTENTION):
-            patches, h, w, rows, cols = self.processor(image)
+        with torch.cuda.stream(self.transfer), torch.cuda.stream(self.stream):
+            pixels = image.to(self.device, non_blocking=True)
+            patches, h, w, rows, cols = self.processor(pixels)
             features = self._vision(patches, h, w)
             projected = self._align(features, h, w)
-            span = self._span(projected, rows, cols)
-            # Publish only completed work to the preparation cache.
-            torch.cuda.current_stream().synchronize()
-            return Embedding(span, rows, cols)
+            span = self._span(projected, rows, cols).to(image.device, non_blocking=True)
+            # Peer copies order both streams. Publish completed storage on
+            # the input GPU so the IPC writer can consume it immediately.
+            self.transfer.synchronize()
+            return Embedding(span, rows, cols, self.device.index)

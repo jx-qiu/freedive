@@ -1,4 +1,4 @@
-"""Schedule one speculative image at a time while the agent receives a reply."""
+"""Encode selected displays in parallel and speculate one image at a time."""
 import asyncio
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
@@ -72,18 +72,11 @@ class VisualPipeline:
             self.prepared.popitem(last=False)
         return entry
 
-    async def _resolve(self, image):
+    def _start(self, image):
         key = image.digest
-        if key in self.prepared:
-            return self.prepared[key]
-        if key in self.inflight:
-            # Cancelling a selection must leave a shared prediction alive.
-            return await asyncio.shield(self.inflight[key])
         task = self.inflight[key] = asyncio.create_task(self._prepare(image))
-        try:
-            return await task
-        finally:
-            del self.inflight[key]
+        task.add_done_callback(lambda _: self.inflight.pop(key))
+        return task
 
     async def _encode(self):
         while self.pending and self.generating:
@@ -91,7 +84,7 @@ class VisualPipeline:
             if image.digest in self.prepared or image.digest in self.inflight:
                 continue
             try:
-                await self._resolve(image)
+                await self._start(image)
             except Exception as error:
                 self.failed += 1
                 logging.warning("Background visual encoding failed (%s)", type(error).__name__)
@@ -106,18 +99,23 @@ class VisualPipeline:
         ready = 0
         path = "pixels" if selected else "unchanged"
         if keys and self.mode == "overlap":
-            # Pin hits and requested predictions before any cold encode can
-            # evict them. The returned slots still follow the prompt order.
+            # Pin hits before new encodes can evict them. Submit every unique
+            # miss before waiting, even when a prediction is still running.
             records = {key: self.prepared[key] for key in keys if key in self.prepared}
             ready = sum(key in records for key in keys)
-            running = {key: self.inflight[key] for key in keys if key in self.inflight}
+            work = {}
+            for image in selected:
+                key = image.digest
+                if key in records or key in work:
+                    continue
+                # Only cancel work owned by this selection.
+                work[key] = asyncio.shield(self.inflight[key]) if key in self.inflight else self._start(image)
             try:
-                for key, task in running.items():
-                    records[key] = await asyncio.shield(task)
-                for image in selected:
-                    if image.digest not in records:
-                        records[image.digest] = await self._resolve(image)
+                records.update(zip(work, await asyncio.gather(*work.values())))
             except Exception as error:
+                for task in work.values():
+                    task.cancel()
+                await asyncio.gather(*work.values(), return_exceptions=True)
                 raise GatewayError(f"Visual encoding failed ({type(error).__name__})") from None
             path = "embed"
         elif keys and self.mode == "prepare" and all(key in self.prepared for key in keys):

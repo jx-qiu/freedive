@@ -52,7 +52,7 @@ def embedding(rows, cols):
     count = rows * (cols + 1) + 2
     # A tensor double without CPU copy or serialization methods.
     span = SimpleNamespace(shape=(count, 64), nbytes=count * 128)
-    return Embedding(span, rows, cols)
+    return Embedding(span, rows, cols, device=rows)
 
 
 class DirectRendererTests(unittest.IsolatedAsyncioTestCase):
@@ -150,7 +150,8 @@ class DirectRendererTests(unittest.IsolatedAsyncioTestCase):
             for value in feature.values():
                 self.assertTrue(value.field.keep_on_cpu)
                 self.assertTrue(value.skip_mm_cache)
-        self.assertEqual(self.engine.transfer, {"gpu_embedding_bytes": 40 * 128,
+        self.assertEqual(self.engine.transfer, {"vision_devices": [3, 1, 3],
+                                                "gpu_embedding_bytes": 40 * 128,
                                                 "gpu_descriptor_bytes": 120})
         await self.render([None], [], first=False)
         self.assertEqual(self.engine.transfer, {})
@@ -241,6 +242,13 @@ class PatchTests(unittest.IsolatedAsyncioTestCase):
                 visual.assemble(ids, [image])
 
 
+def device_state(count):
+    return SimpleNamespace(
+        engine_client=SimpleNamespace(model_config=SimpleNamespace(model="checkpoint")),
+        vllm_config=SimpleNamespace(parallel_config=SimpleNamespace(world_size=count)),
+        freedive_pool=object())
+
+
 class BackendTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.card = RGB(Image.new("RGB", (2, 1), "blue"))
@@ -289,13 +297,16 @@ class BackendTests(unittest.IsolatedAsyncioTestCase):
             worker.append((threading.get_ident(), image))
             return result
 
-        client = SimpleNamespace(model_config=SimpleNamespace(model="checkpoint"))
-        pipeline = visual.pipeline(SimpleNamespace(engine_client=client), "overlap")
-        pipeline.begin([])
-        with patch.object(visual, "_tower", return_value=SimpleNamespace(encode=encode)) as tower:
-            pipeline.offer(1, self.card)
-            await asyncio.wait_for(pipeline.task, 2)
-        tower.assert_called_once_with("checkpoint")
+        state = device_state(1)
+        tower = Mock(return_value=SimpleNamespace(encode=encode))
+        with (patch.dict(sys.modules, {"gateway.tower": SimpleNamespace(Tower=tower)}),
+              patch.dict("os.environ", FREEDIVE_VISION_DEVICE="0")):
+            async with visual.encoder_pool(state):
+                pipeline = visual.pipeline(state, "overlap")
+                pipeline.begin([])
+                pipeline.offer(1, self.card)
+                await asyncio.wait_for(pipeline.task, 2)
+        tower.assert_called_once_with("checkpoint", 0, 0)
         self.assertNotEqual(worker[0][0], thread)
         self.assertIs(worker[0][1], self.card.native)
         pipeline.finish(None)
@@ -303,6 +314,67 @@ class BackendTests(unittest.IsolatedAsyncioTestCase):
         item, = await pipeline.select([self.card], stats)
         self.assertIs(item.span, result.span)
         self.assertEqual(stats["vision_path"], "embed")
+
+    async def test_all_replicas_shared_across_sessions_with_ordered_results(self):
+        state = device_state(8)
+        gate = threading.Barrier(8, timeout=3)
+        loaded = []
+
+        class Replica:
+            def __init__(self, model, device, hub):
+                self.device = device
+                self.thread = threading.get_ident()
+                loaded.append((device, hub))
+
+            def encode(self, value):
+                if self.thread != threading.get_ident():
+                    raise AssertionError("Replica moved to a different worker thread")
+                gate.wait()
+                return self.device, value
+
+        with (patch.dict(sys.modules, {"gateway.tower": SimpleNamespace(Tower=Replica)}),
+              patch.dict("os.environ", FREEDIVE_VISION_DEVICE="3")):
+            async with visual.encoder_pool(state):
+                clients = [visual.pipeline(state, "overlap") for _ in range(4)]
+                # Equal image identities in different sessions must not share results.
+                frames = [SimpleNamespace(native=i, digest=str(i % 4)) for i in range(16)]
+                groups = await asyncio.gather(*(client.select(frames[i * 4:i * 4 + 4], {})
+                                                for i, client in enumerate(clients)))
+                items = [item for group in groups for item in group]
+                self.assertEqual([v for _, v in items], list(range(16)))
+                self.assertEqual(sorted(d for d, _ in items), sorted(list(range(8)) * 2))
+        self.assertEqual(sorted(loaded), [(i, 3) for i in range(8)])
+        self.assertIsNone(state.freedive_encode)
+
+    async def test_cancelled_request_releases_worker_only_on_completion(self):
+        state = device_state(2)
+        start = threading.Event()
+        release = threading.Event()
+
+        def replica(model, device, hub):
+            def encode(value):
+                if value == "block":
+                    start.set()
+                    release.wait(3)
+                if value == "fail":
+                    raise ValueError("test error")
+                return device
+            return SimpleNamespace(encode=encode)
+
+        with patch.dict(sys.modules, {"gateway.tower": SimpleNamespace(Tower=replica)}):
+            async with visual.encoder_pool(state):
+                task = asyncio.create_task(state.freedive_encode("block"))
+                try:
+                    self.assertTrue(await asyncio.to_thread(start.wait, 2))
+                    task.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await task
+                    with self.assertRaises(ValueError):
+                        await state.freedive_encode("fail")
+                    next_device, _ = await asyncio.wait_for(state.freedive_encode("next"), 1)
+                    self.assertEqual(next_device, 1)
+                finally:
+                    release.set()
 
 
 class OverlapTests(unittest.IsolatedAsyncioTestCase):
@@ -379,15 +451,74 @@ class OverlapTests(unittest.IsolatedAsyncioTestCase):
     async def test_cancelled_selection_keeps_running_prediction(self):
         await self.hold_prediction(self.red)
         self.vision.finish(None)
-        selecting = asyncio.create_task(self.vision.select([self.red], {}))
-        await asyncio.sleep(0)
+        self.started.clear()
+        selecting = asyncio.create_task(self.vision.select([self.red, self.green], {}))
+        await asyncio.wait_for(self.started.wait(), 1)
         selecting.cancel()
         with self.assertRaises(asyncio.CancelledError):
             await selecting
+        self.assertEqual(list(self.vision.inflight), [self.red.digest])
         self.release.set()
         await asyncio.wait_for(self.vision.task, 1)
         await self.vision.select([self.red], {})
-        self.assertEqual(self.calls, [self.red])
+        self.assertEqual(self.calls, [self.red, self.green])
+        self.assertNotIn(self.green.digest, self.vision.prepared)
+
+    async def test_misses_run_together_while_joining_a_prediction_in_prompt_order(self):
+        await self.hold_prediction(self.red)
+        self.vision.finish(None)
+        green = asyncio.Event()
+        blue = asyncio.Event()
+
+        async def encode(image):
+            self.calls.append(image)
+            if image is self.green:
+                green.set()
+                await blue.wait()
+            else:
+                await green.wait()
+                blue.set()
+            return {"image_digest": image.digest}, 8
+
+        self.vision.prepare = encode
+        stats = {}
+        slots = [self.red, self.green, None, self.blue, self.green]
+        selecting = asyncio.create_task(self.vision.select(slots, stats))
+        await asyncio.wait_for(blue.wait(), 1)
+        self.assertFalse(selecting.done())
+        self.release.set()
+        results = await asyncio.wait_for(selecting, 1)
+        self.assertEqual([r["image_digest"] for r in results], [i.digest for i in slots if i])
+        self.assertIs(results[1], results[3])
+        self.assertCountEqual(self.calls, [self.red, self.green, self.blue])
+        self.assertEqual(stats["vision_encode_ms"], 24)
+        self.assertFalse(self.vision.inflight)
+
+    async def test_failed_selection_cancels_sibling_misses_but_keeps_shared_prediction(self):
+        await self.hold_prediction(self.red)
+        self.vision.finish(None)
+        green = asyncio.Event()
+        cancelled = asyncio.Event()
+
+        async def encode(image):
+            if image is self.blue:
+                await green.wait()
+                raise ValueError("private screen data")
+            green.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+
+        self.vision.prepare = encode
+        with self.assertRaisesRegex(RuntimeError, r"^Visual encoding failed \(ValueError\)$"):
+            await asyncio.wait_for(self.vision.select([self.red, self.green, self.blue], {}), 1)
+        self.assertTrue(cancelled.is_set())
+        self.assertEqual(list(self.vision.inflight), [self.red.digest])
+        self.release.set()
+        await asyncio.wait_for(self.vision.task, 1)
+        self.assertIn(self.red.digest, self.vision.prepared)
 
     async def test_cold_and_partial_hits_use_one_embedding_per_unique_image(self):
         self.vision.offer(1, self.red)
@@ -437,8 +568,10 @@ class OverlapTests(unittest.IsolatedAsyncioTestCase):
         self.vision.capacity = 1
         await self.hold_prediction(self.red)
         self.vision.finish(None)
+        # Let both encodes reach the gate so red finishes first and green evicts it.
+        self.started.clear()
         selecting = asyncio.create_task(self.vision.select([self.green, self.red], {}))
-        await asyncio.sleep(0)
+        await asyncio.wait_for(self.started.wait(), 1)
         self.release.set()
         first, second = await asyncio.wait_for(selecting, 1)
         self.assertEqual([first["image_digest"], second["image_digest"]], [self.green.digest, self.red.digest])
