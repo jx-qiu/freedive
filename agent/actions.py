@@ -23,12 +23,14 @@ desktop. Keys go to the focused control. Check the destination before typing.
 
 Output only commands, up to {MAX_ACTIONS} per turn, one per line. Use bare arguments.
 TEXT is the literal rest of the line. Quotes and backslashes are literal.
-Send predictable actions together. End your response to get a new frame.
+Send predictable actions together. End your response for the latest observation.
 To observe without acting, output a single period (.) and end your response.
 Standalone period lines are ignored and never separate actions into turns.
 Recheck the latest images each turn. Act when ready.
-Inputs run in order while you observe and decide. Observations can lag.
-Check results visually before repeating an action or claiming success.
+Inputs run in order while you observe and decide. Observations are delayed.
+The latest image may predate an input, and apps can take time to redraw.
+An unchanged screen does not mean the input failed. If unsure, observe again.
+Verify the result visually before repeating an action or claiming success.
 
 Actions
 open APP NAME
@@ -66,9 +68,8 @@ Without cmd, hold can combine up to three keys.
 down and up press and release a single key or mouse1 (left), mouse2 (right),
 mouse3 (middle). Multiple keys and one button can stay down across turns.
 Release before changing apps. Move with a button down to drag, including across displays.
-cursor N X Y is the measured pointer position when sampled, even while inputs are pending.
-held lists inputs currently down, including timed holds. pending counts unfinished commands.
-Omitted held or pending means none. While pending, send only new inputs.
+cursor N X Y is the measured pointer position when sampled.
+held lists keys and buttons down when sampled, including timed holds. Omitted when empty.
 Past actions are attempts. Verify their effects. skipped identifies an unsent command.
 input_failed ACTION ERROR reports an executor failure. Later commands still run.
 Check the images and input state to decide how to recover.

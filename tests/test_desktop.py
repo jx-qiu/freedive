@@ -13,7 +13,6 @@ from aiohttp.test_utils import TestServer
 from agent.actions import Command, parse
 from agent.native import CLIENT
 from transport.link import Link
-from server.screen import RemoteScreen
 from server.service import app_for
 from tests.benchmark_desktop import Desktop
 from tests.test_loop import Model
@@ -95,12 +94,11 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
         await server.start_server()
         url = str(server.make_url("/").with_scheme("ws"))
         args = options(["--url", url, "--timeout", "15"], headless=True)
-        with patch.object(RemoteScreen, "post_input_timeout", 2):
-            async with asyncio.timeout(20), Fixture(execute=False, fixture=True) as screen:
-                # Setup consumes native serial 1 before the benchmark starts.
-                self.assertIsNone(await screen.dispatch_and_wait(parse("press a", []), await screen.latest()))
-                async with benchmark_runner(args) as run:
-                    result = await run(screen, "cards", "Check both displays.", args)
+        async with asyncio.timeout(20), Fixture(execute=False, fixture=True) as screen:
+            # Setup consumes native serial 1 before the benchmark starts.
+            self.assertIsNone(await screen.dispatch_and_wait(parse("press a", []), await screen.latest()))
+            async with benchmark_runner(args) as run:
+                result = await run(screen, "cards", "Check both displays.", args)
         self.assertEqual(result, ("finished", 2, True, "Checked both displays"))
         self.assertEqual(receipts, [("click", 22, (400, 300), None)])
         for _, _, images in model.requests:

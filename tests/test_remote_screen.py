@@ -89,7 +89,7 @@ class RemoteTests(unittest.IsolatedAsyncioTestCase):
             self.push(seq, 1 + seq / 10)
         frames, state = await asyncio.wait_for(pending, 2)
         self.assertEqual([(f.display_id, f.seq) for f in frames], [(22, 3), (11, 1)])
-        self.assertEqual(state, dict(pending=0, held=["shift"], cursor=[11, 10, 15]))
+        self.assertEqual(state, dict(held=["shift"], cursor=[11, 10, 15]))
         primary, secondary = map(View, frames)
         self.assertEqual(primary.image.size, (320, 200))
         self.assertIs(secondary.image, image)
@@ -195,90 +195,60 @@ class RemoteTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.screen.stopped.is_set())
         self.assertFalse(self.screen.frames)
 
-    async def test_receipt_does_not_make_earlier_pixels_post_input(self):
+    async def test_observation_never_waits_for_receipts_or_post_input_video(self):
         frame = await self.start()
         await self.issue(frame)
-        self.result(1)
-        self.push(2, 1.1, through=1)
-        next_frame = asyncio.create_task(self.screen.observe())
-        await asyncio.sleep(0)
-        self.assertFalse(next_frame.done())
-        self.push(3, 1.4, through=1)
-        (after,), state = await next_frame
-        self.assertEqual((after.seq, state["pending"]), (3, 0))
-        self.assertTrue(self.screen.observation_metrics["aligned"])
+        with patch.object(self.screen.updated, "wait", side_effect=AssertionError("unexpected video barrier")):
+            (same,), state = await self.screen.observe()
+            self.assertIs(same, frame)
+            self.assertNotIn("pending", state)
+            self.assertEqual(self.screen.observation_metrics["pending"], 1)
+            self.assertFalse(self.screen.observation_metrics["aligned"])
+
+            self.result(1)
+            self.push(2, 1.1, through=1)
+            (before,), _ = await self.screen.observe()
+            self.assertEqual(before.seq, 2)
+            self.assertEqual(self.screen.observation_metrics["pending"], 0)
+            self.assertFalse(self.screen.observation_metrics["aligned"])
+            self.push(3, 1.4, through=1)
+            (after,), _ = await self.screen.observe()
+            self.assertEqual(after.seq, 3)
+            self.assertTrue(self.screen.observation_metrics["aligned"])
         outcome = self.screen.dispatch_metrics["native"]
         self.assertEqual(outcome["capture_to_input_ms"], 125)
         self.assertEqual(outcome["queue_ms"], 25)
         self.assertEqual(outcome["execution_ms"], 125)
 
-    async def test_click_waits_for_its_display_but_keyboard_waits_for_all(self):
+    async def test_display_alignment_is_diagnostic_only(self):
         self.screen.layout(1, self.layout + [dict(id=11, shotWidth=320, shotHeight=200)])
-        self.screen.post_input_timeout = 5
         self.push(1, 1, display=11)
         self.push(1, 1)
         frames, _ = await self.screen.observe()
-        await self.issue(frames[1], "click 1 12 20")
-        self.result(1)
-        self.push(2, 1.5, through=1, display=11)
-        frames, _ = await asyncio.wait_for(self.screen.observe(), .5)
-        self.assertEqual(self.screen.observation_metrics["through"], {11: 1, 22: 0})
-        self.assertTrue(self.screen.observation_metrics["aligned"])
-        await self.issue(frames[0], "press a")
-        self.result(2, finished=1.7)
-        self.push(3, 1.8, through=2, display=11)
-        self.push(2, 1, confirmed=1.8, through=1)
-        pending = asyncio.create_task(self.screen.observe())
-        await asyncio.sleep(0)
-        self.assertFalse(pending.done())
-        self.push(3, 1, confirmed=1.9, through=2)
-        await asyncio.wait_for(pending, .5)
-        self.assertEqual(self.screen.observation_metrics["through"], {11: 2, 22: 2})
-        self.assertTrue(self.screen.observation_metrics["aligned"])
-
-    async def test_launch_times_out_unaligned_if_one_display_predates_completion(self):
-        self.screen.layout(1, self.layout + [dict(id=11, shotWidth=320, shotHeight=200)])
-        self.screen.post_input_timeout = .01
-        self.push(1, 1)
-        self.push(1, 1, display=11)
-        frames, _ = await self.screen.observe()
-        await self.issue(frames[0], "open Finder")
-        self.result(1)
-        self.push(2, 1.5, through=1)
-        self.push(2, 1, confirmed=1.2, through=1, display=11)
-        frames, state = await asyncio.wait_for(self.screen.observe(), .5)
-        self.assertEqual(state["pending"], 0)
-        self.assertFalse(self.screen.observation_metrics["aligned"])
-        # A later click must not restart the expired wait on display 11.
-        self.screen.post_input_timeout = 5
-        await self.issue(frames[0], "click 1 12 20")
-        self.result(2, finished=1.6)
-        self.push(3, 1.7, through=2)
-        await asyncio.wait_for(self.screen.observe(), .5)
-        self.assertFalse(self.screen.observation_metrics["aligned"])
-        self.push(3, 1, confirmed=1.5, through=1, display=11)
-        await asyncio.wait_for(self.screen.observe(), .5)
-        self.assertTrue(self.screen.observation_metrics["aligned"])
-
-    async def test_complete_but_unseen_input_has_an_explicit_alignment_timeout(self):
-        frame = await self.start()
-        self.screen.post_input_timeout = .01
-        await self.issue(frame)
-        self.result(1)
-        (old,), state = await asyncio.wait_for(self.screen.observe(), .5)
-        self.assertEqual((old.seq, state["pending"]), (1, 0))
-        self.assertFalse(self.screen.observation_metrics["aligned"])
-        self.push(2, 1, confirmed=2, through=1)
-        await self.screen.observe()
-        self.assertTrue(self.screen.observation_metrics["aligned"])
+        with patch.object(self.screen.updated, "wait", side_effect=AssertionError("unexpected video barrier")):
+            await self.issue(frames[1], "click 1 12 20")
+            self.result(1)
+            self.push(2, 1.5, through=1, display=11)
+            frames, _ = await self.screen.observe()
+            self.assertTrue(self.screen.observation_metrics["aligned"])
+            for serial, line in enumerate(("press a", "open Finder"), 2):
+                await self.issue(frames[0], line)
+                self.result(serial, finished=serial)
+                self.push(serial + 1, serial + .1, through=serial, display=11)
+                frames, _ = await self.screen.observe()
+                self.assertEqual([f.seq for f in frames], [serial - 1, serial + 1])
+                self.assertFalse(self.screen.observation_metrics["aligned"])
+                self.push(serial, 1, confirmed=serial + .2, through=serial)
+                frames, _ = await self.screen.observe()
+                self.assertTrue(self.screen.observation_metrics["aligned"])
 
     async def test_idle_heartbeat_reuses_pixels_and_keeps_distinct_timestamp(self):
         frame = await self.start()
         await self.issue(frame)
         self.result(1)
         self.push(2, 1, confirmed=1.5, through=1)
-        (idle,), state = await self.screen.observe()
-        self.assertEqual((idle.seq, idle.captured, state["pending"]), (2, 1, 0))
+        (idle,), _ = await self.screen.observe()
+        self.assertEqual((idle.seq, idle.captured), (2, 1))
         self.assertIs(idle.pixels, frame.pixels)
         self.assertIs(View(idle).image, View(frame).image)
         self.assertEqual((await self.issue(idle))["seq"], 2)
@@ -287,46 +257,33 @@ class RemoteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(outcome["capture_to_input_ms"], 600)
         self.assertEqual(outcome["confirmed_to_input_ms"], 100)
 
-    async def test_bounded_alignment_and_unacknowledged_actions(self):
+    async def test_late_failure_reported_once_even_if_video_arrives_first(self):
         frame = await self.start()
-        self.screen.post_input_timeout = .01
         await self.issue(frame)
-        _, state = await asyncio.wait_for(self.screen.observe(), .5)
-        self.assertEqual(state["pending"], 1)
         self.push(2, 1.5, through=1)
-        _, state = await self.screen.observe()
-        self.assertEqual(state["pending"], 1)
+        (new,), state = await self.screen.observe()
+        self.assertEqual(new.seq, 2)
+        self.assertNotIn("input_failed", state)
+        self.assertEqual(self.screen.observation_metrics["pending"], 1)
         self.result(1, error="private error")
         _, state = await self.screen.observe()
-        self.assertEqual(state["pending"], 0)
         self.assertEqual(state["input_failed"], [["press", "execution"]])
         _, state = await self.screen.observe()
         self.assertNotIn("input_failed", state)
 
-    async def test_hold_receipt_confirms_press_while_key_stays_down(self):
+    async def test_held_state_comes_from_video_independently_of_receipts(self):
         frame = await self.start()
-        self.screen.post_input_timeout = 5
         await self.issue(frame, "hold space 2000")
         self.push(2, 1.5, held=["space"], pending=1)
-        observation = asyncio.create_task(self.screen.observe())
-        await asyncio.sleep(0)
-        self.assertFalse(observation.done())
+        _, state = await self.screen.observe()
+        self.assertEqual(state["held"], ["space"])
         self.result(1)
         self.push(3, 1.5, through=1, held=["space"])
-        _, state = await asyncio.wait_for(observation, .5)
-        self.assertEqual((state["held"], state["pending"]), (["space"], 0))
-        self.assertTrue(self.screen.observation_metrics["aligned"])
+        _, state = await self.screen.observe()
+        self.assertEqual(state["held"], ["space"])
         self.push(4, 1.5, confirmed=3.5, through=1, held=[])
         _, state = await self.screen.observe()
         self.assertEqual(state["held"], [])
-
-    async def test_drag_does_not_block_observation(self):
-        frame = await self.start()
-        self.screen.post_input_timeout = 5
-        await self.issue(frame, "drag 1 10 20 to 1 80 40")
-        self.push(2, 1.5, held=["mouse1"], pending=1)
-        _, state = await asyncio.wait_for(self.screen.observe(), .5)
-        self.assertEqual((state["held"], state["pending"]), (["mouse1"], 1))
 
     async def test_pause_discards_pending_and_resume_needs_fresh_epoch(self):
         frame = await self.start()
@@ -346,8 +303,9 @@ class RemoteTests(unittest.IsolatedAsyncioTestCase):
         self.push(2, 2, epoch=2)
         self.push(3, 3)
         await asyncio.wait_for(resuming, .5)
-        (new,), state = await self.screen.observe()
-        self.assertEqual((new.seq, state["pending"]), (2, 0))
+        (new,), _ = await self.screen.observe()
+        self.assertEqual(new.seq, 2)
+        self.assertEqual(self.screen.observation_metrics["pending"], 0)
         self.assertTrue(await self.screen.act(parse("press a", (View(frame),)), frame))
         action = await self.issue(new)
         self.assertEqual((action["epoch"], action["id"]), (2, 2))
@@ -406,44 +364,33 @@ class RemoteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.screen.dispatch_metrics["native"]["status"], "unconfirmed")
         await self.screen.cancel_inputs()
 
-    async def test_receipts_stream_while_newer_commands_are_outstanding(self):
+    async def test_agent_can_dispatch_across_turns_before_receipts_and_uses_sampled_cursor(self):
         self.screen.layout(1, self.layout)
-        self.push(1, 1)
-        metrics = asyncio.Queue()
-        with closing(Memory(":memory:", "task", "Check")) as memory:
-            model = Model(["press a"], ["press b"], ["done Checked"])
-            agent = Agent(self.screen, model, memory, log=lambda _: None, on_metrics=metrics.put_nowait)
-            run = asyncio.create_task(agent.run())
-            try:
-                async with asyncio.timeout(3):
-                    self.assertEqual((await self.out.get())["line"], "press a")
-                    self.result(1)
-                    self.push(2, 1.4, through=1)
-                    self.assertEqual((await self.out.get())["line"], "press b")
-                    self.assertEqual((await metrics.get())["turn"], 1)
-                    self.assertTrue(metrics.empty())
-                    self.result(2)
-                    self.push(3, 1.6, through=2)
-                    self.assertEqual(await run, "Checked")
-                    self.assertEqual([(await metrics.get())["turn"] for _ in range(2)], [2, 3])
-                    self.assertEqual(agent.metrics, [])
-            finally:
-                run.cancel()
-                await asyncio.gather(run, return_exceptions=True)
-
-    async def test_real_agent_retains_input_metrics_and_checks_new_observation(self):
-        self.screen.layout(1, self.layout)
-        self.push(1, 1)
-        model = Model(["click 1 100 10\npress a"], ["done Checked"])
+        self.push(1, 1, cursor=[22, 5, 7])
+        # The first receipt beats its pixels. The second cursor sample beats
+        # its receipt. Both relative commands must use the FIFO destination.
+        model = Model(["move 1 100 10\n", lambda: self.result(1)],
+                      ["delta 2 3\n", lambda: self.push(2, 1.4, through=2, cursor=[22, 98, 11])],
+                      ["scroll 0 40"], ["done Checked"])
         with closing(Memory(":memory:", "task", "Check")) as memory:
             agent = Agent(self.screen, model, memory, log=lambda _: None)
-            run = asyncio.create_task(agent.run())
-            self.assertEqual((await self.out.get())["line"], "click 100 10")
-            self.assertEqual((await self.out.get())["line"], "press a")
-            self.result(1)
-            self.result(2)
-            self.push(2, 1.4, through=2)
-            self.assertEqual(await asyncio.wait_for(run, 1), "Checked")
+            async with asyncio.timeout(3):
+                run = asyncio.create_task(agent.run())
+                try:
+                    for line in ("move 100 10", "delta 102 13 2 3", "scroll 98 11 0 40"):
+                        self.assertEqual((await self.out.get())["line"], line)
+                    self.result(2)
+                    self.result(3)
+                    self.assertEqual(await run, "Checked")
+                finally:
+                    run.cancel()
+                    await asyncio.gather(run, return_exceptions=True)
             self.assertEqual((await self.out.get())["op"], "cancel")
-            self.assertEqual([row["frame"] for row in agent.metrics], [1, 2])
-            self.assertEqual(agent.metrics[0]["actions"][1]["native"]["status"], "completed")
+            self.assertEqual([row["frame"] for row in agent.metrics], [1, 1, 2, 2])
+            self.assertEqual(agent.metrics[2]["capture"]["pending"], 1)
+            self.assertEqual(agent.metrics[1]["actions"][0]["native"]["status"], "completed")
+            self.assertIn("cursor 1 5 7", model.requests[1][1])
+            self.assertIn("cursor 1 98 11", model.requests[2][1])
+            for _, prompt, _ in model.requests:
+                self.assertNotIn("pending", prompt)
+                self.assertNotIn("cursor_behind", prompt)

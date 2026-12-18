@@ -40,7 +40,7 @@ Each display has its own size allowance. The server counts tiles to decide how m
 
 The [embedded adapter](../gateway/embedded.py) keeps a single vLLM request open across turns. Two in-memory queues carry observations and replies between the agent and the adapter. The adapter passes GPU embedding descriptors to vLLM by default and appends observations between replies through vLLM's `StreamingInput`. The engine and GPU workers still handle model execution.
 
-The first turn includes the operating instructions, current goal, text history, numbered images and display sizes. Later turns add new events and images. They repeat display sizes when the display count or dimensions change. The model sees the measured cursor when available, plus any held inputs, pending commands and input failures.
+The first turn includes the operating instructions, current goal, text history, numbered images and display sizes. Later turns add new events and images. They repeat display sizes when the display count or dimensions change. The model sees the measured cursor when available, plus any held inputs and native input failures.
 
 If an image's number, display, crop, dimensions and RGB pixels match the previous turn, the agent sends an “unchanged” label to the model. The Mac continues streaming video. The agent includes full views after a pause, at the start of a new context and for explicitly recalled images.
 
@@ -52,9 +52,9 @@ The model can send up to six [action lines](actions.md) per reply. The [parser](
 
 For a click, the [server](../agent/vision.py) converts the model’s image coordinates into capture pixels and sends the command with its source display, frame sequence and action ID over the same WebSocket. [Swift](../native/Client/Display.swift) uses the display's scale and origin to convert those pixels into global macOS coordinates. The [input executor](../native/Client/InputExecutor.swift) posts tagged Quartz events in order. For typing, it uses the current keyboard layout with a Unicode fallback.
 
-The server allows up to 12 outstanding commands. After short actions it waits up to 200 ms in total for receipts and video. Each targeted display must provide a frame captured or confirmed after its last input. A click targets one display. Keyboard input and app launches require confirmation from every active display because macOS chooses where they land. ScreenCaptureKit can confirm unchanged pixels.
+After the first frame from each display arrives, every turn selects the latest decoded frames immediately. A turn can reuse an earlier frame, see an input in progress or see only some displays update. A receipt reports what the Mac executor did. The application may still be rendering its response. The model checks the images before repeating an action.
 
-If the deadline expires, the agent sees the latest available frames and the server records `capture.aligned=false`. A later click on one display does not restart an expired wait on another. A receipt reports the executor’s outcome on the Mac. Only a later observation can show how the app responded.
+Receipts and frame alignment feed [timing diagnostics](development.md#find-the-source-of-a-delay). Neither controls frame selection. The server limits the input FIFO to 12 outstanding commands. At capacity, sending the next command waits for a slot. For relative gestures, the executor follows the last queued pointer destination until the sampled cursor reflects that command.
 
 The Mac acknowledges a [timed hold](actions.md#open-apps-and-type) when it posts the press. It schedules the release locally using a monotonic clock, so the queue can continue and the model can observe while the input is down. Automatic release updates `held` on the video stream without issuing a second receipt. An explicit `drag` still runs as one gesture in the queue.
 

@@ -75,7 +75,6 @@ class Sample:
 
 
 class RemoteScreen(Screen):
-    post_input_timeout = .2
     video_timeout = 8
 
     def __init__(self, send, *, execute: bool, fixture=False, on_frame: Callable[[int, ModelImage], None] | None = None):
@@ -93,9 +92,9 @@ class RemoteScreen(Screen):
         self._watchdog = None
         self._serial = 0
         self._pending: dict[int, PendingInput] = {}
-        # Per display: action ID, Mac completion time and server wait deadline.
-        self._completed: dict[int, tuple[int, float, float]] = {}
-        self._sync_until = 0
+        self._last_pointer = 0
+        # Only for telemetry. A receipt cannot tell us when the app redraws.
+        self._completed: dict[int, tuple[int, float]] = {}
         self.failures = []
 
     def layout(self, epoch, displays):
@@ -177,7 +176,7 @@ class RemoteScreen(Screen):
         self.samples.clear()
         self.frames.clear()
         self._completed.clear()
-        self._sync_until = 0
+        self._last_pointer = 0
         self.failures.clear()
         for item in self._pending.values():
             item.finish(status)
@@ -206,39 +205,23 @@ class RemoteScreen(Screen):
                 await self.updated.wait()
         await super().resume()
 
-    def _alignment_deadline(self) -> float | None:
-        """None means every receipt and post-input sample has arrived."""
-        if self._pending:
-            return self._sync_until
-        # A timed-out display stays unaligned, but an input on another
-        # display must not renew its wait.
-        return max((until for d, (serial, finished, until) in self._completed.items()
-                    if self.samples[d].meta["through"] < serial or self.samples[d].confirmed < finished),
-                   default=None)
-
     async def observe(self):
         async with self._observing:
             return await self._observe()
 
     async def _observe(self):
         start = monotonic()
-        while not self.stopped.is_set() and not self.paused.is_set():
-            if self.displays and len(self.samples) == len(self.displays):
-                deadline = self._alignment_deadline()
-                if deadline is None or any(item.verb == "drag" for item in self._pending.values()):
-                    break
-                remaining = min(deadline, start + self.post_input_timeout) - monotonic()
-                if remaining <= 0:
-                    break
-            else:
-                remaining = self.video_timeout
-            self.updated.clear()
-            try:
-                async with asyncio.timeout(remaining):
+        # Only startup and resume need the first sample from each display.
+        # Later turns use whatever video has arrived, even during an input.
+        try:
+            async with asyncio.timeout(self.video_timeout):
+                while not self.displays or len(self.samples) < len(self.displays):
+                    if self.stopped.is_set() or self.paused.is_set():
+                        break
+                    self.updated.clear()
                     await self.updated.wait()
-            except TimeoutError:
-                if not self.displays or len(self.samples) < len(self.displays):
-                    raise TimeoutError("Timed out waiting for desktop video") from None
+        except TimeoutError:
+            raise TimeoutError("Timed out waiting for desktop video") from None
         if self.stopped.is_set():
             raise RuntimeError(self.reason)
         if self.paused.is_set():
@@ -246,13 +229,17 @@ class RemoteScreen(Screen):
 
         epoch = self.epoch
         samples = [self.samples[d] for d in self.displays]
-        pending = len(self._pending)
         latest = max(samples, key=lambda s: s.confirmed).meta
-        state = dict(pending=pending, held=latest["held"], cursor=latest.get("cursor"))
+        state = dict(held=latest["held"], cursor=latest.get("cursor"))
+        if latest["through"] < self._last_pointer:
+            state["cursor_behind"] = True
         if self.failures:
             state["input_failed"], self.failures = self.failures, []
         self.observation_metrics = dict(
-            epoch=self.epoch, pending=pending, aligned=deadline is None,
+            epoch=self.epoch, pending=len(self._pending),
+            aligned=not self._pending and all(
+                self.samples[d].meta["through"] >= serial and self.samples[d].confirmed >= finished
+                for d, (serial, finished) in self._completed.items()),
             frame_wait_ms=round((monotonic() - start) * 1000, 2),
             confirmed={d: s.confirmed for d, s in self.samples.items()},
             through={d: s.meta["through"] for d, s in self.samples.items()},
@@ -304,13 +291,14 @@ class RemoteScreen(Screen):
         receipt = asyncio.get_running_loop().create_future()
         self._pending[self._serial] = PendingInput(cmd.action_name, receipt, outcome)
         start = monotonic()
-        self._sync_until = start + self.post_input_timeout
         try:
             self.send(dict(op="input", id=self._serial, epoch=self.epoch, display=cmd.display_id,
                            seq=frame.seq, sourceDisplay=frame.display_id, line=native_line(cmd)))
         except ConnectionError as error:
             self.stop(str(error))
             raise
+        if cmd.point:
+            self._last_pointer = self._serial
         self.dispatch_metrics["send_ms"] = round((monotonic() - start) * 1000, 2)
 
     def result(self, event):
@@ -320,13 +308,12 @@ class RemoteScreen(Screen):
         if not item:
             return
         started, finished = event["started"], event["finished"]
-        self._sync_until = monotonic() + self.post_input_timeout
         # macOS chooses where keys and app launches land. The source image
         # alone cannot tell us which display should show their effects.
         display = item.outcome["display"]
         targets = self.displays if display is None else (display,)
         for target in targets:
-            self._completed[target] = event["id"], finished, self._sync_until
+            self._completed[target] = event["id"], finished
         item.outcome.update(started=started, finished=finished,
                             queue_ms=round((started - event["received"]) * 1000, 2),
                             execution_ms=round((finished - started) * 1000, 2),
@@ -338,7 +325,6 @@ class RemoteScreen(Screen):
             item.finish("failed", code)
         else:
             item.finish("simulated" if self.simulated else "completed")
-        self.updated.set()
 
     async def drain_inputs(self):
         if self._pending:

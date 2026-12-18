@@ -19,7 +19,6 @@ from transport.client import header, native, options, session
 from transport.media import pack
 from tests.test_ws_media import encode, sample
 from server.service import app_for, serve
-from server.screen import RemoteScreen
 from transport.doctor import check_inputs, main as doctor
 from tests.test_loop import Model
 
@@ -98,12 +97,36 @@ class WebSocketSessionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((await ws.receive_json())["status"], "finished")
                 await ws.send_json(dict(op="paused", epoch=epoch, reason="Finished"))
 
+    async def test_more_turns_without_receipts_and_metrics_without_more_turns(self):
+        self.model = Model(["press a"], ["press b"], ["done Checked"])
+        self.model.model = "scripted"
+        async with asyncio.timeout(5), ClientSession() as client, client.ws_connect(self.args.url) as ws:
+            await ws.receive_json()
+            await ws.send_json(dict(op="start", epoch=1, task="check", goal="Type",
+                                    displays=[dict(id=11, shotWidth=192, shotHeight=128)],
+                                    execute=True, fixture=True, plan=False, budget=12000, turns=3))
+            picture, = encode([32])
+            await ws.send_bytes(pack(sample(), bytes(picture)))
+            # The second command must arrive without another frame or receipt.
+            first, second = await ws.receive_json(), await ws.receive_json()
+            self.assertEqual([first["line"], second["line"]], ["press a", "press b"])
+            for command in (first, second):
+                # Receive turn 1 metrics while input 2 is still outstanding.
+                await ws.send_json(dict(op="result", epoch=1, id=command["id"],
+                                        received=2510061, started=2510061, finished=2510061.1))
+                row = (await ws.receive_json())["metrics"]
+                self.assertEqual(row["turn"], command["turn"])
+                self.assertEqual(row["frame"], 1)
+                self.assertEqual(row["capture"]["pending"], row["turn"] - 1)
+                self.assertEqual(row["actions"][0]["native"]["status"], "simulated")
+            self.assertEqual((await ws.receive_json())["metrics"]["turn"], 3)
+            self.assertEqual((await ws.receive_json())["status"], "finished")
+
     async def run_fixture(self, *turns, panel=None, reader=None, exit_code=0):
         self.model = Model(*turns)
         self.model.model = "scripted"
         self.metrics, self.out = StringIO(), StringIO()
-        # Allow a busy CI machine time to decode the post-input heartbeat.
-        with patch.object(RemoteScreen, "post_input_timeout", 2), redirect_stdout(self.out):
+        with redirect_stdout(self.out):
             async with asyncio.timeout(15):
                 result = await session(self.args, panel=panel, reader=reader, metrics=self.metrics)
         self.assertEqual(result, exit_code, self.out.getvalue())
@@ -136,7 +159,7 @@ class WebSocketSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.modes, ["overlap", "prepare"])
 
     @requires_client
-    async def test_two_displays_input_receipt_and_post_input_video(self):
+    async def test_two_displays_preserve_receipt_even_when_video_lags(self):
         before, after = await self.run_fixture(["cli", "ck 2 400 300\n."], ["done Red and blue"])
         self.assertEqual(self.modes, ["overlap", "overlap"])
         _, prompt, images = self.model.requests[0]
@@ -153,11 +176,11 @@ class WebSocketSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(receipt["seq"], before["displays"][1]["frame"])
         self.assertEqual(receipt["status"], "simulated")
         self.assertGreaterEqual(receipt["confirmed_to_input_ms"], 0)
-        self.assertTrue(after["capture"]["aligned"])
-        self.assertEqual(after["capture"]["through"]["22"], receipt["id"])
-        self.assertGreaterEqual(after["capture"]["confirmed"]["22"], receipt["finished"])
         self.assertIn("Finished · Red and blue", self.out.getvalue())
-        self.assertTrue(check_inputs([before, after]))
+        capture = after["capture"]
+        self.assertEqual(check_inputs([before, after]),
+                         capture["through"]["22"] >= receipt["id"]
+                         and capture["confirmed"]["22"] >= receipt["finished"])
 
     @requires_client
     async def test_timed_holds_allow_movement_and_early_release_across_turns(self):
@@ -167,11 +190,12 @@ class WebSocketSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([a["verb"] for a in before["actions"]], ["hold", "hold", "delta"])
         self.assertTrue(all(a["native"]["status"] == "simulated"
                             for row in (before, during) for a in row["actions"]))
-        self.assertEqual(during["capture"]["pending"], 0)
-        self.assertTrue(during["capture"]["aligned"])
-        self.assertIn("held w mouse1", self.model.requests[1][1])
-        self.assertNotIn("held ", self.model.requests[2][1])
-        self.assertTrue(after["capture"]["aligned"])
+        actions = before["actions"] + during["actions"]
+        self.assertEqual([a["native"]["id"] for a in actions], [1, 2, 3, 4, 5])
+        self.assertEqual([a["verb"] for a in during["actions"]], ["up", "up"])
+        self.assertEqual(after["actions"], [])
+        for _, prompt, _ in self.model.requests:
+            self.assertNotIn("pending", prompt)
 
     @requires_client
     async def test_doctor_detects_wrong_display_despite_success_report(self):

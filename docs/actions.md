@@ -12,11 +12,11 @@ type notes.txt
 press enter
 ```
 
-The model should wait for the next observation to check the results. Commands already sent can still run if an earlier action fails. A missed click, for example, can send the next keystroke to the wrong field.
+The model should check subsequent observations for the result before repeating the search. Commands already sent can still run if an earlier action fails. A missed click, for example, can send the next keystroke to the wrong field.
 
 - Each reply allows **up to six commands**, one per line. Use bare arguments. Each line can contain up to 4,096 printable characters.
 - The [agent loop](../agent/loop.py) ignores blank lines and lines containing only a period (`.`). A period between commands does not trigger a new observation.
-- An empty reply or a period alone requests the next observation. The server may briefly [wait for post-input video](architecture.md#4-act-while-the-reply-is-arriving). This counts as a turn and leaves held inputs in place.
+- An empty reply or a period alone requests the [latest available frames](architecture.md#4-act-while-the-reply-is-arriving). These may be the same frames the model just saw. This counts as a turn and leaves held inputs in place.
 - A syntax error ends the batch. An unavailable target, such as an out-of-bounds point, rejects that action and allows later commands to run. The model gets feedback on a subsequent turn.
 - `done` and `stop` must each appear alone in a reply.
 
@@ -110,9 +110,9 @@ The agent returns up to 4,096 characters per `read` or `history` command in the 
 
 ## Interpret feedback and finish
 
-The model may see `cursor 1 220 90`, `held shift mouse1` or `pending 2` alongside the images. These report the sampled cursor, held inputs and number of commands awaiting a receipt. A receipt can arrive before the app redraws. The agent omits `held` and `pending` when empty. An `input_failed` line names the action and the native error. A `skipped` message means the agent did not send that command.
+The model sees the sampled pointer position when available, such as `cursor 1 220 90`. A line like `held shift mouse1` lists keys and buttons down at sample time, including timed holds. The agent omits `held` when empty. An `input_failed` line names the action and the native error. A `skipped` message means the agent did not send that command.
 
-For a timed hold, the receipt confirms the press. The input can still appear in `held` after `pending` reaches zero. After checking the result and releasing held inputs, the model can end the instruction with a standalone reply.
+Images can predate a command, and an app may still be redrawing after receiving it. If the effect is unclear, observe again before repeating the command. After checking the result and releasing held inputs, the model can end the instruction with a standalone reply.
 
 ```text
 done I found notes.txt in the Documents folder.

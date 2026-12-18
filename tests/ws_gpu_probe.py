@@ -82,8 +82,6 @@ async def probe():
         def publish():
             nonlocal seq
             seq += 1
-            # The clicked display's post-input confirmation can wake the agent.
-            # Send the other screen first so both new images are in flight.
             for display in reversed(streams):
                 key, data = streams[display](seq, click is not None)
                 link.push(dict(display=display, epoch=1, seq=seq, captured=captured,

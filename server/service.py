@@ -111,6 +111,7 @@ class Session:
             elif msg["epoch"] == screen.epoch:
                 if msg["op"] == "result":
                     screen.result(msg)
+                    self.agent.flush_metrics()
                 elif msg["op"] == "paused":
                     screen.suspend(msg.get("reason"))
                     if self.model.vision:

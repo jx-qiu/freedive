@@ -53,8 +53,8 @@ The server sends metrics over the WebSocket as input receipts arrive and on paus
 
 | Question | Fields to inspect |
 | --- | --- |
-| Did the agent wait for a frame? | `capture.frame_wait_ms` measures the wait for media and input receipts. `capture.snapshot_ms` also includes preparation of the server’s display views. |
-| Did the frame follow the last input? | `capture.pending` counts missing receipts. Even at zero, `capture.aligned` can be false if video lags. In the same `capture.epoch`, check that `capture.through` reached `native.id` and `capture.confirmed` reached `native.finished` on the targeted display. For keyboard input and app launches check every display. |
+| Did the agent wait for a frame? | `capture.frame_wait_ms` measures time to select the latest decoded frames, including the first frame from each display at startup or resume. `capture.snapshot_ms` also includes preparation of the server’s display views. |
+| Did the frame follow the last input? | `capture.pending` counts outstanding receipts at selection. Even at zero, `capture.aligned` can be false if video lags. Both fields are diagnostic only. In the same `capture.epoch`, check that `capture.through` reached `native.id` and `capture.confirmed` reached `native.finished` on the targeted display. For keyboard input and app launches check every display. |
 | Did the agent include another image? | `images_sent` counts image slots included in the prompt. `rgb_bytes` counts the size of all views in the observation, including unchanged slots. `speculative_bytes` counts RGB bytes processed in the background. |
 | Was vision work ready in time? | Check `capture.prepared_displays`, `capture.prepare_ms`, `vision_path`, `vision_ready` and `vision_overlap_ms`. See [vision metrics](vision.md#read-the-metrics). |
 | Did it start a new context? | `context_before` drops to zero in a new window. Compare `context_tokens` with `context_limit`. Input token usage covers the incremental update. |

@@ -191,7 +191,7 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(goal=goal):
                 self.assertEqual(await requests(goal), baseline)
 
-    async def test_passive_turns_while_pending_do_not_add_input_or_history(self):
+    async def test_passive_turns_hide_queue_depth_and_do_not_add_input_or_history(self):
         frames = tuple(self.screen.frames.values())
         self.screen.observe = AsyncMock(side_effect=[
             (frames, {"pending": n}) for n in (0, 2, 1, 0)
@@ -199,9 +199,8 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         model = Model(["click 1 40 20\npress a"], ["."], [], ["done Done"])
         agent = self.agent(model, turns=4)
         self.assertEqual(await agent.run(), "Done")
-        for (system, prompt, _), pending in zip(model.requests, (0, 2, 1, 0), strict=True):
-            self.assertEqual([s for s in prompt.splitlines() if s.startswith("pending ")],
-                             [f"pending {pending}"] if pending else [])
+        for system, prompt, _ in model.requests:
+            self.assertNotIn("pending", system + prompt)
             self.assertNotIn("Last input sent", prompt)
             self.assertIn("single period (.)", system)
             self.assertNotIn("wait", system + prompt)
@@ -225,7 +224,7 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         model = Model([".", lambda: setattr(model, "used", 20)], ["."], ["stop Check"])
         await self.agent(model).run()
         first_prompt, changed, idle = (request[1] for request in model.requests)
-        self.assertTrue(first_prompt.endswith("Displays 1=320x200\nheld shift mouse1\npending 1\nCommands only."))
+        self.assertTrue(first_prompt.endswith("Displays 1=320x200\nheld shift mouse1\nCommands only."))
         self.assertEqual(changed, "Displays 1=320x200 2=320x200\ninput_failed type keyHeld\nCommands only.")
         self.assertEqual(idle, "Commands only.")
 
@@ -544,10 +543,10 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         self.screen.push(1, pixels("blue"), display_id=21)
         frames = tuple(self.screen.frames.values())
         self.screen.observe = AsyncMock(side_effect=[
-            (frames, {"pending": 0, "cursor": (21, 70, 60)}),
-            (frames, {"pending": 1, "cursor": (0, 21, 30)}),
-            (frames, {"pending": 0, "cursor": (0, 1, 2)}),
-            (frames, {"pending": 0, "cursor": (0, 4, 5)}),
+            (frames, {"cursor": (21, 70, 60)}),
+            (frames, {"cursor_behind": True, "cursor": (0, 21, 30)}),
+            (frames, {"cursor": (0, 1, 2)}),
+            (frames, {"cursor": (0, 4, 5)}),
         ])
         model = Model(["delta 4 8"], ["delta 0 5"], ["scroll 0 40"], ["done Moved"])
         self.assertEqual(await self.agent(model, turns=4).run(), "Moved")
@@ -560,9 +559,9 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
     async def test_pending_keyboard_input_does_not_pin_the_pointer(self):
         frames = tuple(self.screen.frames.values())
         self.screen.observe = AsyncMock(side_effect=[
-            (frames, {"pending": 0, "cursor": (0, 10, 20)}),
+            (frames, {"cursor": (0, 10, 20)}),
             (frames, {"pending": 1, "cursor": (0, 70, 80)}),
-            (frames, {"pending": 0, "cursor": (99, 20, 30)}),
+            (frames, {"cursor": (99, 20, 30)}),
         ])
         model = Model(["press tab"], ["down mouse1\nup mouse1"], ["done Clicked"])
         self.assertEqual(await self.agent(model).run(), "Clicked")
@@ -637,7 +636,8 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await asyncio.wait_for(agent.run(), 1), "ready")
         self.assertEqual([m["frame"] for m in agent.metrics], [1, 3])
         system, prompt, images = model.requests[1]
-        self.assertIn("Observations can lag", system)
+        self.assertIn("Observations are delayed", system)
+        self.assertIn("apps can take time to redraw", system)
         self.assertNotIn("ms old", prompt)
         self.assertEqual(agent.metrics[1]["frame_age_ms"], agent.metrics[1]["displays"][0]["age_ms"])
         self.assertLess(agent.metrics[1]["frame_wait_ms"], 100)

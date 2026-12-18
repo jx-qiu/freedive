@@ -29,8 +29,6 @@ def observation(views, desktop):
     context = ""
     if held := desktop.get("held"):
         context += f"held {' '.join(held)}\n"
-    if pending := desktop.get("pending"):
-        context += f"pending {pending}\n"
     for action, error in desktop.get("input_failed", ()):
         context += f"input_failed {action} {error}\n"
     sample = desktop.get("cursor")
@@ -142,7 +140,7 @@ class Agent:
                     return Assistance(reason)
                 self.log(reason if self.idle else f"Paused · {reason}")
                 self.crop = self.recalled = self.queued_cursor = None
-                self._flush_metrics()
+                self.flush_metrics()
                 await self.screen.resume()
                 if not self.idle:
                     self.memory.record("interrupted", f"{reason} Resumed. The last response may contain unsent "
@@ -187,7 +185,7 @@ class Agent:
                 await asyncio.gather(work, pause, return_exceptions=True)
             await self.screen.pause(message, status=status)
 
-    def _flush_metrics(self):
+    def flush_metrics(self):
         ready = self.metrics
         if self.on_metrics:
             # Dispatch may keep the FIFO nonempty for an entire task. Release
@@ -215,7 +213,7 @@ class Agent:
                 self.log("  Context full · resampling after compaction")
                 continue
             if self.on_metrics:
-                self._flush_metrics()
+                self.flush_metrics()
             if result:
                 return result
         raise TurnLimit(f"Turn limit ({self.max_turns}) reached without completion")
@@ -291,8 +289,9 @@ class Agent:
             context += (f"Image {len(images)}: past view from turn {recalled.turn}, read-only "
                         f"(display {recalled.number}). Never target this image.\n")
 
-        # Only queued gestures need the destination of an earlier command.
-        if not (desktop and desktop.get("pending")):
+        # Relative gestures follow the queued destination until the cursor
+        # sample catches up. The model always sees the measured position.
+        if not (desktop and desktop.get("cursor_behind")):
             self.queued_cursor = None
         # A short cue keeps the model from appending prose to a command or period.
         prompt = self.proposal + context + past + "Commands only."
