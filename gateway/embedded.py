@@ -10,6 +10,11 @@ from .skydive_gateway import Engine, serve_session
 from .visual import pipeline
 
 
+def _video_decoder():
+    from .video import Decoder
+    return Decoder()
+
+
 def with_agent(lifespan):
     """Accept WebSocket sessions after vLLM is ready and stop all agents before engine shutdown."""
     @asynccontextmanager
@@ -30,6 +35,8 @@ class EmbeddedModel(InferenceModel):
         super().__init__(state.engine_client.model_config.served_model_name)
         self.state = state
         self.vision = pipeline(state, mode)
+        if mode == "overlap":
+            self.video_decoder = _video_decoder
 
     async def open(self):
         return _Channel(self.state)

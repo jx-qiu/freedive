@@ -4,24 +4,28 @@ The language workers own the tensor-parallel process group. This encoder
 uses full vision weights and local GEMMs so it can run concurrently without
 entering any of their collectives. Selected spans stay on the GPU.
 """
+from functools import lru_cache
 import json
 from pathlib import Path
 
-from PIL import Image
 from safetensors import safe_open
 import torch
 from torch.nn import functional as F
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from vllm.models.deepseek_v4.common.ops.vision import vision_qk_rotary, vision_rms_norm
-from vllm.models.deepseek_v4.common.vision import get_vision_cos_sin
-from vllm.models.deepseek_v41.common.mm_preprocess import (
-    DeepseekV4VLImageProcessor, image_token_types,
-)
-from vllm.models.deepseek_v41.common.vl_cudagraph import DeepseekV4VLEncoderCudaGraphMixin
+from vllm.models.deepseek_v4.common.vision import _compute_vision_cos_sin
 from vllm.transformers_utils.configs.deepseek_v41 import DeepseekV41Config
 
 from .pool import Embedding
+from .preprocess import ImageProcessor
+
+
+@lru_cache(maxsize=8)
+def _positions(height, width, dim, theta, device):
+    # vLLM's public cache lacks a device key. Build all positions on this GPU.
+    with device:
+        return _compute_vision_cos_sin(height, width, dim, theta)
 
 
 class Tower:
@@ -29,11 +33,8 @@ class Tower:
         root = Path(model_path)
         config = DeepseekV41Config(**json.loads((root / "config.json").read_text()))
         self.config = config
-        self.processor = DeepseekV4VLImageProcessor(config)
         self.device = torch.device("cuda", device)
-        # Match the vLLM processor's CPU rounding (notably pixel value 127).
-        values = torch.arange(256, dtype=torch.float32, device="cpu")
-        self.normalized = ((values / 255 - 0.5) / 0.5).to(self.device, torch.bfloat16)
+        self.processor = ImageProcessor(config, self.device)
         self.weights = {}
 
         # Select only the vision entries in each mmap'd safetensors shard.
@@ -57,11 +58,8 @@ class Tower:
         cfg = self.config
         heads = cfg.vision_n_heads
         dim = cfg.vision_dim // heads
-        cos, sin = get_vision_cos_sin(height, width, dim // 2, cfg.vision_rope_theta)
-        cos, sin = cos.to(self.device), sin.to(self.device)
-        # Keep H2D at one byte per channel. Match the processor's BF16 normalization.
-        pixels = patches.flatten(1).to(self.device).int()
-        x = self._linear("vision.patch_embed.proj", self.normalized[pixels])
+        cos, sin = _positions(height, width, dim // 2, cfg.vision_rope_theta, self.device)
+        x = self._linear("vision.patch_embed.proj", patches.flatten(1))
         for i in range(cfg.vision_n_layers):
             block = f"vision.blocks.{i}."
             h = vision_rms_norm(x, self.weights[block + "norm1.weight"], 1e-6)
@@ -87,15 +85,23 @@ class Tower:
         merged = F.unfold(grid.unsqueeze(0), r, stride=r).squeeze(0).T
         return self._linear("aligner.w2", F.gelu(self._linear("aligner.w1", merged)))
 
+    def _span(self, projected, rows, cols):
+        # Delimiters occupy fixed slots. Avoid constructing per-token host indices.
+        span = projected.new_empty((rows * (cols + 1) + 2, projected.shape[1]))
+        span[0] = self.image_start
+        grid = span[1:-1].view(rows, cols + 1, -1)
+        grid[:, :cols] = projected.view(rows, cols, -1)
+        grid[:, -1] = self.image_newline
+        span[-1] = self.image_end
+        return span
+
     @torch.inference_mode()
-    def encode(self, image: Image.Image) -> Embedding:
-        patches, h, w, rows, cols = self.processor(image, do_rescale=False, do_normalize=False)
+    def encode(self, image: torch.Tensor) -> Embedding:
         with torch.cuda.device(self.device), sdpa_kernel(SDPBackend.CUDNN_ATTENTION):
+            patches, h, w, rows, cols = self.processor(image)
             features = self._vision(patches, h, w)
             projected = self._align(features, h, w)
-            span = DeepseekV4VLEncoderCudaGraphMixin._build_image_span(
-                self, projected, image_token_types(rows, cols))
-            span = span.contiguous()
+            span = self._span(projected, rows, cols)
             # Publish only completed work to the preparation cache.
             torch.cuda.current_stream().synchronize()
             return Embedding(span, rows, cols)

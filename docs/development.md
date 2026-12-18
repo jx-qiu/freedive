@@ -46,7 +46,7 @@ Preview and live sessions record sensitive data. Review [what gets saved](usage.
 3. Follow `previous` back to the start of that model conversation. The first request contains `system`. Read each update in order, starting with `prefix`, then the image labels and JPEGs, then `prompt`.
 4. Compare `output` with `actions` in the metrics. A partial or interrupted reply can contain commands the agent never sent. For a command that did run, check its `native.status` and the **next** observation for the app’s response.
 
-A slot listed in `reused_slots` told the model that its image was unchanged. The corresponding JPEG on disk normally shares storage with the preceding file via a hard link. The trace writer creates these lossy previews separately. The agent passes RGB views or prepared model inputs to vLLM in memory. Recalled images and close-ups appear alongside current displays in the order the model saw them.
+A slot listed in `reused_slots` told the model that its image was unchanged. The corresponding JPEG on disk normally shares storage with the preceding file via a hard link. The trace writer downloads GPU views to create these lossy previews. Leave tracing disabled to avoid that copy. The agent passes RGB views or prepared model inputs to vLLM in memory. Recalled images and close-ups appear alongside current displays in the order the model saw them.
 
 ## Find the source of a delay
 

@@ -26,6 +26,8 @@ def state():
 class EmbeddedTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.model = EmbeddedModel(state(), "overlap")
+        self.span = object()
+        self.model.vision.prepare = AsyncMock(return_value=(self.span, 3))
         self.addAsyncCleanup(self.model.vision.clear)
         self.window = await self.enterAsyncContext(aclosing(self.model.window()))
         self.engine = FakeEngine(["press a", "", "done blue"])
@@ -44,34 +46,38 @@ class EmbeddedTests(unittest.IsolatedAsyncioTestCase):
               patch.object(Image.Image, "tobytes", side_effect=forbidden)):
             self.assertEqual(await self.ask(), "press a")
             self.assertEqual(self.window.diagnostics["backend"], "embedded")
-            self.assertEqual(self.window.diagnostics["vision_path"], "pixels")
+            self.assertEqual(self.window.diagnostics["vision_path"], "embed")
+            self.assertEqual(self.window.diagnostics["vision_ready"], 0)
             self.assertEqual(await self.ask(), "")
             self.assertEqual(self.window.diagnostics["vision_path"], "unchanged")
             self.assertTrue(await self.window.resume())
             self.assertEqual(await self.ask(), "done blue")
         a, b, c = self.engine.updates
-        self.assertIs(a["vision"][0], self.frame)
+        self.assertIs(a["vision"][0], self.span)
         self.assertEqual(b["vision"], [])
         self.assertEqual(b["images"], [None])
-        self.assertIs(c["vision"][0], self.frame)
+        self.assertIs(c["vision"][0], self.span)
         self.assertIsNone(c["system"])
+        self.model.vision.prepare.assert_awaited_once_with(self.frame)
         self.engines.assert_called_once()
 
-    async def test_embeddings_and_fresh_rgb_keep_their_own_references(self):
-        value = object()
+    async def test_prepared_and_cold_images_both_pass_embedding_references(self):
+        second = object()
         vision = self.model.vision
-        vision.prepare = AsyncMock(return_value=(value, 3))
+        vision.prepare.side_effect = [(self.span, 3), (second, 7)]
         vision.begin([])
         vision.offer(1, self.frame)
         await vision.task
         vision.finish(None)
         await self.ask()
         self.assertEqual(self.window.diagnostics["vision_path"], "embed")
-        self.assertIs(self.engine.updates[-1]["vision"][0], value)
+        self.assertEqual(self.window.diagnostics["vision_ready"], 1)
+        self.assertIs(self.engine.updates[-1]["vision"][0], self.span)
         fresh = RGB(Image.new("RGB", self.frame.size, "red"))
         await self.ask(fresh)
-        self.assertIs(self.engine.updates[-1]["vision"][0], fresh)
-        self.assertEqual(self.window.diagnostics["vision_path"], "pixels")
+        self.assertIs(self.engine.updates[-1]["vision"][0], second)
+        self.assertEqual(self.window.diagnostics["vision_path"], "embed")
+        self.assertEqual(self.window.diagnostics["vision_ready"], 0)
 
     async def test_text_window_and_full_context_use_the_same_session_protocol(self):
         plan = FakeEngine(["the plan"])
@@ -95,6 +101,31 @@ class EmbeddedTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("sensitive data", str(raised.exception) + str(logs.output))
         self.assertFalse(await self.window.resume())
         self.engines.assert_called_once()
+
+    async def test_pool_pressure_rotates_a_live_window_after_release(self):
+        await self.ask()
+        self.engine.render = AsyncMock(side_effect=WindowFull)
+        with self.assertRaises(WindowFull):
+            await self.ask(RGB(Image.new("RGB", self.frame.size, "green")))
+        self.assertTrue(self.window.diagnostics["gpu_buffer_full"])
+        self.engine.lease.aclose.assert_awaited_once()
+        self.assertTrue(self.engine.closed.is_set())
+
+    async def test_oversized_initial_frame_reports_the_gpu_limit(self):
+        self.engine.render = AsyncMock(side_effect=WindowFull)
+        with self.assertRaisesRegex(GatewayError, "FREEDIVE_GPU_BUFFER_MIB"):
+            await self.ask()
+        self.assertTrue(self.window.diagnostics["gpu_buffer_full"])
+        self.engine.lease.aclose.assert_awaited_once()
+
+    async def test_foreground_encoding_failure_allows_a_fresh_window_on_resume(self):
+        self.model.vision.prepare.side_effect = ValueError("private screen data")
+        with self.assertRaises(GatewayError) as raised:
+            await self.ask()
+        self.assertEqual(str(raised.exception), "Visual encoding failed (ValueError)")
+        self.assertFalse(self.engine.updates)
+        self.assertFalse(await self.window.resume())
+        self.assertIsNone(self.window.channel)
 
     async def test_close_during_prefill_cancels_the_engine_task(self):
         started = asyncio.Event()

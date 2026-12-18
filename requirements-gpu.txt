@@ -1,0 +1,3 @@
+# Add to the existing Linux vLLM environment. The Mac uses requirements.txt.
+-r requirements.txt
+PyNvVideoCodec==3.0.0

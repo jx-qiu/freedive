@@ -6,6 +6,7 @@ from functools import lru_cache
 import os
 from time import monotonic, time
 
+from agent.persistent import WindowFull
 from agent.visual import VisualPipeline
 from .pool import Embedding
 
@@ -23,7 +24,7 @@ def _encode(model_path, image):
     tower = _tower(model_path)
     start = monotonic()
     embedding = tower.encode(image)
-    return replace(embedding, image=image), (monotonic() - start) * 1000
+    return embedding, (monotonic() - start) * 1000
 
 
 def pipeline(state, mode):
@@ -132,19 +133,14 @@ async def render(engine, message, content, first):
     if items:
         if isinstance(items[0], Embedding):
             offsets = await engine.lease.publish(keys, items)
-            if offsets is not None:
-                patches = [Patches.from_gpu(item, key, engine.lease.pool_id, offset)
-                           for item, key, offset in zip(items, keys, offsets, strict=True)]
-                engine.transfer = {"gpu_embedding_bytes": sum(item.nbytes for item in items),
-                                   "gpu_descriptor_bytes": 40 * len(items)}
-                return assemble(ids, patches)
-            engine.transfer = {
-                "vision_path": "pixels", "gpu_buffer_full": True, "vision_ready": 0,
-                "vision_encode_ms": 0, "vision_prepare_ms": 0, "vision_overlap_ms": 0,
-            }
-            images = [item.image for item in items]
-        else:
-            images = [item.native for item in items]
+            if offsets is None:
+                raise WindowFull()
+            patches = [Patches.from_gpu(item, key, engine.lease.pool_id, offset)
+                       for item, key, offset in zip(items, keys, offsets, strict=True)]
+            engine.transfer = {"gpu_embedding_bytes": sum(item.nbytes for item in items),
+                               "gpu_descriptor_bytes": 40 * len(items)}
+            return assemble(ids, patches)
+        images = [item.native for item in items]
         prompt["multi_modal_data"] = {"image": images}
         prompt["multi_modal_uuids"] = {"image": ["freedive-pixels-" + key for key in keys]}
     renderer = engine.renderer.online_renderer.renderer

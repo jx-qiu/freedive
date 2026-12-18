@@ -11,12 +11,30 @@ from math import ceil
 from struct import pack
 from threading import Lock
 from time import monotonic
+from typing import Protocol
 
 from PIL import Image, ImageChops
 
 CHANGE_THRESHOLD = .08
 THUMBNAIL_SIZE = (128, 80)
 DISPLAY_TILES = 1536
+
+
+class ModelImage(Protocol):
+    """A read-only view with an identity stable across unchanged observations."""
+    size: tuple[int, int]
+    native: object
+    digest: str
+
+    @property
+    def nbytes(self) -> int: ...
+
+    @property
+    def jpeg(self) -> bytes: ...
+
+
+class Thumbnail(Protocol):
+    def difference(self, other) -> float: ...
 
 
 def _jpeg(image):
@@ -59,6 +77,8 @@ class RGB:
 
 
 def _difference(a, b):
+    if not isinstance(a, Image.Image):
+        return a.difference(b)
     diff = ImageChops.difference(a, b)
     return sum(diff.histogram()[32:]) / (diff.width * diff.height)
 
@@ -101,17 +121,18 @@ class Frame:
     seq: int
     size: tuple[int, int]  # Native input grid, independent of the model view.
     pixels: Image.Image | None  # Decoded video, local fixtures and masked benchmarks.
-    thumbnail: Image.Image
+    thumbnail: Image.Image | Thumbnail
     captured: float | None  # Native session clock shared with command results.
     local_time: float  # Local receipt time minus native encoding time.
     display_id: int = 0
     encoding_ms: float = 0
     # Keep only the normal view and the most recent inspection for this image.
-    views: dict[str, tuple[tuple[int, ...], RGB]] = field(default_factory=dict, repr=False)
+    views: dict[str, tuple[tuple[int, ...], ModelImage]] = field(default_factory=dict, repr=False)
     native: NativePixels | None = field(default=None, repr=False)
+    device_view: Callable[[tuple, tuple], ModelImage] | None = field(default=None, repr=False)
 
-    def cache_rgb(self, preview: Image.Image):
-        self.views["full"] = ((0, 0, *self.size, *preview.size), RGB(preview, take_ownership=True))
+    def cache_view(self, preview: ModelImage):
+        self.views["full"] = ((0, 0, *self.size, *preview.size), preview)
 
     @classmethod
     def from_image(cls, seq: int, image: Image.Image, *, display_id=0, captured=None, encoding_s=0):
@@ -254,6 +275,10 @@ class View:
         if cached and cached[0] == key:
             self.image = cached[1]
             return
+        if frame.device_view:
+            self.image = frame.device_view(self.box, self.size)
+            frame.views[slot] = key, self.image
+            return
         src = frame.native.get() if frame.native else frame.pixels
         if self.is_detail:
             src = src.crop(self.box)
@@ -289,8 +314,8 @@ def action_views(frames):
 class PastView:
     turn: int
     number: int
-    thumbnail: Image.Image
-    image: RGB
+    thumbnail: Image.Image | Thumbnail
+    image: ModelImage
 
 
 class Keyframes:
@@ -300,7 +325,7 @@ class Keyframes:
         self.frames: deque[PastView] = deque(maxlen=4)
         self.last: dict[int, PastView] = {}
 
-    def observe(self, turn, views) -> bool:
+    async def observe(self, turn, views) -> bool:
         # recall TURN identifies one image. Favor the largest visual change
         # when more than one display changed on the same turn.
         current = {}
@@ -311,7 +336,7 @@ class Keyframes:
             previous = self.last.get(frame.display_id)
             current[frame.display_id] = PastView(turn, number, frame.thumbnail, view.image)
             if previous and previous.thumbnail is not frame.thumbnail:
-                change = _difference(previous.thumbnail, frame.thumbnail)
+                change = await asyncio.to_thread(_difference, previous.thumbnail, frame.thumbnail)
                 if change > threshold:
                     best, threshold = previous, change
         self.last = current

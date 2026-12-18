@@ -31,6 +31,7 @@ class InferenceModel:
 
     trace = None
     vision = None
+    video_decoder = None
     backend: str
 
     def __init__(self, model, *, watermark=.80, timeout=90):
@@ -169,7 +170,7 @@ class InferenceWindow:
                     self.diagnostics["trace"] = str(request.path)
                 if self.channel is None:
                     await self._open()
-                message["vision"] = (visual.select(selected, self.diagnostics) if visual else
+                message["vision"] = (await visual.select(selected, self.diagnostics) if visual else
                                      [image for image in selected if image is not None])
                 self.diagnostics.update(context_limit=self.limit, context_before=self.used,
                                         prefix_bytes=len(prefix.encode()), images_sent=len(images) - payload.count(None),
@@ -202,6 +203,11 @@ class InferenceWindow:
                         return
                     elif event["type"] == "full" and "ttft_ms" not in self.diagnostics:
                         status = "full"
+                        if event.get("gpu_buffer_full"):
+                            self.diagnostics["gpu_buffer_full"] = True
+                            if fresh:
+                                raise GatewayError("No room for this observation in the GPU buffer. "
+                                                   "Increase FREEDIVE_GPU_BUFFER_MIB on the server.")
                         if fresh:
                             raise GatewayError("Initial observation exceeds the model context")
                         raise WindowFull()

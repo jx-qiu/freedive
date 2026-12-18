@@ -36,6 +36,35 @@ class RemoteTests(unittest.IsolatedAsyncioTestCase):
         frames, _ = await self.screen.observe()
         return frames[0]
 
+    async def test_device_view_reuses_heartbeat_and_crops_without_host_pixels(self):
+        full, detail = object(), object()
+        calls = []
+
+        def view(box, size):
+            calls.append((box, size))
+            return full if size == (320, 200) else detail
+
+        class Picture:
+            width, height = 320, 200
+
+            def prepare(self, seq, captured, local, display, previous):
+                from agent.vision import Frame
+                frame = Frame(seq, (320, 200), None, object(), captured, local, display,
+                              device_view=view)
+                View(frame)
+                return frame
+
+        self.screen.layout(1, self.layout)
+        self.push(1, 1, video=Picture())
+        (first,), _ = await self.screen.observe()
+        self.assertIs(View(first).image, full)
+        self.assertEqual(self.screen.observation_metrics["gpu_displays"], 1)
+        self.push(2, 1, video=Picture(), confirmed=1.5)
+        (idle,), _ = await self.screen.observe()
+        self.assertIs(View(idle).image, full)
+        self.assertIs(View(idle, box=(5, 7, 15, 19)).image, detail)
+        self.assertEqual(calls, [((0, 0, 320, 200), (320, 200)), ((5, 7, 15, 19), (10, 12))])
+
     async def issue(self, frame, text="press a"):
         self.assertIsNone(await self.screen.act(parse(text, (View(frame),)), frame))
         return self.out.get_nowait()

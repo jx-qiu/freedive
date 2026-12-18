@@ -8,7 +8,7 @@ import os
 from time import monotonic
 from uuid import uuid4
 
-from agent.persistent import image_label
+from agent.persistent import WindowFull, image_label
 from . import visual
 from .pool import Lease
 
@@ -89,6 +89,7 @@ async def serve_session(engine, incoming, send):
     await send(dict(type="ready", limit=engine.limit, slots=engine.slots))
     used = 0
     output = engine.generate()
+    full = dict(type="full")
     try:
         while True:
             try:
@@ -96,7 +97,11 @@ async def serve_session(engine, incoming, send):
             except TimeoutError:
                 return
             start = monotonic()
-            prompt = await engine.render(message, first=not used)
+            try:
+                prompt = await engine.render(message, first=not used)
+            except WindowFull:
+                full["gpu_buffer_full"] = True
+                break
             size = len(prompt["prompt_token_ids"])
             # Refuse before enqueue. Oversize streaming updates may otherwise be
             # silently discarded while the caller waits forever for an answer.
@@ -137,4 +142,4 @@ async def serve_session(engine, incoming, send):
             await closing
             raise
     # The consumer closes this channel immediately upon receiving 'full'.
-    await send(dict(type="full"))
+    await send(full)

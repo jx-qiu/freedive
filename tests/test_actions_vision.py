@@ -257,7 +257,7 @@ class CommandTests(unittest.TestCase):
                 parse(line, self.views)
 
 
-class VisionTests(unittest.TestCase):
+class VisionTests(unittest.IsolatedAsyncioTestCase):
     def test_each_display_keeps_its_full_budget_and_image_order(self):
         frames = tuple(Frame.from_image(1, pixels(size), display_id=i)
                        for size, i in [((2560, 1663), 45), ((1440, 2560), 7), ((2560, 1440), 838)])
@@ -287,15 +287,15 @@ class VisionTests(unittest.TestCase):
         self.assertEqual(detail.point(255, 127), (511, 255))
         self.assertEqual(detail.crop(0, 0, 64, 64), (256, 128, 320, 192))
 
-    def test_history_keeps_only_four_departed_views_per_instruction(self):
+    async def test_history_keeps_only_four_departed_views_per_instruction(self):
         history = Keyframes()
         view = View(Frame.from_image(1, pixels()))
-        history.observe(1, (view,))
-        history.observe(2, (view,))
+        await history.observe(1, (view,))
+        await history.observe(2, (view,))
         self.assertFalse(history.describe())
         for turn in range(3, 9):
             data = pixels(patch=(0, 0, 256, 256)) if turn % 2 else pixels()
-            history.observe(turn, (View(Frame.from_image(turn, data)),))
+            await history.observe(turn, (View(Frame.from_image(turn, data)),))
         self.assertEqual([item.turn for item in history.frames], [4, 5, 6, 7])
         self.assertEqual(history.get(6).image, view.image)
         with self.assertRaises(ValueError):
@@ -328,7 +328,7 @@ class VisionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             fit(512, 256, 0)
 
-    def test_grid_depends_only_on_target_and_dimensions(self):
+    async def test_grid_depends_only_on_target_and_dimensions(self):
         source = pixels()
         before = Frame.from_image(7, source, display_id=12)
         other = Frame.from_image(7, source, display_id=13)
@@ -338,8 +338,8 @@ class VisionTests(unittest.TestCase):
         self.assertFalse(before.same_grid(resized))
         self.assertTrue(before.same_grid(changed))
         history = Keyframes()
-        history.observe(1, action_views([before]))
-        self.assertTrue(history.observe(2, action_views([changed])))
+        await history.observe(1, action_views([before]))
+        self.assertTrue(await history.observe(2, action_views([changed])))
 
     def test_screen_snapshots_mutable_pixels_and_reuses_views(self):
         screen = Screen()
@@ -356,15 +356,15 @@ class VisionTests(unittest.TestCase):
         self.assertIsNot(View(frame, 2048, (0, 0, 100, 90)).image, detail.image)
         self.assertEqual(len(frame.views), 2)
 
-    def test_tiny_change_invalidates_cached_view_even_if_thumbnail_is_similar(self):
+    async def test_tiny_change_invalidates_cached_view_even_if_thumbnail_is_similar(self):
         screen = Screen()
         screen.push(1, pixels((1600, 1024)))
         first = screen.current
         old = View(first)
         screen.push(2, pixels((1600, 1024), patch=(10, 10, 25, 25)))
         history = Keyframes()
-        history.observe(1, action_views([first]))
-        self.assertFalse(history.observe(2, action_views([screen.current])))
+        await history.observe(1, action_views([first]))
+        self.assertFalse(await history.observe(2, action_views([screen.current])))
         self.assertNotEqual(old.image, View(screen.current).image)
 
     def test_non_rgb_frames_are_refused(self):

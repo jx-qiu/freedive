@@ -270,7 +270,7 @@ class Agent:
         frames, desktop = await self.screen.observe()
         wait_ms = round((monotonic() - requested) * 1000)
         views = await asyncio.to_thread(action_views, frames)
-        saved = self.keyframes.observe(turn, views)
+        saved = await self.keyframes.observe(turn, views)
         inspection, self.crop = self.crop, None
         if inspection:
             previous, box = inspection

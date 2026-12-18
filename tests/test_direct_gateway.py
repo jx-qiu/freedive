@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from PIL import Image
 
+from agent.persistent import WindowFull
 from agent.vision import RGB
 from agent.visual import VisualPipeline
 from gateway import visual
@@ -47,11 +48,11 @@ def vllm_stubs():
     })
 
 
-def embedding(rows, cols, image=None):
+def embedding(rows, cols):
     count = rows * (cols + 1) + 2
     # A tensor double without CPU copy or serialization methods.
     span = SimpleNamespace(shape=(count, 64), nbytes=count * 128)
-    return Embedding(span, rows, cols, image=image)
+    return Embedding(span, rows, cols)
 
 
 class DirectRendererTests(unittest.IsolatedAsyncioTestCase):
@@ -154,21 +155,11 @@ class DirectRendererTests(unittest.IsolatedAsyncioTestCase):
         await self.render([None], [], first=False)
         self.assertEqual(self.engine.transfer, {})
 
-    async def test_full_pool_falls_back_to_original_pixels_for_every_image(self):
-        a, b = [embedding(1, 3, Image.new("RGB", (2, 1), color)) for color in ("red", "blue")]
+    async def test_full_pool_requests_rotation_without_a_host_copy(self):
         self.engine.lease.publish.return_value = None
-        prompt = await self.render(["b", None, "a"], [b, a])
-        self.assertTrue(self.process.await_args.kwargs["skip_mm_cache"])
-        self.assertTrue(prompt["skip_mm_cache"])
-        first, second = prompt["multi_modal_data"]["image"]
-        self.assertIs(first, b.image)
-        self.assertIs(second, a.image)
-        self.assertEqual(prompt["multi_modal_uuids"]["image"],
-                         ["freedive-pixels-b", "freedive-pixels-a"])
-        self.assertEqual(self.engine.transfer, {
-            "vision_path": "pixels", "gpu_buffer_full": True, "vision_ready": 0,
-            "vision_encode_ms": 0, "vision_prepare_ms": 0, "vision_overlap_ms": 0,
-        })
+        with self.assertRaises(WindowFull):
+            await self.render(["b", None, "a"], [embedding(1, 3), embedding(2, 3)])
+        self.process.assert_not_awaited()
 
     async def test_gpu_span_must_match_grid(self):
         bad = embedding(1, 3)
@@ -261,10 +252,10 @@ class BackendTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(vision.task)
         vision.finish(None)
         stats = {}
-        item, = vision.select([None, self.card], stats)
+        item, = await vision.select([None, self.card], stats)
         self.assertIs(item, self.card)
         self.assertEqual(stats["vision_path"], "pixels")
-        self.assertEqual(vision.select([None], stats), [])
+        self.assertEqual(await vision.select([None], stats), [])
         self.assertEqual(stats["vision_path"], "unchanged")
 
     async def test_cpu_pipeline_uses_native_renderer_and_image(self):
@@ -278,10 +269,16 @@ class BackendTests(unittest.IsolatedAsyncioTestCase):
         create.assert_awaited_once_with(renderer, self.card.native, self.card.digest)
         pipeline.finish(None)
         stats = {}
-        item, = pipeline.select([self.card], stats)
+        item, = await pipeline.select([self.card], stats)
         self.assertIs(item, create.return_value)
         self.assertEqual(stats["vision_path"], "patch")
         self.assertEqual(stats["vision_encode_ms"], 0)
+        fresh = RGB(Image.new("RGB", (2, 1), "red"))
+        first, second = await pipeline.select([self.card, None, fresh], stats)
+        self.assertIs(first, self.card)
+        self.assertIs(second, fresh)
+        self.assertEqual(stats["vision_path"], "pixels")
+        self.assertEqual(stats["vision_ready"], 0)
 
     async def test_gpu_tower_receives_original_image_off_loop(self):
         thread = threading.get_ident()
@@ -303,9 +300,8 @@ class BackendTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(worker[0][1], self.card.native)
         pipeline.finish(None)
         stats = {}
-        item, = pipeline.select([self.card], stats)
+        item, = await pipeline.select([self.card], stats)
         self.assertIs(item.span, result.span)
-        self.assertIs(item.image, self.card.native)
         self.assertEqual(stats["vision_path"], "embed")
 
 
@@ -343,7 +339,7 @@ class OverlapTests(unittest.IsolatedAsyncioTestCase):
         self.vision.finish(None)
         self.assertEqual(self.calls, [self.red, self.blue])
         stats = {}
-        self.assertEqual(self.vision.select([self.blue], stats), [{"image_digest": self.blue.digest}])
+        self.assertEqual(await self.vision.select([self.blue], stats), [{"image_digest": self.blue.digest}])
         self.assertEqual(stats["vision_superseded"], 1)
         self.assertEqual(stats["speculative_bytes"], self.red.nbytes + self.blue.nbytes)
 
@@ -355,35 +351,67 @@ class OverlapTests(unittest.IsolatedAsyncioTestCase):
         self.vision.finish(None)
         self.assertEqual(self.calls, [self.red, self.green])
         stats = {}
-        green, red, other = self.vision.select([self.green, None, self.red, self.red], stats)
+        green, red, other = await self.vision.select([self.green, None, self.red, self.red], stats)
         self.assertIs(red, other)
         self.assertEqual([green["image_digest"], red["image_digest"]], [self.green.digest, self.red.digest])
         self.assertEqual(stats["vision_ready"], 3)
         self.assertEqual(stats["vision_encode_ms"], 16)
 
-    async def test_slow_prediction_does_not_delay_current_frame(self):
+    async def test_selection_joins_running_prediction_and_counts_only_actual_overlap(self):
+        stats = {}
+        with patch("agent.visual.monotonic", return_value=10) as clock:
+            await self.hold_prediction(self.red)
+            clock.return_value = 10.005
+            self.vision.finish(10.002)
+            selecting = asyncio.create_task(self.vision.select([self.red], stats))
+            await asyncio.sleep(0)
+            self.assertFalse(selecting.done())
+            clock.return_value = 10.008
+            self.release.set()
+            value, = await asyncio.wait_for(selecting, 1)
+        self.assertEqual(value, {"image_digest": self.red.digest})
+        self.assertEqual(self.calls, [self.red])
+        self.assertEqual(stats["vision_ready"], 0)
+        self.assertEqual(stats["vision_overlap_ms"], 3)
+        self.assertEqual(stats["vision_wait_ms"], 3)
+        self.assertEqual(stats["speculative_bytes"], self.red.nbytes)
+
+    async def test_cancelled_selection_keeps_running_prediction(self):
         await self.hold_prediction(self.red)
         self.vision.finish(None)
-        value, = self.vision.select([self.red], {})
-        self.assertIs(value, self.red)
-        self.assertFalse(self.vision.task.done())
+        selecting = asyncio.create_task(self.vision.select([self.red], {}))
+        await asyncio.sleep(0)
+        selecting.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await selecting
+        self.release.set()
+        await asyncio.wait_for(self.vision.task, 1)
+        await self.vision.select([self.red], {})
+        self.assertEqual(self.calls, [self.red])
 
-    async def test_partial_hit_uses_current_pixels_for_all_changed_displays(self):
+    async def test_cold_and_partial_hits_use_one_embedding_per_unique_image(self):
         self.vision.offer(1, self.red)
         await self.vision.task
         self.vision.finish(None)
         stats = {}
-        first, second = self.vision.select([self.red, None, self.green], stats)
-        self.assertIs(first, self.red)
-        self.assertIs(second, self.green)
-        self.assertEqual(stats["vision_ready"], 0)
-        self.assertEqual(stats["vision_path"], "pixels")
+        first, second, third = await self.vision.select([self.green, None, self.red, self.green], stats)
+        self.assertIs(first, third)
+        self.assertEqual([first["image_digest"], second["image_digest"]], [self.green.digest, self.red.digest])
+        self.assertEqual(self.calls, [self.red, self.green])
+        self.assertEqual(stats["vision_ready"], 1)
+        self.assertEqual(stats["vision_path"], "embed")
+        self.assertEqual(stats["vision_encode_ms"], 16)
+        self.assertEqual(stats["speculative_bytes"], self.red.nbytes)
+        await self.vision.select([self.green, self.red], stats)
+        self.assertEqual(stats["vision_ready"], 2)
+        self.assertEqual(stats["speculative_bytes"], 0)
+        self.assertEqual(self.calls, [self.red, self.green])
 
     async def test_selection_survives_eviction_without_stalling_next_prediction(self):
         self.vision.offer(1, self.red)
         await self.vision.task
         await self.hold_prediction(self.green)
-        value, = self.vision.select([self.red], {})
+        value, = await self.vision.select([self.red], {})
         self.release.set()
         await self.vision.task
         for n in range(15):
@@ -391,27 +419,67 @@ class OverlapTests(unittest.IsolatedAsyncioTestCase):
             await self.vision.task
         self.assertEqual(len(self.vision.prepared), 16)
         self.assertEqual(value, {"image_digest": self.red.digest})
-        self.assertIs(self.vision.select([self.red], {})[0], self.red)
+        self.assertNotIn(self.red.digest, self.vision.prepared)
+        again, = await self.vision.select([self.red], {})
+        self.assertEqual(again, value)
+        self.assertIsNot(again, value)
+        self.assertEqual(len(self.vision.prepared), 16)
+
+    async def test_selection_pins_all_hits_before_a_miss_can_evict_them(self):
+        self.vision.capacity = 1
+        red, = await self.vision.select([self.red], {})
+        _, hit = await self.vision.select([self.green, self.red], {})
+        self.assertIs(hit, red)
+        self.assertEqual(self.calls, [self.red, self.green])
+        self.assertEqual(list(self.vision.prepared), [self.green.digest])
+
+    async def test_partial_miss_does_not_repeat_an_inflight_prediction_after_eviction(self):
+        self.vision.capacity = 1
+        await self.hold_prediction(self.red)
+        self.vision.finish(None)
+        selecting = asyncio.create_task(self.vision.select([self.green, self.red], {}))
+        await asyncio.sleep(0)
+        self.release.set()
+        first, second = await asyncio.wait_for(selecting, 1)
+        self.assertEqual([first["image_digest"], second["image_digest"]], [self.green.digest, self.red.digest])
+        self.assertEqual(self.calls, [self.red, self.green])
+        self.assertEqual(list(self.vision.prepared), [self.green.digest])
 
     async def test_predictions_are_private_to_each_session(self):
         self.vision.offer(1, self.red)
         await self.vision.task
         self.vision.finish(None)
         other = VisualPipeline("overlap", self.vision.prepare)
-        self.assertIs(other.select([self.red], {})[0], self.red)
-        self.assertIsNot(self.vision.select([self.red], {})[0], self.red)
+        stats = {}
+        fresh, = await other.select([self.red], stats)
+        self.assertEqual(stats["vision_ready"], 0)
+        self.assertEqual(stats["vision_path"], "embed")
+        original, = await self.vision.select([self.red], stats)
+        self.assertEqual(stats["vision_ready"], 1)
+        self.assertIsNot(fresh, original)
+        self.assertEqual(self.calls, [self.red, self.red])
 
-    async def test_prediction_failure_falls_back_to_the_current_image(self):
+    async def test_failed_prediction_can_be_encoded_on_demand(self):
+        original = self.vision.prepare
         self.vision.prepare = AsyncMock(side_effect=RuntimeError("mock failed encoder"))
         with self.assertLogs(level="WARNING"):
             self.vision.offer(1, self.red)
             await self.vision.task
         self.vision.finish(None)
+        self.vision.prepare = original
         stats = {}
-        self.assertIs(self.vision.select([self.red], stats)[0], self.red)
+        red, = await self.vision.select([self.red], stats)
+        self.assertEqual(red, {"image_digest": self.red.digest})
         self.assertEqual(stats["vision_errors"], 1)
-        self.vision.select([self.blue], stats)
+        await self.vision.select([self.blue], stats)
         self.assertEqual(stats["vision_errors"], 0)
+
+    async def test_required_encoding_failure_omits_backend_details(self):
+        self.vision.prepare = AsyncMock(side_effect=ValueError("private screen data"))
+        with self.assertRaisesRegex(RuntimeError, "^Visual encoding failed \\(ValueError\\)$"):
+            await self.vision.select([self.red], {})
+        self.assertFalse(self.vision.prepared)
+        self.assertFalse(self.vision.inflight)
 
     async def test_clear_cancels_pending_work_and_discards_prepared_images(self):
         self.vision.offer(1, self.red)
@@ -424,9 +492,22 @@ class OverlapTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.vision.generating)
         self.assertFalse(self.vision.pending)
         self.assertFalse(self.vision.prepared)
+        self.assertFalse(self.vision.inflight)
         self.assertEqual(self.calls, [self.red, self.green])
         self.vision.begin([])
-        self.assertIs(self.vision.select([self.red], {})[0], self.red)
+        self.release.set()
+        await self.vision.select([self.red], {})
+        self.assertEqual(self.calls, [self.red, self.green, self.red])
+
+    async def test_clear_cancels_foreground_encoding(self):
+        self.release.clear()
+        selecting = asyncio.create_task(self.vision.select([self.red], {}))
+        await asyncio.wait_for(self.started.wait(), 1)
+        await asyncio.wait_for(self.vision.clear(), 1)
+        with self.assertRaises(asyncio.CancelledError):
+            await selecting
+        self.assertFalse(self.vision.inflight)
+        self.assertFalse(self.vision.prepared)
 
     async def test_overlap_metric_excludes_time_before_language_decode(self):
         with patch("agent.visual.monotonic", return_value=10) as clock:
@@ -436,6 +517,6 @@ class OverlapTests(unittest.IsolatedAsyncioTestCase):
             await self.vision.task
             self.vision.finish(10.002)
             stats = {}
-            self.vision.select([self.blue], stats)
+            await self.vision.select([self.blue], stats)
         self.assertEqual(stats["vision_encode_ms"], 8)
         self.assertEqual(stats["vision_overlap_ms"], 6)

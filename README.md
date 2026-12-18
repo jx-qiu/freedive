@@ -46,6 +46,7 @@ Directory readback · 'Results for Jev'
 | --- | --- | --- |
 | `make demo` | None | A local script searches the sample directory |
 | `make probe` | Two synthetic displays | Test the WebSocket connection and model without sharing your desktop |
+| `make gpu-probe` | Two changing synthetic displays | Check GPU decode and inference on keyframes and predictive frames |
 | `make motion` | One changing synthetic display | Verify concurrent GPU encoding and the next observation after a simulated click |
 | `make preview` | All active displays | Terminal shows the first proposed actions |
 | `make live` | All active displays | The agent uses your real mouse and keyboard |

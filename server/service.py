@@ -1,5 +1,6 @@
 """Host one agent per WebSocket inside the vLLM API process."""
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, closing
 import logging
 import os
@@ -17,6 +18,18 @@ from transport.media import Frames, unpack
 from .screen import RemoteScreen
 
 VISION_MODES = ("pixels", "prepare", "overlap")
+
+
+class SoftwareDecoder:
+    """CPU baseline for pixels, prepare and scripted fixtures."""
+
+    def __init__(self):
+        self.codec = av.CodecContext.create("h264", "r")
+        self.codec.thread_count = 1
+
+    def decode(self, data):
+        frame, = self.codec.decode(av.Packet(data))
+        return frame
 
 
 class Session:
@@ -40,17 +53,34 @@ class Session:
         self.workers.clear()
 
     async def decode(self, feed):
-        # Keep each display's H.264 reference frames in order without blocking
-        # control receipts, other displays or inference on the API event loop.
+        # Each display's decoder and CUDA stream belong to one thread. A
+        # cancelled asyncio call can still be using the decoder on that thread.
+        loop = asyncio.get_running_loop()
+        worker = ThreadPoolExecutor(1, thread_name_prefix="freedive-video")
+        factory = self.model.video_decoder or SoftwareDecoder
+        decoder = None
+
+        def decode(data):
+            nonlocal decoder
+            if decoder is None:
+                decoder = factory()
+            return decoder.decode(data)
+
+        def close():
+            nonlocal decoder
+            decoder = None
+
         try:
-            decoder = av.CodecContext.create("h264", "r")
-            decoder.thread_count = 1
             while True:
                 meta, data = await feed.queue.get()
-                frame, = await asyncio.to_thread(decoder.decode, av.Packet(data))
+                frame = await loop.run_in_executor(worker, decode, data)
                 self.screen.video(meta, frame)
         except Exception as error:
+            logging.warning("Display decode failed (%s)", type(error).__name__)
             self.screen.stop(f"Video decode failed ({type(error).__name__})")
+        finally:
+            worker.submit(close)
+            await asyncio.to_thread(worker.shutdown)
 
     def send(self, msg):
         # Input can precede the turn metrics, which wait for executor receipts.

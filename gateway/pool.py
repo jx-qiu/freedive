@@ -15,7 +15,6 @@ class Embedding:
     span: object
     rows: int
     cols: int
-    image: object = None
 
     @property
     def nbytes(self):

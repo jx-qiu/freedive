@@ -4,15 +4,24 @@ import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from time import monotonic
+from typing import Protocol, runtime_checkable
 
 from av import VideoFrame
 from PIL import Image
 
 from agent.actions import native_line
-from agent.vision import DISPLAY_TILES, RGB, THUMBNAIL_SIZE, Frame, NativePixels, Screen, View, fit
+from agent.vision import DISPLAY_TILES, RGB, ModelImage, THUMBNAIL_SIZE, Frame, NativePixels, Screen, View, fit
 
 
 INPUT_ERRORS = {"invalidCommand", "application", "unknownKey", "eventCreation", "keyHeld", "mouseHeld"}
+
+
+@runtime_checkable
+class DevicePicture(Protocol):
+    width: int
+    height: int
+
+    def prepare(self, seq, captured, local, display, previous) -> Frame: ...
 
 
 @dataclass
@@ -33,7 +42,7 @@ class PendingInput:
 @dataclass
 class Sample:
     meta: dict
-    video: VideoFrame
+    video: VideoFrame | DevicePicture
     received: float
     ready: asyncio.Future[Frame] | None = None
 
@@ -48,6 +57,8 @@ class Sample:
         local = self.received - (self.confirmed - m["captured"])
         if previous and previous.captured == m["captured"]:
             return replace(previous, seq=m["seq"], local_time=local, encoding_ms=0)
+        if isinstance(self.video, DevicePicture):
+            return self.video.prepare(m["seq"], m["captured"], local, m["display"], previous)
         start = monotonic()
         # Fuse YUV conversion and scaling. Keep the decoded video for precise
         # inspection crops, without allocating a full-size RGB image up front.
@@ -58,7 +69,7 @@ class Sample:
         pixels = preview if size == preview.size else None
         frame = Frame(m["seq"], size, pixels, thumb, m["captured"], local, m["display"],
                       native=NativePixels(self.video.to_image) if pixels is None else None)
-        frame.cache_rgb(preview)
+        frame.cache_view(RGB(preview, take_ownership=True))
         frame.encoding_ms = round((monotonic() - start) * 1000, 2)
         return frame
 
@@ -67,7 +78,7 @@ class RemoteScreen(Screen):
     post_input_timeout = .2
     video_timeout = 8
 
-    def __init__(self, send, *, execute: bool, fixture=False, on_frame: Callable[[int, RGB], None] | None = None):
+    def __init__(self, send, *, execute: bool, fixture=False, on_frame: Callable[[int, ModelImage], None] | None = None):
         super().__init__()
         self.send = send
         self.dry_run = not execute
@@ -120,7 +131,7 @@ class RemoteScreen(Screen):
         if (frame.width, frame.height) != self.displays[display]:
             self.stop("Video dimensions disagree with the capture grid")
             return
-        # All confirmations of the same capture share one CPU conversion.
+        # All confirmations of the same capture share one conversion.
         if previous and previous.meta["captured"] == meta["captured"]:
             ready = previous.ready
         else:
@@ -140,7 +151,8 @@ class RemoteScreen(Screen):
                     sample = self.samples[display]
                 if sample.ready.done():
                     break
-                frame = await asyncio.to_thread(sample.prepare, None)
+                previous = self.frames.get(display)
+                frame = await asyncio.to_thread(sample.prepare, previous)
                 if display not in self.displays or self.epoch != epoch:
                     return
                 sample.ready.set_result(frame)
@@ -268,6 +280,7 @@ class RemoteScreen(Screen):
             if frame.seq != sample.meta["seq"]:
                 frame = sample.prepare(frame)  # Update heartbeat timing and sequence only.
             frames.append(frame)
+        self.observation_metrics["gpu_displays"] = sum(f.device_view is not None for f in frames)
         self.observation_metrics["prepare_ms"] = round((monotonic() - prepare_start) * 1000, 2)
         self.frames = {f.display_id: f for f in frames}
         self.observation_metrics["snapshot_ms"] = round((monotonic() - start) * 1000, 2)

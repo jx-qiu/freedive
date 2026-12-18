@@ -6,7 +6,7 @@ CLIENT = .build/native/debug/SkydiveClient
 export SKYDIVE_TIMEOUT
 export FREEDIVE_URL FREEDIVE_VISION
 
-.PHONY: live preview setup test demo client doctor check pointer-test probe motion
+.PHONY: live preview setup test demo client doctor check pointer-test probe gpu-probe motion
 .DEFAULT_GOAL := demo
 demo: .venv/.installed .build/fixture
 	$(PY) -m tests.demo
@@ -19,6 +19,9 @@ preview: setup
 
 probe: setup
 	$(PY) -m tests.ws_probe
+
+gpu-probe: .venv/.installed
+	$(PY) -m tests.ws_gpu_probe
 
 motion: .venv/.installed
 	$(PY) -m tests.ws_motion

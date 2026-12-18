@@ -26,7 +26,7 @@ The [Mac client](../transport/client.py) opens a [WebSocket](websocket.md) and d
 
 [ScreenCaptureKit](../native/Client/Capture.swift) captures each active, unmirrored display at up to 30 frames per second. [VideoToolbox](../native/Client/VideoEncoder.swift) encodes H.264 in hardware. The [Mac sender](../transport/link.py) sends each encoded frame with its [metadata](../transport/media.py) in one binary WebSocket message. Each frame carries the display ID, sequence number, capture time and sampled input state. On idle displays the Mac repeats frames and records when ScreenCaptureKit last confirmed unchanged pixels.
 
-The server decodes video continuously. [RemoteScreen](../server/screen.py) scales each display to its model size during YUV-to-RGB conversion and makes a 128 × 80 grayscale thumbnail for change detection. Each display has its own worker. Idle repeats share the processed image. A close-up reads the full decoded frame on demand.
+The server decodes video continuously. [RemoteScreen](../server/screen.py) uses NVDEC and CUDA by default for video, scaled model views and 128 × 80 grayscale thumbnails. Each display has its own worker. Idle repeats share the processed image. A close-up reads the full decoded frame on demand.
 
 | View | Size limit | Purpose |
 | --- | --- | --- |
@@ -38,13 +38,13 @@ Each display has its own size allowance. The server counts tiles to decide how m
 
 ### 3. Send the observation
 
-The [embedded adapter](../gateway/embedded.py) keeps a single vLLM request open across turns. Two in-memory queues carry observations and replies between the agent and the adapter. The adapter passes image references to the renderer and appends observations between replies through vLLM's `StreamingInput`. The engine and GPU workers still handle model execution.
+The [embedded adapter](../gateway/embedded.py) keeps a single vLLM request open across turns. Two in-memory queues carry observations and replies between the agent and the adapter. The adapter passes GPU embedding descriptors to vLLM by default and appends observations between replies through vLLM's `StreamingInput`. The engine and GPU workers still handle model execution.
 
 The first turn includes the operating instructions, current goal, text history, numbered images and display sizes. Later turns add new events and images. They repeat display sizes when the display count or dimensions change. The model sees the measured cursor when available, plus any held inputs, pending commands and input failures.
 
 If an image's number, display, crop, dimensions and RGB pixels match the previous turn, the agent sends an “unchanged” label to the model. The Mac continues streaming video. The agent includes full views after a pause, at the start of a new context and for explicitly recalled images.
 
-By default the [vision pipeline](vision.md) computes GPU embeddings while the model generates the preceding reply. The optional `prepare` mode prepares image patches on the CPU. Each session caches its own results. A turn consumes prepared results only when every required image matches the selected observation.
+By default the [vision pipeline](vision.md) computes GPU embeddings while the model generates the preceding reply. The optional `prepare` mode prepares image patches on the CPU. Each session caches its own results. The default mode prepares missing images on the GPU and retains ready results from the other displays.
 
 ### 4. Act while the reply is arriving
 
