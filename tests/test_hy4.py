@@ -18,7 +18,7 @@ TURN = (START + "user" + MIDDLE + "now" + END
 class Hy4Tests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.engine = Engine.__new__(Engine)
-        self.engine.adapter = adapter_for("hy_v4_flash")
+        self.engine.adapter = adapter_for("hy_v4_flash_vl")
         self.template = Mock(return_value=HEADER + TURN)
         self.encode = Mock(return_value=[120000, 11, 12])
         self.engine.tokenizer = SimpleNamespace(
@@ -31,6 +31,10 @@ class Hy4Tests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(self.engine.adapter, hy4)
         with self.assertRaisesRegex(ValueError, "Unsupported Freedive model"):
             adapter_for("unknown")
+
+    def test_text_only_hy4_cannot_serve_desktop_images(self):
+        with self.assertRaisesRegex(ValueError, "Unsupported Freedive model"):
+            adapter_for("hy_v4_flash")
 
     async def test_first_turn_uses_native_template_and_preserves_image_order(self):
         a, b = SimpleNamespace(native=object()), SimpleNamespace(native=object())

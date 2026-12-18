@@ -1,7 +1,8 @@
 """Hy4 Flash chat template and continuation boundaries."""
 from . import visual
 
-MODEL_TYPE = "hy_v4_flash"
+# vLLM resolves the multimodal checkpoint to its vision-language config.
+MODEL_TYPE = "hy_v4_flash_vl"
 VISION_MODES = ("pixels",)
 TEMPERATURE = 0.9
 TEXT = "text"

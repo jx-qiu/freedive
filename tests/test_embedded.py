@@ -171,7 +171,7 @@ class EmbeddedTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(order, ["model ready", "agent ready", "agent down", "model down"])
 
     async def test_hy4_defaults_to_pixels_and_rejects_deepseek_vision_modes(self):
-        app = SimpleNamespace(state=state("hy_v4_flash"))
+        app = SimpleNamespace(state=state("hy_v4_flash_vl"))
 
         @asynccontextmanager
         async def original(app):
@@ -188,7 +188,7 @@ class EmbeddedTests(unittest.IsolatedAsyncioTestCase):
 
         with patch("gateway.embedded.serve", agent):
             async with with_agent(original)(app):
-                self.assertEqual(app.state.freedive_adapter.MODEL_TYPE, "hy_v4_flash")
+                self.assertEqual(app.state.freedive_adapter.MODEL_TYPE, "hy_v4_flash_vl")
             app.state.vllm_config.parallel_config.worker_extension_cls = "gateway.worker.VisionWorker"
             with self.assertRaisesRegex(ValueError, "VisionWorker"):
                 async with with_agent(original)(app):

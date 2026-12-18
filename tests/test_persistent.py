@@ -585,7 +585,7 @@ class BoundaryTests(unittest.IsolatedAsyncioTestCase):
             "vllm.engine.protocol": Mock(),
             "vllm.sampling_params": Mock(SamplingParams=SimpleNamespace),
         }):
-            for model_type, temperature in (("deepseek_v41", 1.0), ("hy_v4_flash", 0.9)):
+            for model_type, temperature in (("deepseek_v41", 1.0), ("hy_v4_flash_vl", 0.9)):
                 with self.subTest(model_type=model_type):
                     state = Mock(freedive_adapter=adapter_for(model_type))
                     Engine(state).generate()

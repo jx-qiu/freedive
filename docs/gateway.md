@@ -7,12 +7,12 @@ The [freedive gateway](../gateway/skydive_gateway.py) hosts the [WebSocket servi
 
 ## Add the gateway to vLLM
 
-**Run these steps on the model server.** The gateway uses private APIs in vLLM **0.35.0**. It selects the adapter from the checkpoint's `model_type`. You can change `--served-model-name` without affecting that selection.
+**Run these steps on the model server.** The gateway uses private APIs in vLLM **0.35.0**. It selects the adapter from the `model_type` resolved by vLLM. For Hy4 Flash, vLLM resolves the multimodal checkpoint's `hy_v4_flash` to `hy_v4_flash_vl`. You can change `--served-model-name` without affecting that selection.
 
 | Checkpoint | Adapter | Default vision | Temperature |
 | --- | --- | --- | --- |
 | [DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) | [`deepseek_v41`](../gateway/deepseek.py) | `overlap` | 1.0 |
-| [Hy4-flash-FP8](https://huggingface.co/tencent/Hy4-flash-FP8) | [`hy_v4_flash`](../gateway/hy4.py) | `pixels` | 0.9 |
+| [Hy4-flash-FP8](https://huggingface.co/tencent/Hy4-flash-FP8) | [`hy_v4_flash_vl`](../gateway/hy4.py) | `pixels` | 0.9 |
 
 1. Keep a copy of your working launcher. Check out the same freedive revision as the Mac. From the repository root, install the requirements in the environment that runs vLLM. DeepSeek's `overlap` mode also needs H.264 NVDEC support and the NVIDIA video driver libraries.
 
